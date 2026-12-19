@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CalendarClock, LineChart, Lock } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
+import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { SignalRow } from "@/lib/types";
 
@@ -35,6 +36,7 @@ export default function IdxNextDayPlanPage() {
   const [liquidOnly, setLiquidOnly] = useState(false);
   const [loading, setLoading] = useState(true);
   const [tradeModalSignal, setTradeModalSignal] = useState<SignalRow | null>(null);
+  const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
@@ -44,7 +46,7 @@ export default function IdxNextDayPlanPage() {
     }
     const load = async () => {
       setLoading(true);
-      const [sigResp, calResp] = await Promise.all([
+      const [sigResp, calResp, runningIds] = await Promise.all([
         supabase
           .from("signals")
           .select("*, assets(id, symbol, base_code, display_name, sector, is_liquid, is_syariah, is_fca, last_price, price_change_24h_pct)")
@@ -58,9 +60,11 @@ export default function IdxNextDayPlanPage() {
           .select("date")
           .eq("market", "idx")
           .eq("is_trading_day", false),
+        fetchRunningAssetIds(supabase),
       ]);
       setSignals((sigResp.data as SignalRow[]) ?? []);
       setHolidays(new Set((calResp.data ?? []).map((r: { date: string }) => r.date)));
+      setActiveTradeAssetIds(runningIds);
       setLoading(false);
     };
     void load();
@@ -186,16 +190,21 @@ export default function IdxNextDayPlanPage() {
                     <tr key={s.id} className="hover:bg-slate-800/40">
                       <td className="px-3 py-3 text-slate-500">{idx + 1}</td>
                       <td className="px-3 py-3">
-                        <div className="font-semibold text-slate-100">
-                          {s.assets?.base_code ?? s.asset_id.slice(0, 6)}
+                        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                          <span>{s.assets?.base_code ?? s.asset_id.slice(0, 6)}</span>
                           {s.assets?.is_syariah && (
-                            <span className="ml-1.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
                               ISSI
                             </span>
                           )}
                           {s.assets && !s.assets.is_liquid && (
-                            <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
                               Non-Likuid
+                            </span>
+                          )}
+                          {activeTradeAssetIds.has(s.asset_id) && (
+                            <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                              Sedang Di-Trade
                             </span>
                           )}
                         </div>
@@ -235,13 +244,22 @@ export default function IdxNextDayPlanPage() {
                           >
                             <LineChart className="h-3.5 w-3.5" /> Chart
                           </Link>
-                          <button
-                            type="button"
-                            onClick={() => setTradeModalSignal(s)}
-                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-                          >
-                            <Lock className="h-3 w-3" /> Ambil
-                          </button>
+                          {activeTradeAssetIds.has(s.asset_id) ? (
+                            <Link
+                              href="/trades"
+                              className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                            >
+                              Sudah Diambil
+                            </Link>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setTradeModalSignal(s)}
+                              className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                            >
+                              <Lock className="h-3 w-3" /> Ambil
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -258,6 +276,9 @@ export default function IdxNextDayPlanPage() {
           signal={tradeModalSignal}
           livePrice={tradeModalSignal.assets?.last_price}
           onClose={() => setTradeModalSignal(null)}
+          onSuccess={() =>
+            setActiveTradeAssetIds((prev) => new Set(prev).add(tradeModalSignal.asset_id))
+          }
         />
       )}
     </div>

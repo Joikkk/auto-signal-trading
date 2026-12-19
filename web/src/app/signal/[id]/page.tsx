@@ -7,6 +7,7 @@ import { ArrowLeft, CheckCircle2, Lock, XCircle } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
+import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { IdxFundamentalRow, SignalRow } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
@@ -17,6 +18,7 @@ export default function SignalDetailPage() {
   const [fundamental, setFundamental] = useState<IdxFundamentalRow | null>(null);
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [showTradeModal, setShowTradeModal] = useState(false);
+  const [alreadyTaken, setAlreadyTaken] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const handleLivePrice = useCallback((px: number) => setLivePrice(px), []);
@@ -27,13 +29,17 @@ export default function SignalDetailPage() {
 
     const load = async () => {
       setLoading(true);
-      const { data } = await supabase
-        .from("signals")
-        .select("*, assets(*)")
-        .eq("id", params.id)
-        .single();
+      const [{ data }, runningIds] = await Promise.all([
+        supabase
+          .from("signals")
+          .select("*, assets(*)")
+          .eq("id", params.id)
+          .single(),
+        fetchRunningAssetIds(supabase),
+      ]);
       const row = (data as SignalRow) ?? null;
       setSignal(row);
+      if (row) setAlreadyTaken(runningIds.has(row.asset_id));
       if (row?.assets?.last_price) setLivePrice(Number(row.assets.last_price));
 
       if (row && row.market === "idx") {
@@ -93,10 +99,17 @@ export default function SignalDetailPage() {
               <ArrowLeft className="h-3.5 w-3.5" /> Board
             </Link>
             <div>
-              <h1 className="text-base font-semibold text-slate-100">
-                {signal.assets?.display_name ?? signal.assets?.symbol} —{" "}
-                <span className="capitalize">{signal.strategy_type}</span> ({signal.timeframe})
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-base font-semibold text-slate-100">
+                  {signal.assets?.display_name ?? signal.assets?.symbol} —{" "}
+                  <span className="capitalize">{signal.strategy_type}</span> ({signal.timeframe})
+                </h1>
+                {alreadyTaken && (
+                  <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                    Sedang Di-Trade
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400">
                 Terbit {formatRelativeAge(signal.created_at)} • Versi {signal.strategy_version}
                 {signal.data_delay_seconds > 60 ? ` • Delay data ${Math.round(signal.data_delay_seconds / 60)}m` : ""}
@@ -104,13 +117,22 @@ export default function SignalDetailPage() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowTradeModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-          >
-            <Lock className="h-3.5 w-3.5" /> Kunci &amp; Ambil Trade
-          </button>
+          {alreadyTaken ? (
+            <Link
+              href="/trades"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" /> Sudah Diambil — Lihat Trade
+            </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowTradeModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+            >
+              <Lock className="h-3.5 w-3.5" /> Kunci &amp; Ambil Trade
+            </button>
+          )}
         </div>
 
         <div className="grid gap-4 lg:grid-cols-3">
@@ -239,6 +261,7 @@ export default function SignalDetailPage() {
           signal={signal}
           livePrice={currentPx}
           onClose={() => setShowTradeModal(false)}
+          onSuccess={() => setAlreadyTaken(true)}
         />
       )}
     </div>

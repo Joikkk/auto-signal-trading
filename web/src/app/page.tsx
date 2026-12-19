@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { LineChart, Lock, Star } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
+import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase";
 import type { AssetRow, Market, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
@@ -22,6 +23,7 @@ export default function HomePage() {
   const [signals, setSignals] = useState<SignalRow[]>([]);
   const [assets, setAssets] = useState<AssetRow[]>([]);
   const [watchlistIds, setWatchlistIds] = useState<Set<string>>(new Set());
+  const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -51,7 +53,7 @@ export default function HomePage() {
       setAuthRequired(false);
       setUserId(uid);
 
-      const [sigResp, assetResp, wlResp] = await Promise.all([
+      const [sigResp, assetResp, wlResp, runningIds] = await Promise.all([
         supabase
           .from("signals")
           .select("*, assets(id, symbol, base_code, display_name, sector, is_liquid, is_syariah, last_price, price_change_24h_pct)")
@@ -66,12 +68,14 @@ export default function HomePage() {
           .order("avg_daily_value", { ascending: false, nullsFirst: false })
           .limit(100),
         supabase.from("user_watchlists").select("asset_id").eq("user_id", uid),
+        fetchRunningAssetIds(supabase),
       ]);
 
       if (!cancelled) {
         setSignals((sigResp.data as SignalRow[]) ?? []);
         setAssets((assetResp.data as AssetRow[]) ?? []);
         setWatchlistIds(new Set((wlResp.data ?? []).map((r: { asset_id: string }) => r.asset_id)));
+        setActiveTradeAssetIds(runningIds);
         setLoading(false);
       }
     };
@@ -363,10 +367,10 @@ export default function HomePage() {
                               />
                             </button>
                             <div>
-                              <div className="font-semibold text-slate-100">
-                                {s.assets?.base_code ?? s.asset_id.slice(0, 6)}
+                              <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                                <span>{s.assets?.base_code ?? s.asset_id.slice(0, 6)}</span>
                                 <span
-                                  className={`ml-1.5 rounded px-1.5 py-0.5 text-[10px] ${
+                                  className={`rounded px-1.5 py-0.5 text-[10px] ${
                                     s.direction === "LONG"
                                       ? "bg-emerald-500/20 text-emerald-300"
                                       : "bg-rose-500/20 text-rose-300"
@@ -374,6 +378,11 @@ export default function HomePage() {
                                 >
                                   {s.direction}
                                 </span>
+                                {activeTradeAssetIds.has(s.asset_id) && (
+                                  <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                    Sedang Di-Trade
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[11px] text-slate-500">{s.assets?.symbol}</div>
                             </div>
@@ -428,13 +437,22 @@ export default function HomePage() {
                             >
                               <LineChart className="h-3.5 w-3.5" /> Chart
                             </Link>
-                            <button
-                              type="button"
-                              onClick={() => setTradeModalSignal(s)}
-                              className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-                            >
-                              <Lock className="h-3 w-3" /> Ambil
-                            </button>
+                            {activeTradeAssetIds.has(s.asset_id) ? (
+                              <Link
+                                href="/trades"
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                              >
+                                Sudah Diambil
+                              </Link>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setTradeModalSignal(s)}
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                              >
+                                <Lock className="h-3 w-3" /> Ambil
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -477,11 +495,16 @@ export default function HomePage() {
                           />
                         </button>
                         <div>
-                          <div className="font-semibold text-slate-100">
-                            {asset.base_code}
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                            <span>{asset.base_code}</span>
                             {asset.is_syariah && (
-                              <span className="ml-1.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
                                 ISSI
+                              </span>
+                            )}
+                            {activeTradeAssetIds.has(asset.id) && (
+                              <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                Sedang Di-Trade
                               </span>
                             )}
                           </div>
@@ -527,6 +550,9 @@ export default function HomePage() {
           signal={tradeModalSignal}
           livePrice={tradeModalSignal.assets?.last_price}
           onClose={() => setTradeModalSignal(null)}
+          onSuccess={() =>
+            setActiveTradeAssetIds((prev) => new Set(prev).add(tradeModalSignal.asset_id))
+          }
         />
       )}
     </div>

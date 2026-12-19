@@ -8,6 +8,7 @@ import { ArrowLeft, CheckCircle2, Lock, Sparkles, XCircle } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
+import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { analyzeCandlesOnDemand, type OnDemandAnalysis } from "@/lib/chart-analyzer";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { AssetRow, IdxFundamentalRow, Market, SignalRow } from "@/lib/types";
@@ -24,6 +25,7 @@ function AssetChartContent() {
   const [asset, setAsset] = useState<AssetRow | null>(null);
   const [fundamental, setFundamental] = useState<IdxFundamentalRow | null>(null);
   const [activeSignalId, setActiveSignalId] = useState<string | null>(null);
+  const [alreadyTaken, setAlreadyTaken] = useState(false);
   const [showTradeModal, setShowTradeModal] = useState(false);
 
   const handleLivePrice = useCallback((px: number) => setLivePrice(px), []);
@@ -39,15 +41,19 @@ function AssetChartContent() {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) return;
     const loadMeta = async () => {
-      const { data: assetData } = await supabase
-        .from("assets")
-        .select("*")
-        .eq("market", market)
-        .eq("symbol", symbol)
-        .maybeSingle();
+      const [{ data: assetData }, runningIds] = await Promise.all([
+        supabase
+          .from("assets")
+          .select("*")
+          .eq("market", market)
+          .eq("symbol", symbol)
+          .maybeSingle(),
+        fetchRunningAssetIds(supabase),
+      ]);
       const row = (assetData as AssetRow) ?? null;
       setAsset(row);
       if (row) {
+        setAlreadyTaken(runningIds.has(row.id));
         const { data: sigData } = await supabase
           .from("signals")
           .select("id")
@@ -139,6 +145,11 @@ function AssetChartContent() {
                   Likuiditas Rendah
                 </span>
               )}
+              {alreadyTaken && (
+                <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                  Sedang Di-Trade
+                </span>
+              )}
               {activeSignalId && (
                 <Link
                   href={`/signal/${activeSignalId}`}
@@ -156,14 +167,23 @@ function AssetChartContent() {
           </div>
         </div>
 
-        {modalSignal && (
-          <button
-            type="button"
-            onClick={() => setShowTradeModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+        {alreadyTaken ? (
+          <Link
+            href="/trades"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
           >
-            <Lock className="h-3.5 w-3.5" /> Kunci &amp; Ambil Trade
-          </button>
+            <CheckCircle2 className="h-3.5 w-3.5" /> Sudah Diambil — Lihat Trade
+          </Link>
+        ) : (
+          modalSignal && (
+            <button
+              type="button"
+              onClick={() => setShowTradeModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+            >
+              <Lock className="h-3.5 w-3.5" /> Kunci &amp; Ambil Trade
+            </button>
+          )
         )}
       </div>
 
@@ -293,6 +313,7 @@ function AssetChartContent() {
           signal={{ ...modalSignal, id: activeSignalId || (null as unknown as string) }}
           livePrice={livePrice}
           onClose={() => setShowTradeModal(false)}
+          onSuccess={() => setAlreadyTaken(true)}
         />
       )}
     </main>
