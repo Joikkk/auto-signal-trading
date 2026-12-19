@@ -33,7 +33,7 @@ async def dispatch_new_signal_notifications(
     cooldown_minutes: int,
 ) -> None:
     """Sends In-App Inbox + anti-spam Telegram alert for a newly published signal."""
-    app_url = os.getenv("APP_BASE_URL", "https://auto-signal-trading-8itd.vercel.app")
+    app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
     now_utc = datetime.now(timezone.utc)
     prefs_list = repo.fetch_all_user_preferences()
 
@@ -108,7 +108,7 @@ async def dispatch_active_trade_telegram(
     price: float,
     note: str | None = None,
 ) -> None:
-    app_url = os.getenv("APP_BASE_URL", "https://auto-signal-trading-8itd.vercel.app")
+    app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
     now_utc = datetime.now(timezone.utc)
     prefs = [p for p in repo.fetch_all_user_preferences() if str(p["user_id"]) == user_id]
     if not prefs:
@@ -163,7 +163,7 @@ def run_idx_next_day_email_digest(
         if now_wib.hour < 18:
             return 0
 
-    app_url = os.getenv("APP_BASE_URL", "https://auto-signal-trading-8itd.vercel.app")
+    app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
     today_start_iso = now_wib.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
     next_date_label = get_next_idx_trading_date_label(now_wib, holiday_dates)
     sent_count = 0

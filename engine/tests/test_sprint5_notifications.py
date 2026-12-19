@@ -89,7 +89,7 @@ def test_telegram_format_and_idx_next_day_email_html() -> None:
         chart_overlays={},
     )
     msg = format_signal_telegram_message(
-        draft, "sig-123", "https://auto-signal-trading-8itd.vercel.app", datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
+        draft, "sig-123", "https://joautotradealgo.vercel.app", datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
     )
     assert "Skor: 84/100" in msg
     assert "/signal/sig-123" in msg
@@ -119,7 +119,7 @@ def test_telegram_format_and_idx_next_day_email_html() -> None:
             }
         ],
         next_trading_date=label,
-        app_base_url="https://auto-signal-trading-8itd.vercel.app",
+        app_base_url="https://joautotradealgo.vercel.app",
     )
     assert "IDX Next-Day Buy Plan" in subj
     assert "BBCA" in html
