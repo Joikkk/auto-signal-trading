@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { Activity, Bell, Briefcase, LineChart, Settings, Wifi, WifiOff } from "lucide-react";
+import { Activity, Bell, Briefcase, CalendarClock, LineChart, Settings, Wifi, WifiOff } from "lucide-react";
 import { getIdxSessionStatus, type IdxSessionStatus } from "@/lib/idx-session";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import { InboxDrawer } from "@/components/inbox/InboxDrawer";
@@ -153,6 +153,10 @@ export function TopBar({
             </span>
 
             <nav className="flex items-center gap-1">
+              <Link href="/idx-plan" className={navClass("/idx-plan")} title="IDX Next-Day Buy Plan">
+                <CalendarClock className="h-4 w-4 text-sky-400" />
+                <span className="hidden md:inline">Next-Day Plan</span>
+              </Link>
               <Link href="/trades" className={navClass("/trades")} title="Active Trades">
                 <Briefcase className="h-4 w-4" />
                 <span className="hidden md:inline">Trades</span>

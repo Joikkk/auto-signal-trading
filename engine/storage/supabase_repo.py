@@ -365,6 +365,137 @@ class SupabaseRepo:
             }
         ).execute()
 
+    def fetch_all_user_preferences(self) -> list[dict[str, Any]]:
+        if not self.client:
+            return []
+        resp = self.client.table("user_preferences").select("*").execute()
+        return list(resp.data or [])
+
+    def fetch_user_alert_rule(
+        self, user_id: str, market: str, strategy_type: str
+    ) -> dict[str, Any] | None:
+        if not self.client:
+            return None
+        resp = (
+            self.client.table("user_alert_rules")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("market", market)
+            .eq("strategy_type", strategy_type)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return rows[0] if rows else None
+
+    def count_recent_telegram_signals(self, user_id: str, minutes: int = 60) -> int:
+        if not self.client:
+            return 0
+        since = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+        resp = (
+            self.client.table("notification_log")
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("channel", "telegram")
+            .eq("category", "NEW_SIGNAL")
+            .gte("sent_at", since)
+            .execute()
+        )
+        return len(resp.data or [])
+
+    def has_recent_asset_notification(
+        self,
+        user_id: str,
+        asset_id: str,
+        strategy_type: str,
+        direction: str,
+        cooldown_minutes: int,
+    ) -> bool:
+        if not self.client:
+            return False
+        since = (datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes)).isoformat()
+        resp = (
+            self.client.table("notification_log")
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("channel", "telegram")
+            .eq("asset_id", asset_id)
+            .eq("strategy_type", strategy_type)
+            .eq("direction", direction)
+            .gte("sent_at", since)
+            .limit(1)
+            .execute()
+        )
+        return bool(resp.data)
+
+    def log_notification(
+        self,
+        *,
+        user_id: str,
+        channel: str,
+        category: str,
+        signal_id: str | None = None,
+        active_trade_id: str | None = None,
+        asset_id: str | None = None,
+        strategy_type: str | None = None,
+        direction: str | None = None,
+    ) -> None:
+        if not self.client:
+            return
+        self.client.table("notification_log").insert(
+            {
+                "user_id": user_id,
+                "channel": channel,
+                "category": category,
+                "signal_id": signal_id,
+                "active_trade_id": active_trade_id,
+                "asset_id": asset_id,
+                "strategy_type": strategy_type,
+                "direction": direction,
+            }
+        ).execute()
+
+    def has_sent_digest_today(self, user_id: str, today_start_iso: str) -> bool:
+        if not self.client:
+            return False
+        resp = (
+            self.client.table("notification_log")
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("channel", "email")
+            .eq("category", "DAILY_DIGEST")
+            .gte("sent_at", today_start_iso)
+            .limit(1)
+            .execute()
+        )
+        return bool(resp.data)
+
+    def fetch_idx_next_day_signals(self, syariah_only: bool = False) -> list[dict[str, Any]]:
+        """Returns up to Top 50 IDX Swing/Breakout signals (1 stock = 1 row) for Next-Day Buy Plan."""
+        if not self.client:
+            return []
+        resp = (
+            self.client.table("signals")
+            .select("*, assets(symbol, base_code, display_name, is_syariah, is_fca, is_liquid, last_price)")
+            .eq("market", "idx")
+            .in_("strategy_type", ["swing", "breakout"])
+            .in_("validity_status", ["IDEAL", "LATE"])
+            .order("confidence_score", desc=True)
+            .limit(200)
+            .execute()
+        )
+        best_by_asset: dict[str, dict[str, Any]] = {}
+        for s in resp.data or []:
+            asset = s.get("assets") or {}
+            if asset.get("is_fca"):
+                continue
+            if syariah_only and not asset.get("is_syariah"):
+                continue
+            aid = str(s["asset_id"])
+            if aid not in best_by_asset:
+                best_by_asset[aid] = s
+        return list(best_by_asset.values())[:50]
+
     def summarize_and_prune_old_data(self) -> dict[str, int]:
         """PRD v1.1 Sec 8.3: roll up resolved signals > 90d into performance_summary, then prune."""
         if not self.client:

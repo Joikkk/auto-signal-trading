@@ -23,6 +23,12 @@ from engine.storage.supabase_repo import SupabaseRepo
 from engine.strategies.multi_strategy import evaluate_strategy
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 
+from engine.notifications.dispatcher import (
+    dispatch_active_trade_telegram,
+    dispatch_new_signal_notifications,
+    run_idx_next_day_email_digest,
+)
+
 logging.basicConfig(
     level=os.getenv("ENGINE_LOG_LEVEL", "INFO"),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -31,7 +37,7 @@ logger = logging.getLogger("engine.runner")
 WIB = ZoneInfo("Asia/Jakarta")
 
 
-def _publish_drafts(
+async def _publish_drafts(
     *,
     repo: SupabaseRepo,
     asset_id: str,
@@ -66,6 +72,13 @@ def _publish_drafts(
         )
         if sig_id:
             published += 1
+            await dispatch_new_signal_notifications(
+                repo=repo,
+                asset_id=asset_id,
+                signal_id=sig_id,
+                draft=draft,
+                cooldown_minutes=cd_min,
+            )
             logger.info(
                 "Published signal %s [%s %s %s %s] skor=%.1f",
                 sig_id[:8],
@@ -135,7 +148,7 @@ async def run_crypto_cycle(
                 tick_size=asset.tick_size,
                 sentiment_data=snap_dict,
             )
-            published += _publish_drafts(repo=repo, asset_id=asset_id, drafts=drafts, params=params)
+            published += await _publish_drafts(repo=repo, asset_id=asset_id, drafts=drafts, params=params)
         return published
 
     counts = await asyncio.gather(*(_scan_one(a) for a in candidates))
@@ -209,7 +222,7 @@ async def run_idx_cycle(
                 fundamental_data=merged_fund,
                 sector=sector,
             )
-            asset_published += _publish_drafts(
+            asset_published += await _publish_drafts(
                 repo=repo,
                 asset_id=asset_id,
                 drafts=drafts,
@@ -326,6 +339,17 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
                 title=f"{upd.hit_event}: {asset.get('base_code', asset.get('symbol', ''))}",
                 body=f"Posisi {trade['direction']} mencapai {upd.hit_event} pada harga {px}.",
             )
+            await dispatch_active_trade_telegram(
+                repo=repo,
+                user_id=str(trade["user_id"]),
+                trade_id=str(trade["id"]),
+                asset_id=str(trade["asset_id"]),
+                symbol=str(asset.get("symbol", "")),
+                direction=str(trade["direction"]),
+                event=str(upd.hit_event),
+                price=px,
+                note=upd.reversal_note,
+            )
         if upd.has_reversal_warning and not trade.get("has_reversal_warning"):
             payload["has_reversal_warning"] = True
             payload["reversal_note"] = upd.reversal_note
@@ -350,12 +374,18 @@ async def heartbeat_loop(repo: SupabaseRepo, version: str, interval_sec: int) ->
         await asyncio.sleep(interval_sec)
 
 
-async def run_engine(once: bool = False) -> None:
+async def run_engine(once: bool = False, send_digest_now: bool = False) -> None:
     load_env()
     params = load_strategy_params()
     version = str(params["strategy_version"])
     cache = LocalDataCache(get_data_dir() / "local_cache.sqlite3")
     repo = SupabaseRepo()
+
+    if send_digest_now:
+        holidays = repo.fetch_idx_holidays()
+        sent = run_idx_next_day_email_digest(repo, holiday_dates=holidays, force=True)
+        logger.info("Manual IDX Next-Day Buy Plan email digest sent to %d user(s)", sent)
+        return
 
     if once:
         await run_crypto_cycle(params, cache, repo)
@@ -393,6 +423,15 @@ async def run_engine(once: bool = False) -> None:
                 logger.error("Monitor cycle failed: %r", exc)
             await asyncio.sleep(monitor_sec)
 
+    async def digest_loop() -> None:
+        while True:
+            try:
+                holidays = repo.fetch_idx_holidays()
+                run_idx_next_day_email_digest(repo, holiday_dates=holidays, force=False)
+            except Exception as exc:
+                logger.error("IDX email digest failed: %r", exc)
+            await asyncio.sleep(300)
+
     async def maintenance_loop() -> None:
         while True:
             try:
@@ -408,15 +447,17 @@ async def run_engine(once: bool = False) -> None:
         crypto_loop(),
         idx_loop(),
         monitor_loop(),
+        digest_loop(),
         maintenance_loop(),
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Auto-Signal Local Runner (Sprint 3)")
+    parser = argparse.ArgumentParser(description="Auto-Signal Local Runner (Sprint 5)")
     parser.add_argument("--once", action="store_true", help="Run one full scan + monitor cycle and exit")
+    parser.add_argument("--send-digest-now", action="store_true", help="Send IDX Next-Day Buy Plan email immediately")
     args = parser.parse_args()
-    asyncio.run(run_engine(once=args.once))
+    asyncio.run(run_engine(once=args.once, send_digest_now=args.send_digest_now))
 
 
 if __name__ == "__main__":

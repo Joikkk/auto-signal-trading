@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from engine.notifications.cooldown import can_send_telegram_notification
+from engine.notifications.email_digest import (
+    build_idx_next_day_email_html,
+    get_next_idx_trading_date_label,
+    send_email_html,
+)
+from engine.notifications.telegram_bot import (
+    format_active_trade_telegram_message,
+    format_signal_telegram_message,
+    send_telegram_message,
+)
+from engine.storage.supabase_repo import SupabaseRepo
+from engine.strategies.multi_strategy import SignalDraft
+
+logger = logging.getLogger(__name__)
+WIB = ZoneInfo("Asia/Jakarta")
+
+
+async def dispatch_new_signal_notifications(
+    *,
+    repo: SupabaseRepo,
+    asset_id: str,
+    signal_id: str,
+    draft: SignalDraft,
+    cooldown_minutes: int,
+) -> None:
+    """Sends In-App Inbox + anti-spam Telegram alert for a newly published signal."""
+    app_url = os.getenv("APP_BASE_URL", "https://auto-signal-trading-8itd.vercel.app")
+    now_utc = datetime.now(timezone.utc)
+    prefs_list = repo.fetch_all_user_preferences()
+
+    for pref in prefs_list:
+        uid = str(pref["user_id"])
+        # 1. Always write In-App Inbox (score >= 65 already enforced by engine)
+        repo.insert_inbox_notification(
+            user_id=uid,
+            category="NEW_SIGNAL",
+            market=draft.market,
+            signal_id=signal_id,
+            title=f"{draft.symbol} • {draft.strategy_type.upper()} {draft.direction} (Skor {round(draft.confidence_score)}/100)",
+            body=f"Entry {draft.plan.entry_min}–{draft.plan.entry_max} | SL {draft.plan.stop_loss} | TP1 {draft.plan.tp1}",
+        )
+
+        # 2. Selective Telegram push with persistent cooldown & hourly cap
+        rule = repo.fetch_user_alert_rule(uid, draft.market, draft.strategy_type)
+        tg_enabled = bool(pref.get("telegram_enabled")) and (
+            True if rule is None else bool(rule.get("telegram_enabled", True))
+        )
+        min_score = int(
+            rule["telegram_min_score"]
+            if rule and rule.get("telegram_min_score") is not None
+            else pref.get("telegram_min_score", 75)
+        )
+        in_cd = repo.has_recent_asset_notification(
+            uid, asset_id, draft.strategy_type, draft.direction, cooldown_minutes
+        )
+        sent_1h = repo.count_recent_telegram_signals(uid, minutes=60)
+
+        allowed, _ = can_send_telegram_notification(
+            category="NEW_SIGNAL",
+            score=draft.confidence_score,
+            min_score=min_score,
+            telegram_enabled=tg_enabled,
+            chat_id=pref.get("telegram_chat_id"),
+            now_utc=now_utc,
+            quiet_start=pref.get("quiet_hours_start"),
+            quiet_end=pref.get("quiet_hours_end"),
+            timezone_name=str(pref.get("timezone") or "Asia/Jakarta"),
+            bypass_quiet_for_active_trades=bool(pref.get("bypass_quiet_for_active_trades", True)),
+            sent_in_last_hour=sent_1h,
+            max_per_hour=int(pref.get("telegram_max_per_hour", 10)),
+            in_asset_cooldown=in_cd,
+        )
+        if allowed:
+            text = format_signal_telegram_message(draft, signal_id, app_url, now_utc)
+            if await send_telegram_message(str(pref["telegram_chat_id"]), text):
+                repo.log_notification(
+                    user_id=uid,
+                    channel="telegram",
+                    category="NEW_SIGNAL",
+                    signal_id=signal_id,
+                    asset_id=asset_id,
+                    strategy_type=draft.strategy_type,
+                    direction=draft.direction,
+                )
+
+
+async def dispatch_active_trade_telegram(
+    *,
+    repo: SupabaseRepo,
+    user_id: str,
+    trade_id: str,
+    asset_id: str,
+    symbol: str,
+    direction: str,
+    event: str,
+    price: float,
+    note: str | None = None,
+) -> None:
+    app_url = os.getenv("APP_BASE_URL", "https://auto-signal-trading-8itd.vercel.app")
+    now_utc = datetime.now(timezone.utc)
+    prefs = [p for p in repo.fetch_all_user_preferences() if str(p["user_id"]) == user_id]
+    if not prefs:
+        return
+    pref = prefs[0]
+    allowed, _ = can_send_telegram_notification(
+        category="ACTIVE_TRADE",
+        score=100.0,
+        min_score=0,
+        telegram_enabled=bool(pref.get("telegram_enabled")),
+        chat_id=pref.get("telegram_chat_id"),
+        now_utc=now_utc,
+        quiet_start=pref.get("quiet_hours_start"),
+        quiet_end=pref.get("quiet_hours_end"),
+        timezone_name=str(pref.get("timezone") or "Asia/Jakarta"),
+        bypass_quiet_for_active_trades=bool(pref.get("bypass_quiet_for_active_trades", True)),
+        sent_in_last_hour=0,
+        max_per_hour=999,
+        in_asset_cooldown=False,
+    )
+    if allowed:
+        text = format_active_trade_telegram_message(
+            symbol=symbol,
+            direction=direction,
+            event=event,
+            price=price,
+            note=note,
+            app_base_url=app_url,
+        )
+        if await send_telegram_message(str(pref["telegram_chat_id"]), text):
+            repo.log_notification(
+                user_id=user_id,
+                channel="telegram",
+                category="ACTIVE_TRADE",
+                active_trade_id=trade_id,
+                asset_id=asset_id,
+                direction=direction,
+            )
+
+
+def run_idx_next_day_email_digest(
+    repo: SupabaseRepo,
+    holiday_dates: set[str] | None = None,
+    force: bool = False,
+) -> int:
+    """Sends Daily IDX Next-Day Buy Plan email to opted-in users (once per trading day at >= 18:00 WIB)."""
+    now_wib = datetime.now(WIB)
+    today_str = now_wib.strftime("%Y-%m-%d")
+    if not force:
+        if now_wib.weekday() >= 5 or (holiday_dates and today_str in holiday_dates):
+            return 0
+        if now_wib.hour < 18:
+            return 0
+
+    app_url = os.getenv("APP_BASE_URL", "https://auto-signal-trading-8itd.vercel.app")
+    today_start_iso = now_wib.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    next_date_label = get_next_idx_trading_date_label(now_wib, holiday_dates)
+    sent_count = 0
+
+    for pref in repo.fetch_all_user_preferences():
+        uid = str(pref["user_id"])
+        to_email = (pref.get("email_address") or "").strip()
+        if not pref.get("email_idx_digest_enabled") or not to_email:
+            continue
+        if not force and repo.has_sent_digest_today(uid, today_start_iso):
+            continue
+
+        signals = repo.fetch_idx_next_day_signals(
+            syariah_only=bool(pref.get("idx_syariah_only_default", False))
+        )
+        subject, html = build_idx_next_day_email_html(
+            signals=signals,
+            next_trading_date=next_date_label,
+            app_base_url=app_url,
+        )
+        if send_email_html(to_email, subject, html):
+            repo.log_notification(user_id=uid, channel="email", category="DAILY_DIGEST")
+            repo.insert_inbox_notification(
+                user_id=uid,
+                category="DAILY_DIGEST",
+                market="idx",
+                title=f"IDX Next-Day Buy Plan ({next_date_label})",
+                body=f"Email digest berisi {len(signals)} saham IDX telah dikirim ke {to_email}.",
+            )
+            sent_count += 1
+            logger.info("Sent IDX Next-Day Buy Plan email (%d stocks) to %s", len(signals), to_email)
+
+    return sent_count
