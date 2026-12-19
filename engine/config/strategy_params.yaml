@@ -34,7 +34,7 @@ stage1_filters:
   crypto:
     min_quote_volume_24h_usd: 5000000
     max_candidates: 150
-    exclude_bases: ["USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"]
+    exclude_bases: ["USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "USD1", "USDD", "PYUSD", "RLUSD", "EUR"]
   idx:
     min_avg_daily_value_20d_idr: 1000000000
     min_price_idr: 51

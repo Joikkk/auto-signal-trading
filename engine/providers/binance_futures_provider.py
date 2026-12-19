@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 import httpx
@@ -9,6 +10,18 @@ import httpx
 from engine.providers.base import AssetCandidate, Candle, MarketDataProvider
 
 logger = logging.getLogger(__name__)
+
+# Process-wide circuit breaker: skip timed-out hosts for 30 min (avoids 10s stall per coin on ISP blocks)
+_BLOCKED_UNTIL: dict[str, float] = {}
+_CIRCUIT_COOLDOWN_SEC = 1800.0
+
+
+def _is_circuit_open(host_key: str) -> bool:
+    return time.monotonic() < _BLOCKED_UNTIL.get(host_key, 0.0)
+
+
+def _trip_circuit(host_key: str) -> None:
+    _BLOCKED_UNTIL[host_key] = time.monotonic() + _CIRCUIT_COOLDOWN_SEC
 
 
 def filter_crypto_stage1(
@@ -88,31 +101,35 @@ class BinanceFuturesProvider(MarketDataProvider):
         self.max_candidates = max_candidates
 
     async def fetch_universe(self) -> list[AssetCandidate]:
-        timeout = httpx.Timeout(12.0, connect=5.0)
+        timeout = httpx.Timeout(12.0, connect=4.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
-            try:
-                info_resp = await client.get(f"{self.fapi_base}/fapi/v1/exchangeInfo")
-                info_resp.raise_for_status()
-                tick_resp = await client.get(f"{self.fapi_base}/fapi/v1/ticker/24hr")
-                tick_resp.raise_for_status()
-                return filter_crypto_stage1(
-                    info_resp.json().get("symbols", []),
-                    tick_resp.json(),
-                    min_quote_volume_usd=self.min_quote_volume_usd,
-                    exclude_bases=self.exclude_bases,
-                    max_candidates=self.max_candidates,
-                )
-            except Exception as exc:
-                logger.warning("Binance fapi unavailable (%r); trying Bybit Linear", exc)
-            try:
-                return await self._fetch_universe_bybit(client)
-            except Exception as exc:
-                logger.warning(
-                    "Bybit Linear unavailable (%r); falling back to Binance Vision mirror (%s)",
-                    exc,
-                    self.vision_base,
-                )
-                return await self._fetch_universe_vision_spot(client)
+            if not _is_circuit_open("binance_fapi"):
+                try:
+                    info_resp = await client.get(f"{self.fapi_base}/fapi/v1/exchangeInfo")
+                    info_resp.raise_for_status()
+                    tick_resp = await client.get(f"{self.fapi_base}/fapi/v1/ticker/24hr")
+                    tick_resp.raise_for_status()
+                    return filter_crypto_stage1(
+                        info_resp.json().get("symbols", []),
+                        tick_resp.json(),
+                        min_quote_volume_usd=self.min_quote_volume_usd,
+                        exclude_bases=self.exclude_bases,
+                        max_candidates=self.max_candidates,
+                    )
+                except Exception as exc:
+                    _trip_circuit("binance_fapi")
+                    logger.warning("Binance fapi blocked/unavailable (%r); pausing 30m, trying Bybit", exc)
+            if not _is_circuit_open("bybit_linear"):
+                try:
+                    return await self._fetch_universe_bybit(client)
+                except Exception as exc:
+                    _trip_circuit("bybit_linear")
+                    logger.warning(
+                        "Bybit Linear blocked/unavailable (%r); pausing 30m, using Binance Vision (%s)",
+                        exc,
+                        self.vision_base,
+                    )
+            return await self._fetch_universe_vision_spot(client)
 
     async def _fetch_universe_vision_spot(self, client: httpx.AsyncClient) -> list[AssetCandidate]:
         excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"}
@@ -212,68 +229,73 @@ class BinanceFuturesProvider(MarketDataProvider):
         return out[: self.max_candidates]
 
     async def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 300) -> list[Candle]:
-        timeout = httpx.Timeout(12.0, connect=5.0)
+        timeout = httpx.Timeout(12.0, connect=4.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
-            try:
-                resp = await client.get(
-                    f"{self.fapi_base}/fapi/v1/klines",
-                    params={"symbol": symbol, "interval": timeframe, "limit": limit},
-                )
-                resp.raise_for_status()
-                return [
-                    Candle(
-                        ts_ms=int(row[0]),
-                        open=float(row[1]),
-                        high=float(row[2]),
-                        low=float(row[3]),
-                        close=float(row[4]),
-                        volume=float(row[5]),
+            if not _is_circuit_open("binance_fapi"):
+                try:
+                    resp = await client.get(
+                        f"{self.fapi_base}/fapi/v1/klines",
+                        params={"symbol": symbol, "interval": timeframe, "limit": limit},
                     )
-                    for row in resp.json()
-                ]
-            except Exception as exc:
-                logger.warning("Binance klines failed for %s (%r); trying Bybit", symbol, exc)
-            try:
-                tf_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D", "1w": "W"}
-                resp = await client.get(
-                    f"{self.bybit_base}/v5/market/kline",
-                    params={
-                        "category": "linear",
-                        "symbol": symbol,
-                        "interval": tf_map.get(timeframe, "60"),
-                        "limit": min(limit, 1000),
-                    },
-                )
-                resp.raise_for_status()
-                rows = resp.json().get("result", {}).get("list", [])
-                candles = [
-                    Candle(
-                        ts_ms=int(r[0]),
-                        open=float(r[1]),
-                        high=float(r[2]),
-                        low=float(r[3]),
-                        close=float(r[4]),
-                        volume=float(r[5]),
+                    resp.raise_for_status()
+                    return [
+                        Candle(
+                            ts_ms=int(row[0]),
+                            open=float(row[1]),
+                            high=float(row[2]),
+                            low=float(row[3]),
+                            close=float(row[4]),
+                            volume=float(row[5]),
+                        )
+                        for row in resp.json()
+                    ]
+                except Exception as exc:
+                    _trip_circuit("binance_fapi")
+                    logger.warning("Binance klines unavailable (%r); pausing 30m", exc)
+            if not _is_circuit_open("bybit_linear"):
+                try:
+                    tf_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D", "1w": "W"}
+                    resp = await client.get(
+                        f"{self.bybit_base}/v5/market/kline",
+                        params={
+                            "category": "linear",
+                            "symbol": symbol,
+                            "interval": tf_map.get(timeframe, "60"),
+                            "limit": min(limit, 1000),
+                        },
                     )
-                    for r in rows
-                ]
-                candles.sort(key=lambda c: c.ts_ms)
-                return candles
-            except Exception as exc:
-                logger.warning("Bybit klines failed for %s (%r); trying Binance Vision", symbol, exc)
-                resp = await client.get(
-                    f"{self.vision_base}/api/v3/klines",
-                    params={"symbol": symbol, "interval": timeframe, "limit": limit},
+                    resp.raise_for_status()
+                    rows = resp.json().get("result", {}).get("list", [])
+                    candles = [
+                        Candle(
+                            ts_ms=int(r[0]),
+                            open=float(r[1]),
+                            high=float(r[2]),
+                            low=float(r[3]),
+                            close=float(r[4]),
+                            volume=float(r[5]),
+                        )
+                        for r in rows
+                    ]
+                    candles.sort(key=lambda c: c.ts_ms)
+                    return candles
+                except Exception as exc:
+                    _trip_circuit("bybit_linear")
+                    logger.warning("Bybit klines unavailable (%r); pausing 30m", exc)
+
+            resp = await client.get(
+                f"{self.vision_base}/api/v3/klines",
+                params={"symbol": symbol, "interval": timeframe, "limit": limit},
+            )
+            resp.raise_for_status()
+            return [
+                Candle(
+                    ts_ms=int(row[0]),
+                    open=float(row[1]),
+                    high=float(row[2]),
+                    low=float(row[3]),
+                    close=float(row[4]),
+                    volume=float(row[5]),
                 )
-                resp.raise_for_status()
-                return [
-                    Candle(
-                        ts_ms=int(row[0]),
-                        open=float(row[1]),
-                        high=float(row[2]),
-                        low=float(row[3]),
-                        close=float(row[4]),
-                        volume=float(row[5]),
-                    )
-                    for row in resp.json()
-                ]
+                for row in resp.json()
+            ]

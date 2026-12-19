@@ -1,0 +1,133 @@
+export type Market = "crypto" | "idx";
+export type StrategyType = "scalping" | "intraday" | "breakout" | "swing";
+export type ScoreMode = "combined" | "technical" | "context";
+export type ValidityStatus = "IDEAL" | "LATE" | "MISSED" | "INVALIDATED" | "EXPIRED";
+
+export interface AssetRow {
+  id: string;
+  market: Market;
+  symbol: string;
+  base_code: string;
+  display_name: string;
+  sector: string | null;
+  tick_size: number | null;
+  is_liquid: boolean;
+  is_syariah: boolean;
+  is_fca: boolean;
+  last_price: number | null;
+  price_change_24h_pct: number | null;
+  avg_daily_value: number | null;
+}
+
+export interface RuleCheck {
+  group: string;
+  label: string;
+  passed: boolean;
+  weight_in_combined: number;
+}
+
+export interface ChartZoneOverlay {
+  low: number;
+  high: number;
+  strength: number;
+  is_major?: boolean;
+}
+
+export interface SignalRow {
+  id: string;
+  asset_id: string;
+  market: Market;
+  strategy_type: StrategyType;
+  direction: "LONG" | "SHORT";
+  timeframe: string;
+  strategy_version: string;
+  is_delayed_beta: boolean;
+  confidence_score: number;
+  tech_score: number;
+  context_score: number;
+  signal_close_price: number;
+  entry_min: number;
+  entry_max: number;
+  stop_loss: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  initial_rr: number;
+  validity_status: ValidityStatus;
+  live_rr: number | null;
+  price_deviation_pct: number | null;
+  candle_time: string;
+  data_delay_seconds: number;
+  expires_at: string;
+  rule_breakdown: {
+    strategy_version?: string;
+    method_scores?: { technical: number; context: number; combined: number };
+    technical_sub_scores?: Record<string, number>;
+    context_sub_scores?: Record<string, number | string | null>;
+    checks?: RuleCheck[];
+  };
+  chart_overlays: {
+    support_zones?: ChartZoneOverlay[];
+    resistance_zones?: ChartZoneOverlay[];
+    signal_candle_ts?: number;
+    pattern_points?: Array<{ ts: number; price: number }>;
+  };
+  is_next_day_plan: boolean;
+  created_at: string;
+  assets?: AssetRow | null;
+}
+
+export interface ActiveTradeRow {
+  id: string;
+  user_id: string;
+  signal_id: string | null;
+  asset_id: string;
+  market: Market;
+  strategy_type: string;
+  direction: "LONG" | "SHORT";
+  actual_entry_price: number;
+  locked_sl: number;
+  locked_tp1: number;
+  locked_tp2: number;
+  locked_tp3: number;
+  position_size: number | null;
+  leverage: number;
+  liquidation_price: number | null;
+  status: "OPEN" | "HIT_TP1" | "HIT_TP2" | "HIT_TP3" | "HIT_SL" | "CLOSED_MANUAL";
+  has_reversal_warning: boolean;
+  reversal_note: string | null;
+  close_price: number | null;
+  realized_pnl_pct: number | null;
+  notes: string | null;
+  opened_at: string;
+  closed_at: string | null;
+  assets?: { symbol: string; base_code: string; last_price: number | null } | null;
+}
+
+export interface InboxRow {
+  id: string;
+  category: "NEW_SIGNAL" | "ACTIVE_TRADE" | "DAILY_DIGEST" | "SYSTEM";
+  market: Market | null;
+  signal_id: string | null;
+  active_trade_id: string | null;
+  title: string;
+  body: string;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface IdxFundamentalRow {
+  asset_id: string;
+  per: number | null;
+  pbv: number | null;
+  roe_pct: number | null;
+  der: number | null;
+  npm_pct: number | null;
+  eps_growth_yoy_pct: number | null;
+  revenue_growth_yoy_pct: number | null;
+  dividend_yield_pct: number | null;
+  fundamental_score: number | null;
+  completeness_ratio: number | null;
+  data_source: string;
+  fiscal_period: string | null;
+}
