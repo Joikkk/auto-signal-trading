@@ -1,0 +1,14 @@
+services:
+  engine:
+    build:
+      context: .
+      dockerfile: engine/Dockerfile
+    container_name: auto-signal-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Jakarta
+      - ENGINE_DATA_DIR=/app/data
+    volumes:
+      - ./engine/data:/app/data

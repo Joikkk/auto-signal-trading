@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+:root {
+  --bg-primary: #0b0f17;
+  --bg-surface: #121826;
+  --bg-elevated: #1a2234;
+  --border-subtle: #243047;
+  --text-primary: #f1f5f9;
+  --text-muted: #94a3b8;
+  --accent-long: #10b981;
+  --accent-short: #f43f5e;
+  --accent-warn: #f59e0b;
+}
+
+body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-feature-settings: "tnum" on, "lnum" on;
+}
