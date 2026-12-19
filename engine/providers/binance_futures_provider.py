@@ -82,12 +82,14 @@ class BinanceFuturesProvider(MarketDataProvider):
     ) -> None:
         self.fapi_base = os.getenv("BINANCE_FAPI_BASE_URL", "https://fapi.binance.com").rstrip("/")
         self.bybit_base = os.getenv("BYBIT_BASE_URL", "https://api.bybit.com").rstrip("/")
+        self.vision_base = os.getenv("BINANCE_SPOT_MIRROR_URL", "https://data-api.binance.vision").rstrip("/")
         self.min_quote_volume_usd = min_quote_volume_usd
         self.exclude_bases = exclude_bases
         self.max_candidates = max_candidates
 
     async def fetch_universe(self) -> list[AssetCandidate]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        timeout = httpx.Timeout(12.0, connect=5.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             try:
                 info_resp = await client.get(f"{self.fapi_base}/fapi/v1/exchangeInfo")
                 info_resp.raise_for_status()
@@ -101,8 +103,62 @@ class BinanceFuturesProvider(MarketDataProvider):
                     max_candidates=self.max_candidates,
                 )
             except Exception as exc:
-                logger.warning("Binance fapi unavailable (%r); falling back to Bybit Linear", exc)
+                logger.warning("Binance fapi unavailable (%r); trying Bybit Linear", exc)
+            try:
                 return await self._fetch_universe_bybit(client)
+            except Exception as exc:
+                logger.warning(
+                    "Bybit Linear unavailable (%r); falling back to Binance Vision mirror (%s)",
+                    exc,
+                    self.vision_base,
+                )
+                return await self._fetch_universe_vision_spot(client)
+
+    async def _fetch_universe_vision_spot(self, client: httpx.AsyncClient) -> list[AssetCandidate]:
+        excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"}
+        info_resp = await client.get(f"{self.vision_base}/api/v3/exchangeInfo")
+        info_resp.raise_for_status()
+        tick_resp = await client.get(f"{self.vision_base}/api/v3/ticker/24hr")
+        tick_resp.raise_for_status()
+        tick_map = {t["symbol"]: t for t in tick_resp.json() if "symbol" in t}
+        out: list[AssetCandidate] = []
+        for sym_info in info_resp.json().get("symbols", []):
+            if sym_info.get("status") != "TRADING" or sym_info.get("quoteAsset") != "USDT":
+                continue
+            base = str(sym_info.get("baseAsset", "")).upper()
+            if not base or base in excluded:
+                continue
+            symbol = str(sym_info["symbol"])
+            ticker = tick_map.get(symbol)
+            if not ticker:
+                continue
+            quote_vol = float(ticker.get("quoteVolume", 0) or 0)
+            last_price = float(ticker.get("lastPrice", 0) or 0)
+            pct_24h = float(ticker.get("priceChangePercent", 0) or 0)
+            if quote_vol < self.min_quote_volume_usd or last_price <= 0:
+                continue
+            tick_size = None
+            for f in sym_info.get("filters", []):
+                if f.get("filterType") == "PRICE_FILTER" and f.get("tickSize"):
+                    tick_size = float(f["tickSize"])
+                    break
+            # shortcut: uses instrument_type="perp" until DB check constraint adds "spot"
+            out.append(
+                AssetCandidate(
+                    market="crypto",
+                    instrument_type="perp",
+                    symbol=symbol,
+                    base_code=base,
+                    display_name=f"{base}/USDT",
+                    avg_daily_value=quote_vol,
+                    last_price=last_price,
+                    price_change_24h_pct=pct_24h,
+                    tick_size=tick_size,
+                    is_liquid=True,
+                )
+            )
+        out.sort(key=lambda c: c.avg_daily_value, reverse=True)
+        return out[: self.max_candidates]
 
     async def _fetch_universe_bybit(self, client: httpx.AsyncClient) -> list[AssetCandidate]:
         excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"}
@@ -156,7 +212,8 @@ class BinanceFuturesProvider(MarketDataProvider):
         return out[: self.max_candidates]
 
     async def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 300) -> list[Candle]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        timeout = httpx.Timeout(12.0, connect=5.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             try:
                 resp = await client.get(
                     f"{self.fapi_base}/fapi/v1/klines",
@@ -175,7 +232,8 @@ class BinanceFuturesProvider(MarketDataProvider):
                     for row in resp.json()
                 ]
             except Exception as exc:
-                logger.warning("Binance klines failed for %s (%s); trying Bybit", symbol, exc)
+                logger.warning("Binance klines failed for %s (%r); trying Bybit", symbol, exc)
+            try:
                 tf_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D", "1w": "W"}
                 resp = await client.get(
                     f"{self.bybit_base}/v5/market/kline",
@@ -201,3 +259,21 @@ class BinanceFuturesProvider(MarketDataProvider):
                 ]
                 candles.sort(key=lambda c: c.ts_ms)
                 return candles
+            except Exception as exc:
+                logger.warning("Bybit klines failed for %s (%r); trying Binance Vision", symbol, exc)
+                resp = await client.get(
+                    f"{self.vision_base}/api/v3/klines",
+                    params={"symbol": symbol, "interval": timeframe, "limit": limit},
+                )
+                resp.raise_for_status()
+                return [
+                    Candle(
+                        ts_ms=int(row[0]),
+                        open=float(row[1]),
+                        high=float(row[2]),
+                        low=float(row[3]),
+                        close=float(row[4]),
+                        volume=float(row[5]),
+                    )
+                    for row in resp.json()
+                ]

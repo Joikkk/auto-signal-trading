@@ -47,13 +47,25 @@ class CryptoSentimentProvider:
         long_short_ratio: float | None = None
         taker_ratio: float | None = None
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        timeout = httpx.Timeout(6.0, connect=3.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
             try:
                 r = await client.get(
                     f"{self.fapi_base}/fapi/v1/premiumIndex", params={"symbol": symbol}
                 )
                 if r.status_code == 200:
                     funding_rate = float(r.json().get("lastFundingRate", 0))
+            except httpx.ConnectTimeout:
+                # Avoid stalling 15+ symbols when fapi.binance.com is blocked by ISP.
+                return CryptoSentimentSnapshot(
+                    symbol=symbol,
+                    fear_greed_index=fear_greed_index,
+                    funding_rate=None,
+                    open_interest_usd=None,
+                    oi_change_24h_pct=None,
+                    long_short_ratio=None,
+                    taker_buy_sell_ratio=None,
+                )
             except Exception:
                 pass
 
