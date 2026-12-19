@@ -1,0 +1,33 @@
+# Environment secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+engine/.env
+web/.env
+web/.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+engine/data/
+*.sqlite
+*.sqlite3
+*.parquet
+*.dump
+*.sql.gz
+
+# Node / Next.js
+node_modules/
+web/.next/
+web/out/
+.vercel/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
