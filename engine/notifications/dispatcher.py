@@ -67,7 +67,7 @@ async def dispatch_new_signal_notifications(
         )
         sent_1h = repo.count_recent_telegram_signals(uid, minutes=60)
 
-        allowed, _ = can_send_telegram_notification(
+        allowed, reason = can_send_telegram_notification(
             category="NEW_SIGNAL",
             score=draft.confidence_score,
             min_score=min_score,
@@ -94,6 +94,14 @@ async def dispatch_new_signal_notifications(
                     strategy_type=draft.strategy_type,
                     direction=draft.direction,
                 )
+        else:
+            logger.info(
+                "Telegram skipped %s (skor=%.1f, min=%d): %s",
+                draft.symbol,
+                draft.confidence_score,
+                min_score,
+                reason,
+            )
 
 
 async def dispatch_active_trade_telegram(

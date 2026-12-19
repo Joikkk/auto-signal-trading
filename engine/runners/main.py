@@ -374,12 +374,47 @@ async def heartbeat_loop(repo: SupabaseRepo, version: str, interval_sec: int) ->
         await asyncio.sleep(interval_sec)
 
 
-async def run_engine(once: bool = False, send_digest_now: bool = False) -> None:
+async def run_engine(
+    once: bool = False,
+    send_digest_now: bool = False,
+    test_telegram: bool = False,
+) -> None:
     load_env()
     params = load_strategy_params()
     version = str(params["strategy_version"])
     cache = LocalDataCache(get_data_dir() / "local_cache.sqlite3")
     repo = SupabaseRepo()
+
+    if test_telegram:
+        from engine.notifications.telegram_bot import send_telegram_message
+
+        token_set = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+        logger.info("TELEGRAM_BOT_TOKEN set: %s", token_set)
+        prefs = repo.fetch_all_user_preferences()
+        if not prefs:
+            logger.warning("Tidak ada baris di user_preferences.")
+            return
+        for pref in prefs:
+            chat_id = str(pref.get("telegram_chat_id") or "").strip()
+            enabled = bool(pref.get("telegram_enabled"))
+            logger.info(
+                "User %s: telegram_enabled=%s, chat_id=%s, quiet=%s-%s, min_score=%s",
+                str(pref["user_id"])[:8],
+                enabled,
+                chat_id or "(kosong)",
+                pref.get("quiet_hours_start"),
+                pref.get("quiet_hours_end"),
+                pref.get("telegram_min_score"),
+            )
+            if not chat_id:
+                logger.warning("Skip: telegram_chat_id kosong di Web /settings.")
+                continue
+            ok = await send_telegram_message(
+                chat_id,
+                "✅ Tes Notifikasi Auto-Signal Trading berhasil!\nBot & Chat ID kamu sudah terhubung.",
+            )
+            logger.info("Hasil kirim tes Telegram ke %s: %s", chat_id, "BERHASIL" if ok else "GAGAL")
+        return
 
     if send_digest_now:
         holidays = repo.fetch_idx_holidays()
@@ -456,8 +491,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Auto-Signal Local Runner (Sprint 5)")
     parser.add_argument("--once", action="store_true", help="Run one full scan + monitor cycle and exit")
     parser.add_argument("--send-digest-now", action="store_true", help="Send IDX Next-Day Buy Plan email immediately")
+    parser.add_argument("--test-telegram", action="store_true", help="Send a test Telegram message and print settings diagnostics")
     args = parser.parse_args()
-    asyncio.run(run_engine(once=args.once, send_digest_now=args.send_digest_now))
+    asyncio.run(
+        run_engine(
+            once=args.once,
+            send_digest_now=args.send_digest_now,
+            test_telegram=args.test_telegram,
+        )
+    )
 
 
 if __name__ == "__main__":

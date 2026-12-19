@@ -39,7 +39,9 @@ export default function PerformancePage() {
 
   const stats = useMemo(() => {
     const filtered = rows.filter(
-      (r) => marketFilter === "all" || r.signals?.market === marketFilter
+      (r) =>
+        (marketFilter === "all" || r.signals?.market === marketFilter) &&
+        Number(r.signals?.confidence_score ?? 0) >= 75
     );
     const resolved = filtered.filter(
       (r) => !["PENDING", "OPEN", "NO_FILL"].includes(r.outcome) && r.realized_r != null
@@ -53,9 +55,8 @@ export default function PerformancePage() {
     const totalR = resolved.reduce((acc, r) => acc + Number(r.realized_r), 0);
     const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
 
-    // Score bucket calibration (PRD v1.1 Sec 5.7)
+    // Score bucket calibration for >= 75 signals only (matches KPI cards 1:1)
     const buckets = [
-      { label: "65 – 74", min: 65, max: 74.99 },
       { label: "75 – 84", min: 75, max: 84.99 },
       { label: "85+", min: 85, max: 100 },
     ].map((b) => {
@@ -92,7 +93,7 @@ export default function PerformancePage() {
           <div>
             <h1 className="text-base font-semibold text-slate-100 md:text-lg">Auto Forward-Test Analytics</h1>
             <p className="text-slate-400">
-              Pelacakan shadow otomatis seluruh sinyal terbit (exit bertahap 1/3 + BE setelah TP1, bersih setelah biaya).
+              Hanya menghitung sinyal dengan <strong>Skor Gabungan ≥ 75/100</strong> (sinyal ≥ 65 tetap tampil di papan sinyal; trade aktif tidak dihapus). Exit bertahap 1/3 + BE setelah TP1, bersih setelah biaya.
             </p>
           </div>
           <div
