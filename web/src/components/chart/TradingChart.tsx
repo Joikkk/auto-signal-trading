@@ -34,12 +34,14 @@ export function TradingChart({
   defaultTimeframe,
   signalOverlay,
   onLivePrice,
+  onCandlesLoaded,
 }: {
   market: Market;
   symbol: string;
   defaultTimeframe?: string;
   signalOverlay?: SignalOverlayProps;
   onLivePrice?: (price: number) => void;
+  onCandlesLoaded?: (candles: KLineData[], timeframe: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
@@ -144,6 +146,7 @@ export function TradingChart({
         chart.applyNewData(rows);
         const lastClose = rows[rows.length - 1].close;
         onLivePrice?.(lastClose);
+        onCandlesLoaded?.(rows, tf);
         setStatusMsg(market === "crypto" ? "Live WebSocket (Binance Vision)" : `Snapshot IDX (${tf})`);
 
         // Connect live WebSocket for Crypto

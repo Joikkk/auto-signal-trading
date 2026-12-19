@@ -67,7 +67,7 @@ export function TakeTradeModal({
     setSaving(true);
     const { error: insertErr } = await supabase.from("active_trades").insert({
       user_id: userData.user.id,
-      signal_id: signal.id,
+      signal_id: signal.id || null,
       asset_id: signal.asset_id,
       market: signal.market,
       strategy_type: signal.strategy_type,

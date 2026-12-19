@@ -82,13 +82,13 @@ async def run_crypto_cycle(
     params: dict[str, Any],
     cache: LocalDataCache,
     repo: SupabaseRepo,
-    scan_limit: int = 30,
 ) -> int:
     cfg = params["stage1_filters"]["crypto"]
     provider = BinanceFuturesProvider(
         min_quote_volume_usd=float(cfg["min_quote_volume_24h_usd"]),
         exclude_bases=set(cfg["exclude_bases"]),
-        max_candidates=int(cfg["max_candidates"]),
+        max_candidates=None,
+        include_illiquid=True,
     )
     candidates = await provider.fetch_universe()
     repo.upsert_assets(candidates)
@@ -96,32 +96,29 @@ async def run_crypto_cycle(
 
     sentiment = CryptoSentimentProvider()
     fng = await sentiment.fetch_fear_greed()
-    new_signals = 0
+    sem = asyncio.Semaphore(8)
 
-    for asset in candidates[:scan_limit]:
+    async def _scan_one(asset: Any) -> int:
         row = assets_map.get(asset.symbol)
         if not row:
-            continue
+            return 0
         asset_id = str(row["id"])
-        snap = await sentiment.fetch_symbol_sentiment(asset.symbol, fear_greed_index=fng)
-        snap_dict = dataclasses.asdict(snap)
-        snap_dict["price_change_24h_pct"] = asset.price_change_24h_pct
-        cache.record_sentiment_snapshot(asset.symbol, snap_dict)
-        s_score, _ = score_crypto_sentiment(
-            "LONG",
-            funding_rate=snap.funding_rate,
-            price_change_24h_pct=asset.price_change_24h_pct,
-            oi_change_24h_pct=snap.oi_change_24h_pct,
-            long_short_ratio=snap.long_short_ratio,
-            fear_greed_index=snap.fear_greed_index,
-        )
-        repo.upsert_crypto_sentiment(asset_id, snap_dict, s_score)
+        async with sem:
+            try:
+                c_1h = await provider.fetch_ohlcv(asset.symbol, "1h", limit=160)
+                c_4h = await provider.fetch_ohlcv(asset.symbol, "4h", limit=120)
+                c_15m = await provider.fetch_ohlcv(asset.symbol, "15m", limit=160)
+            except Exception:
+                return 0
 
-        # Fetch closed candles (drop forming last bar [:-1]) for key TFs
-        df_1h = candles_to_df((await provider.fetch_ohlcv(asset.symbol, "1h", limit=160))[:-1])
-        df_4h = candles_to_df((await provider.fetch_ohlcv(asset.symbol, "4h", limit=120))[:-1])
-        df_15m = candles_to_df((await provider.fetch_ohlcv(asset.symbol, "15m", limit=160))[:-1])
-
+        df_1h = candles_to_df(c_1h[:-1])
+        df_4h = candles_to_df(c_4h[:-1])
+        df_15m = candles_to_df(c_15m[:-1])
+        snap_dict = {
+            "fear_greed_index": fng,
+            "price_change_24h_pct": asset.price_change_24h_pct,
+        }
+        published = 0
         for strat, edf, cdf, bdf in [
             ("intraday", df_15m, df_1h, df_4h),
             ("breakout", df_1h, df_4h, df_4h),
@@ -138,9 +135,17 @@ async def run_crypto_cycle(
                 tick_size=asset.tick_size,
                 sentiment_data=snap_dict,
             )
-            new_signals += _publish_drafts(repo=repo, asset_id=asset_id, drafts=drafts, params=params)
+            published += _publish_drafts(repo=repo, asset_id=asset_id, drafts=drafts, params=params)
+        return published
 
-    logger.info("Crypto cycle synced %d pairs, published %d signals (F&G=%s)", len(candidates), new_signals, fng)
+    counts = await asyncio.gather(*(_scan_one(a) for a in candidates))
+    new_signals = sum(counts)
+    logger.info(
+        "Crypto FULL scan analyzed %d pairs, published %d signals (F&G=%s)",
+        len(candidates),
+        new_signals,
+        fng,
+    )
     return new_signals
 
 
@@ -148,7 +153,6 @@ async def run_idx_cycle(
     params: dict[str, Any],
     cache: LocalDataCache,
     repo: SupabaseRepo,
-    scan_limit: int = 25,
 ) -> int:
     cfg = params["stage1_filters"]["idx"]
     holidays = repo.fetch_idx_holidays()
@@ -161,8 +165,9 @@ async def run_idx_cycle(
         min_price_idr=float(cfg["min_price_idr"]),
         fca_codes=fca_codes,
         syariah_codes=syariah_codes,
+        include_illiquid=True,
     )
-    candidates = await provider.fetch_universe()
+    candidates, candles_map = await provider.fetch_universe_with_1d_candles()
     repo.upsert_assets(candidates)
     assets_map = repo.fetch_assets_map("idx")
 
@@ -170,37 +175,28 @@ async def run_idx_cycle(
     session = get_idx_session_status(now_wib, holidays)
     is_eod_window = session == "Closed" and now_wib.hour >= 17
     new_signals = 0
+    uploaded_snapshots = 0
 
-    for asset in candidates[:scan_limit]:
+    for idx_rank, asset in enumerate(candidates):
         row = assets_map.get(asset.symbol)
         if not row:
             continue
         asset_id = str(row["id"])
-        candles_1d = await provider.fetch_ohlcv(asset.symbol, "1d", limit=300)
-        if not candles_1d:
+        candles_1d = candles_map.get(asset.symbol, [])
+        if len(candles_1d) < 40:
             continue
         cache.upsert_candles("idx", asset.symbol, "1d", candles_1d)
-        repo.upload_ohlcv_snapshot("idx", asset.symbol, "1d", candles_1d)
 
-        # Merge manual admin override > auto-fetch fundamental
-        auto_fund = await provider.fetch_fundamental_snapshot(asset.symbol)
-        cache.record_fundamental_snapshot(asset.symbol, auto_fund)
         override = repo.fetch_idx_fundamental_override(asset_id)
-        merged_fund = dict(auto_fund)
-        source = "auto_yfinance"
-        fiscal_period = None
+        merged_fund: dict[str, Any] = {}
         if override:
             for k in ("per", "pbv", "roe_pct", "der", "npm_pct", "eps_growth_yoy_pct", "revenue_growth_yoy_pct", "dividend_yield_pct"):
                 if override.get(k) is not None:
                     merged_fund[k] = override[k]
-            source = str(override.get("source", "manual_ui"))
-            fiscal_period = override.get("fiscal_period")
 
-        sector = merged_fund.get("sector") or row.get("sector")
-        f_score, comp, _ = score_idx_fundamental(merged_fund, sector=sector)
-        repo.upsert_idx_fundamental(asset_id, merged_fund, f_score, comp, data_source=source, fiscal_period=fiscal_period)
-
+        sector = row.get("sector")
         df_1d = candles_to_df(candles_1d)
+        asset_published = 0
         for strat in ("breakout", "swing"):
             drafts = evaluate_strategy(
                 market="idx",
@@ -213,7 +209,7 @@ async def run_idx_cycle(
                 fundamental_data=merged_fund,
                 sector=sector,
             )
-            new_signals += _publish_drafts(
+            asset_published += _publish_drafts(
                 repo=repo,
                 asset_id=asset_id,
                 drafts=drafts,
@@ -222,7 +218,19 @@ async def run_idx_cycle(
                 is_next_day_plan=is_eod_window,
             )
 
-    logger.info("IDX cycle synced %d stocks, published %d signals (session=%s)", len(candidates), new_signals, session)
+        new_signals += asset_published
+        # Upload OHLCV snapshot for Top 60 liquid stocks AND any stock that triggered a signal
+        if idx_rank < 60 or asset_published > 0:
+            repo.upload_ohlcv_snapshot("idx", asset.symbol, "1d", candles_1d)
+            uploaded_snapshots += 1
+
+    logger.info(
+        "IDX FULL scan analyzed %d stocks, uploaded %d chart snapshots, published %d signals (session=%s)",
+        len(candidates),
+        uploaded_snapshots,
+        new_signals,
+        session,
+    )
     return new_signals
 
 

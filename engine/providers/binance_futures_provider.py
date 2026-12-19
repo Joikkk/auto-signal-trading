@@ -29,10 +29,11 @@ def filter_crypto_stage1(
     tickers_24h: list[dict[str, Any]],
     min_quote_volume_usd: float = 5_000_000.0,
     exclude_bases: set[str] | None = None,
-    max_candidates: int = 150,
+    max_candidates: int | None = 150,
+    include_illiquid: bool = False,
 ) -> list[AssetCandidate]:
-    """Deterministic Stage-1 filter for Binance USD-M Perpetual contracts."""
-    excluded = exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"}
+    """Deterministic universe filter for Binance USD-M Perpetual contracts."""
+    excluded = exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "USD1", "USDD", "PYUSD", "RLUSD", "EUR"}
     ticker_map = {t["symbol"]: t for t in tickers_24h if "symbol" in t}
     candidates: list[AssetCandidate] = []
 
@@ -56,7 +57,8 @@ def filter_crypto_stage1(
         quote_vol = float(ticker.get("quoteVolume", 0) or 0)
         last_price = float(ticker.get("lastPrice", 0) or 0)
         pct_24h = float(ticker.get("priceChangePercent", 0) or 0)
-        if quote_vol < min_quote_volume_usd or last_price <= 0:
+        is_liquid = quote_vol >= min_quote_volume_usd
+        if last_price <= 0 or (not include_illiquid and not is_liquid):
             continue
 
         tick_size = None
@@ -76,22 +78,23 @@ def filter_crypto_stage1(
                 last_price=last_price,
                 price_change_24h_pct=pct_24h,
                 tick_size=tick_size,
-                is_liquid=True,
+                is_liquid=is_liquid,
             )
         )
 
     candidates.sort(key=lambda c: c.avg_daily_value, reverse=True)
-    return candidates[:max_candidates]
+    return candidates[:max_candidates] if max_candidates else candidates
 
 
 class BinanceFuturesProvider(MarketDataProvider):
-    """Binance USD-M Futures public API with automatic Bybit Linear fallback."""
+    """Binance USD-M Futures public API with Bybit Linear and Binance Vision fallback."""
 
     def __init__(
         self,
         min_quote_volume_usd: float = 5_000_000.0,
         exclude_bases: set[str] | None = None,
-        max_candidates: int = 150,
+        max_candidates: int | None = None,
+        include_illiquid: bool = True,
     ) -> None:
         self.fapi_base = os.getenv("BINANCE_FAPI_BASE_URL", "https://fapi.binance.com").rstrip("/")
         self.bybit_base = os.getenv("BYBIT_BASE_URL", "https://api.bybit.com").rstrip("/")
@@ -99,6 +102,7 @@ class BinanceFuturesProvider(MarketDataProvider):
         self.min_quote_volume_usd = min_quote_volume_usd
         self.exclude_bases = exclude_bases
         self.max_candidates = max_candidates
+        self.include_illiquid = include_illiquid
 
     async def fetch_universe(self) -> list[AssetCandidate]:
         timeout = httpx.Timeout(12.0, connect=4.0)
@@ -115,6 +119,7 @@ class BinanceFuturesProvider(MarketDataProvider):
                         min_quote_volume_usd=self.min_quote_volume_usd,
                         exclude_bases=self.exclude_bases,
                         max_candidates=self.max_candidates,
+                        include_illiquid=self.include_illiquid,
                     )
                 except Exception as exc:
                     _trip_circuit("binance_fapi")
@@ -132,7 +137,7 @@ class BinanceFuturesProvider(MarketDataProvider):
             return await self._fetch_universe_vision_spot(client)
 
     async def _fetch_universe_vision_spot(self, client: httpx.AsyncClient) -> list[AssetCandidate]:
-        excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"}
+        excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "USD1", "USDD", "PYUSD", "RLUSD", "EUR"}
         info_resp = await client.get(f"{self.vision_base}/api/v3/exchangeInfo")
         info_resp.raise_for_status()
         tick_resp = await client.get(f"{self.vision_base}/api/v3/ticker/24hr")
@@ -152,7 +157,8 @@ class BinanceFuturesProvider(MarketDataProvider):
             quote_vol = float(ticker.get("quoteVolume", 0) or 0)
             last_price = float(ticker.get("lastPrice", 0) or 0)
             pct_24h = float(ticker.get("priceChangePercent", 0) or 0)
-            if quote_vol < self.min_quote_volume_usd or last_price <= 0:
+            is_liquid = quote_vol >= self.min_quote_volume_usd
+            if last_price <= 0 or (not self.include_illiquid and not is_liquid):
                 continue
             tick_size = None
             for f in sym_info.get("filters", []):
@@ -171,14 +177,14 @@ class BinanceFuturesProvider(MarketDataProvider):
                     last_price=last_price,
                     price_change_24h_pct=pct_24h,
                     tick_size=tick_size,
-                    is_liquid=True,
+                    is_liquid=is_liquid,
                 )
             )
         out.sort(key=lambda c: c.avg_daily_value, reverse=True)
-        return out[: self.max_candidates]
+        return out[: self.max_candidates] if self.max_candidates else out
 
     async def _fetch_universe_bybit(self, client: httpx.AsyncClient) -> list[AssetCandidate]:
-        excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "EUR"}
+        excluded = self.exclude_bases or {"USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "USDE", "USD1", "USDD", "PYUSD", "RLUSD", "EUR"}
         inst_resp = await client.get(
             f"{self.bybit_base}/v5/market/instruments-info",
             params={"category": "linear", "limit": 1000},
@@ -208,7 +214,8 @@ class BinanceFuturesProvider(MarketDataProvider):
             vol = float(t.get("turnover24h", 0) or 0)
             price = float(t.get("lastPrice", 0) or 0)
             pct = float(t.get("price24hPcnt", 0) or 0) * 100.0
-            if vol < self.min_quote_volume_usd or price <= 0:
+            is_liquid = vol >= self.min_quote_volume_usd
+            if price <= 0 or (not self.include_illiquid and not is_liquid):
                 continue
             tick_size = float(item.get("priceFilter", {}).get("tickSize", 0) or 0) or None
             out.append(
@@ -222,11 +229,11 @@ class BinanceFuturesProvider(MarketDataProvider):
                     last_price=price,
                     price_change_24h_pct=pct,
                     tick_size=tick_size,
-                    is_liquid=True,
+                    is_liquid=is_liquid,
                 )
             )
         out.sort(key=lambda c: c.avg_daily_value, reverse=True)
-        return out[: self.max_candidates]
+        return out[: self.max_candidates] if self.max_candidates else out
 
     async def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 300) -> list[Candle]:
         timeout = httpx.Timeout(12.0, connect=4.0)

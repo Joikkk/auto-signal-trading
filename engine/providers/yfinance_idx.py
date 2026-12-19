@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,9 +14,8 @@ from engine.providers.base import AssetCandidate, Candle, MarketDataProvider
 
 logger = logging.getLogger(__name__)
 WIB = ZoneInfo("Asia/Jakarta")
+IDX_TICKERS_PATH = Path(__file__).resolve().parents[1] / "config" / "idx_tickers.txt"
 
-# Seed liquid IDX tickers (LQ45 / IDX80 core) used when full BEI ticker list CSV is not yet uploaded.
-# shortcut: static seed list of ~50 major IDX stocks; upgrade by importing full BEI ticker CSV via Admin UI.
 DEFAULT_IDX_SEED_CODES = [
     "BBCA", "BBRI", "BMRI", "BBNI", "TLKM", "ASII", "UNVR", "ICBP", "INDF", "KLBF",
     "CPIN", "AMRT", "ANTM", "INCO", "ADRO", "PTBA", "ITMG", "PGAS", "MEDC", "AKRA",
@@ -23,6 +23,18 @@ DEFAULT_IDX_SEED_CODES = [
     "TOWR", "TBIG", "SMGR", "INTP", "INKP", "TKIM", "UNTR", "JSMR", "BSDE", "CTRA",
     "PWON", "SMRA", "MIKA", "HEAL", "SILO", "ACES", "MAPI", "ERAA", "BRIS", "ARTO",
 ]
+
+
+def load_all_idx_codes() -> list[str]:
+    if IDX_TICKERS_PATH.exists():
+        codes = [
+            line.strip().upper()
+            for line in IDX_TICKERS_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if codes:
+            return codes
+    return DEFAULT_IDX_SEED_CODES
 
 
 def get_idx_session_status(
@@ -65,9 +77,10 @@ def filter_idx_stage1(
     min_price_idr: float = 51.0,
     fca_codes: set[str] | None = None,
     syariah_codes: set[str] | None = None,
-    max_candidates: int = 250,
+    max_candidates: int | None = 250,
+    include_illiquid: bool = False,
 ) -> list[AssetCandidate]:
-    """Deterministic Stage-1 liquidity filter for IDX stocks (PRD v1.1 Lampiran A.1)."""
+    """Deterministic IDX universe filter; flags `is_liquid` accurately and optionally keeps all stocks."""
     fca = fca_codes or set()
     syariah = syariah_codes or set()
     candidates: list[AssetCandidate] = []
@@ -78,8 +91,11 @@ def filter_idx_stage1(
         last_price = float(row.get("last_price", 0) or 0)
         avg_val = float(row.get("avg_daily_value", 0) or 0)
         pct = float(row.get("price_change_24h_pct", 0) or 0)
+        if last_price <= 0:
+            continue
 
-        if is_fca or last_price < min_price_idr or avg_val < min_avg_daily_value_idr:
+        is_liquid = (not is_fca) and (last_price >= min_price_idr) and (avg_val >= min_avg_daily_value_idr)
+        if not include_illiquid and not is_liquid:
             continue
 
         candidates.append(
@@ -94,39 +110,50 @@ def filter_idx_stage1(
                 last_price=last_price,
                 price_change_24h_pct=pct,
                 tick_size=None,
-                is_liquid=True,
-                is_fca=False,
+                is_liquid=is_liquid,
+                is_fca=is_fca,
                 is_syariah=base_code in syariah,
             )
         )
 
     candidates.sort(key=lambda c: c.avg_daily_value, reverse=True)
-    return candidates[:max_candidates]
+    return candidates[:max_candidates] if max_candidates else candidates
 
 
 class YFinanceIdxProvider(MarketDataProvider):
-    """Chunked Yahoo Finance (*.JK) provider with throttling to avoid 429 rate limits."""
+    """Chunked Yahoo Finance (*.JK) provider scanning ALL IDX stocks in batch passes."""
 
     def __init__(
         self,
         seed_codes: list[str] | None = None,
-        chunk_size: int = 45,
-        chunk_delay_sec: float = 2.5,
+        chunk_size: int = 50,
+        chunk_delay_sec: float = 2.0,
         min_avg_daily_value_idr: float = 1_000_000_000.0,
         min_price_idr: float = 51.0,
         fca_codes: set[str] | None = None,
         syariah_codes: set[str] | None = None,
+        include_illiquid: bool = True,
     ) -> None:
-        self.seed_codes = seed_codes or DEFAULT_IDX_SEED_CODES
+        self.seed_codes = seed_codes or load_all_idx_codes()
         self.chunk_size = chunk_size
         self.chunk_delay_sec = chunk_delay_sec
         self.min_avg_daily_value_idr = min_avg_daily_value_idr
         self.min_price_idr = min_price_idr
         self.fca_codes = fca_codes or set()
         self.syariah_codes = syariah_codes or set()
+        self.include_illiquid = include_illiquid
 
-    async def fetch_universe(self) -> list[AssetCandidate]:
+    async def fetch_universe_with_1d_candles(
+        self,
+    ) -> tuple[list[AssetCandidate], dict[str, list[Candle]]]:
+        """
+        Downloads 1 year of daily OHLCV for ALL IDX stocks in ~20 chunked requests.
+        Returns both the full AssetCandidate list (with accurate `is_liquid`) AND 1D candles map
+        so the engine can analyze every stock without making 900+ separate Yahoo requests.
+        """
         rows: list[dict[str, Any]] = []
+        candles_by_symbol: dict[str, list[Candle]] = {}
+
         for idx in range(0, len(self.seed_codes), self.chunk_size):
             chunk = self.seed_codes[idx : idx + self.chunk_size]
             tickers = [f"{code}.JK" for code in chunk]
@@ -134,7 +161,7 @@ class YFinanceIdxProvider(MarketDataProvider):
                 df = await asyncio.to_thread(
                     yf.download,
                     tickers=tickers,
-                    period="1mo",
+                    period="1y",
                     interval="1d",
                     group_by="ticker",
                     progress=False,
@@ -145,7 +172,7 @@ class YFinanceIdxProvider(MarketDataProvider):
                     sub = df[sym] if len(chunk) > 1 and sym in df else df
                     if sub is None or sub.empty:
                         continue
-                    sub = sub.dropna(subset=["Close", "Volume"])
+                    sub = sub.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
                     if len(sub) < 2:
                         continue
                     last_close = float(sub["Close"].iloc[-1])
@@ -161,18 +188,36 @@ class YFinanceIdxProvider(MarketDataProvider):
                             "avg_daily_value": avg_val_20d,
                         }
                     )
+                    candles_by_symbol[sym] = [
+                        Candle(
+                            ts_ms=int(pd.Timestamp(ts).timestamp() * 1000),
+                            open=float(r["Open"]),
+                            high=float(r["High"]),
+                            low=float(r["Low"]),
+                            close=float(r["Close"]),
+                            volume=float(r.get("Volume", 0) or 0),
+                        )
+                        for ts, r in sub.tail(300).iterrows()
+                    ]
             except Exception as exc:
-                logger.warning("yfinance IDX chunk %d failed: %s", idx, exc)
+                logger.warning("yfinance IDX chunk %d failed: %r", idx, exc)
             if idx + self.chunk_size < len(self.seed_codes):
                 await asyncio.sleep(self.chunk_delay_sec)
 
-        return filter_idx_stage1(
+        candidates = filter_idx_stage1(
             rows,
             min_avg_daily_value_idr=self.min_avg_daily_value_idr,
             min_price_idr=self.min_price_idr,
             fca_codes=self.fca_codes,
             syariah_codes=self.syariah_codes,
+            max_candidates=None if self.include_illiquid else 250,
+            include_illiquid=self.include_illiquid,
         )
+        return candidates, candles_by_symbol
+
+    async def fetch_universe(self) -> list[AssetCandidate]:
+        candidates, _ = await self.fetch_universe_with_1d_candles()
+        return candidates
 
     async def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 300) -> list[Candle]:
         tf_cfg = {
@@ -196,19 +241,17 @@ class YFinanceIdxProvider(MarketDataProvider):
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         df = df.dropna(subset=["Open", "High", "Low", "Close"]).tail(limit)
-        candles: list[Candle] = []
-        for ts, row in df.iterrows():
-            candles.append(
-                Candle(
-                    ts_ms=int(pd.Timestamp(ts).timestamp() * 1000),
-                    open=float(row["Open"]),
-                    high=float(row["High"]),
-                    low=float(row["Low"]),
-                    close=float(row["Close"]),
-                    volume=float(row.get("Volume", 0) or 0),
-                )
+        return [
+            Candle(
+                ts_ms=int(pd.Timestamp(ts).timestamp() * 1000),
+                open=float(row["Open"]),
+                high=float(row["High"]),
+                low=float(row["Low"]),
+                close=float(row["Close"]),
+                volume=float(row.get("Volume", 0) or 0),
             )
-        return candles
+            for ts, row in df.iterrows()
+        ]
 
     async def fetch_fundamental_snapshot(self, symbol: str) -> dict[str, Any]:
         """Auto-fetches IDX fundamental metrics from Yahoo Finance (nullable fields preserved)."""
@@ -231,5 +274,5 @@ class YFinanceIdxProvider(MarketDataProvider):
         try:
             return await asyncio.to_thread(_load)
         except Exception as exc:
-            logger.warning("yfinance fundamental fetch failed for %s: %s", symbol, exc)
+            logger.warning("yfinance fundamental fetch failed for %s: %r", symbol, exc)
             return {"symbol": symbol}
