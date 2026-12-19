@@ -94,22 +94,32 @@ export function TakeTradeModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-xs sm:items-center sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Kunci dan Ambil Trade"
+    >
       <form
         onSubmit={handleConfirm}
-        className="w-full max-w-md space-y-4 rounded-xl border border-slate-800 bg-[#121826] p-5 text-xs"
+        className="safe-bottom max-h-[90dvh] w-full max-w-md space-y-4 overflow-y-auto overscroll-contain rounded-t-2xl border border-slate-800 bg-[#121826] p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] text-xs sm:rounded-xl sm:p-5"
       >
-        <div className="flex items-center justify-between">
-          <div>
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
             <h2 className="text-sm font-semibold text-slate-100">
               Kunci &amp; Ambil Trade — {signal.assets?.base_code ?? signal.asset_id.slice(0, 6)}
             </h2>
-            <p className="text-[11px] text-slate-400">
+            <p className="mt-0.5 text-[11px] text-slate-400">
               {signal.strategy_type.toUpperCase()} • {signal.direction} ({signal.timeframe}) — Angka SL/TP terkunci permanen.
             </p>
           </div>
-          <button type="button" onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-800">
-            <X className="h-4 w-4" />
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup Modal"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-slate-100 active:bg-slate-800 sm:h-8 sm:w-8 sm:rounded"
+          >
+            <X className="h-5 w-5 sm:h-4 sm:w-4" aria-hidden="true" />
           </button>
         </div>
 
@@ -129,7 +139,7 @@ export function TakeTradeModal({
               required
               value={entryPrice}
               onChange={(e) => setEntryPrice(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-slate-100"
+              className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-base text-slate-100 sm:min-h-0 sm:px-2.5 sm:py-1.5 sm:text-xs"
             />
           </div>
           <div>
@@ -141,7 +151,7 @@ export function TakeTradeModal({
               step="any"
               value={capital}
               onChange={(e) => setCapital(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-slate-100"
+              className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-base text-slate-100 sm:min-h-0 sm:px-2.5 sm:py-1.5 sm:text-xs"
             />
           </div>
           <div>
@@ -151,7 +161,7 @@ export function TakeTradeModal({
               step="0.1"
               value={riskPct}
               onChange={(e) => setRiskPct(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-slate-100"
+              className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-base text-slate-100 sm:min-h-0 sm:px-2.5 sm:py-1.5 sm:text-xs"
             />
           </div>
           {signal.market === "crypto" && (
@@ -164,21 +174,21 @@ export function TakeTradeModal({
                 step="1"
                 value={leverage}
                 onChange={(e) => setLeverage(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-slate-100"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-base text-slate-100 sm:min-h-0 sm:px-2.5 sm:py-1.5 sm:text-xs"
               />
             </div>
           )}
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-slate-900/50 p-3">
-          <div className="flex justify-between text-slate-300">
+          <div className="flex justify-between gap-2 text-slate-300">
             <span>Estimasi Ukuran Posisi:</span>
             <strong className="font-mono text-emerald-300">
               {positionSize.toLocaleString("en-US")} {signal.market === "idx" ? "lot (×100 lbr)" : "unit"}
             </strong>
           </div>
           {liqPrice !== null && (
-            <div className="mt-1 flex justify-between text-slate-400">
+            <div className="mt-1 flex justify-between gap-2 text-slate-400">
               <span>Estimasi Harga Likuidasi ({levNum}x):</span>
               <strong className={`font-mono ${liqCloserThanSl ? "text-rose-400" : "text-amber-300"}`}>
                 {liqPrice}
@@ -189,7 +199,7 @@ export function TakeTradeModal({
 
         {liqCloserThanSl && (
           <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-rose-300">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
               <strong>Konfirmasi Diblokir:</strong> Harga likuidasi ({liqPrice}) lebih dekat dari Stop Loss ({sl}). Turunkan leverage agar SL selalu tercapai sebelum likuidasi.
             </span>
@@ -203,7 +213,7 @@ export function TakeTradeModal({
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Mis. Entry breakout volume besar"
-            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100"
+            className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-100 sm:min-h-0 sm:px-2.5 sm:py-1.5 sm:text-xs"
           />
         </div>
 
@@ -212,9 +222,9 @@ export function TakeTradeModal({
         <button
           type="submit"
           disabled={saving || liqCloserThanSl}
-          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 py-2 font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex min-h-[48px] w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 active:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[40px] sm:py-2 sm:text-xs"
         >
-          <Lock className="h-3.5 w-3.5" />
+          <Lock className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
           {saving ? "Menyimpan..." : "Kunci & Simpan ke Active Trades"}
         </button>
       </form>

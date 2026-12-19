@@ -87,20 +87,20 @@ export default function SignalDetailPage() {
   });
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-dvh">
       <TopBar />
-      <main className="mx-auto max-w-7xl space-y-4 px-4 py-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+      <main className="mx-auto max-w-7xl space-y-3 px-3 py-3 md:space-y-4 md:px-4 md:py-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="flex min-w-0 items-start gap-2.5 sm:items-center sm:gap-3">
             <Link
               href="/"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-3 text-xs font-medium text-slate-300 active:bg-slate-800 hover:bg-slate-800 md:min-h-0 md:px-2.5 md:py-1.5"
             >
-              <ArrowLeft className="h-3.5 w-3.5" /> Board
+              <ArrowLeft className="h-4 w-4 md:h-3.5 md:w-3.5" aria-hidden="true" /> Board
             </Link>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-base font-semibold text-slate-100">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h1 className="text-sm font-semibold text-slate-100 sm:text-base">
                   {signal.assets?.display_name ?? signal.assets?.symbol} —{" "}
                   <span className="capitalize">{signal.strategy_type}</span> ({signal.timeframe})
                 </h1>
@@ -110,9 +110,9 @@ export default function SignalDetailPage() {
                   </span>
                 )}
               </div>
-              <p className="text-xs text-slate-400">
+              <p className="mt-0.5 text-[11px] text-slate-400 sm:text-xs">
                 Terbit {formatRelativeAge(signal.created_at)} • Versi {signal.strategy_version}
-                {signal.data_delay_seconds > 60 ? ` • Delay data ${Math.round(signal.data_delay_seconds / 60)}m` : ""}
+                {signal.data_delay_seconds > 60 ? ` • Delay ${Math.round(signal.data_delay_seconds / 60)}m` : ""}
               </p>
             </div>
           </div>
@@ -120,23 +120,23 @@ export default function SignalDetailPage() {
           {alreadyTaken ? (
             <Link
               href="/trades"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 active:bg-sky-500/30 sm:w-auto md:min-h-0 md:py-2"
             >
-              <CheckCircle2 className="h-3.5 w-3.5" /> Sudah Diambil — Lihat Trade
+              <CheckCircle2 className="h-4 w-4 md:h-3.5 md:w-3.5" aria-hidden="true" /> Sudah Diambil — Lihat Trade
             </Link>
           ) : (
             <button
               type="button"
               onClick={() => setShowTradeModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-slate-950 hover:bg-emerald-400 active:bg-emerald-400 sm:w-auto md:min-h-0 md:py-2"
             >
-              <Lock className="h-3.5 w-3.5" /> Kunci &amp; Ambil Trade
+              <Lock className="h-4 w-4 md:h-3.5 md:w-3.5" aria-hidden="true" /> Kunci &amp; Ambil Trade
             </button>
           )}
         </div>
 
-        <div className="grid gap-4 lg:grid-cols-3">
-          <div className="lg:col-span-2">
+        <div className="grid gap-3 md:gap-4 lg:grid-cols-3">
+          <div className="min-w-0 lg:col-span-2">
             <TradingChart
               market={signal.market}
               symbol={signal.assets?.symbol ?? ""}
@@ -155,7 +155,7 @@ export default function SignalDetailPage() {
             />
           </div>
 
-          <div className="space-y-4 text-xs">
+          <div className="min-w-0 space-y-3 text-xs md:space-y-4">
             {/* Live Validity & Immutable Trade Plan */}
             <section className="rounded-xl border border-slate-800 bg-[#121826] p-4 space-y-3">
               <div className="flex items-center justify-between">

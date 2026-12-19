@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { LineChart, Lock, Star } from "lucide-react";
+import { LineChart, Lock, SlidersHorizontal, Star } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
@@ -19,6 +19,7 @@ export default function HomePage() {
   const [syariahOnly, setSyariahOnly] = useState(false);
   const [validityFilter, setValidityFilter] = useState<"active" | "ideal" | "all">("active");
   const [minScore, setMinScore] = useState(65);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const [signals, setSignals] = useState<SignalRow[]>([]);
   const [assets, setAssets] = useState<AssetRow[]>([]);
@@ -156,139 +157,196 @@ export default function HomePage() {
     [assets, market, syariahOnly]
   );
 
+  const activeFilterCount =
+    (scoreMode !== "combined" ? 1 : 0) +
+    (strategyFilter !== "all" ? 1 : 0) +
+    (market === "crypto" && directionFilter !== "ALL" ? 1 : 0) +
+    (market === "idx" && syariahOnly ? 1 : 0) +
+    (validityFilter !== "active" ? 1 : 0) +
+    (minScore !== 65 ? 1 : 0);
+
   return (
-    <div className="min-h-screen">
+    <div className="min-h-dvh">
       <TopBar activeMarket={market} onMarketChange={setMarket} />
 
-      <main className="mx-auto max-w-7xl space-y-5 px-4 py-5">
-        {/* View Tabs & Summary */}
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#121826] p-4">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+      <main className="mx-auto max-w-7xl space-y-3 px-3 py-3 md:space-y-5 md:px-4 md:py-5">
+        {/* Compact View Tabs & Summary */}
+        <section className="rounded-xl border border-slate-800 bg-[#121826] p-2 md:flex md:flex-wrap md:items-center md:justify-between md:gap-3 md:p-4">
+          <div
+            className="grid grid-cols-3 gap-1 text-[11px] font-medium md:flex md:flex-wrap md:items-center md:gap-2 md:text-xs"
+            role="tablist"
+            aria-label="Tampilan Board"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={viewTab === "signals"}
               onClick={() => setViewTab("signals")}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
                 viewTab === "signals"
                   ? "bg-emerald-500/20 text-emerald-300"
                   : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               }`}
             >
-              Top 50 Sinyal ({top50Signals.length})
+              Top 50 <span className="font-mono">({top50Signals.length})</span>
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={viewTab === "watchlist"}
               onClick={() => setViewTab("watchlist")}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
                 viewTab === "watchlist"
                   ? "bg-amber-500/20 text-amber-300"
                   : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               }`}
             >
-              My Watchlist ({watchlistAssets.length})
+              Watchlist <span className="font-mono">({watchlistAssets.length})</span>
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={viewTab === "universe"}
               onClick={() => setViewTab("universe")}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
                 viewTab === "universe"
                   ? "bg-sky-500/20 text-sky-300"
                   : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               }`}
             >
-              Universe Likuid ({universeAssets.length})
+              Universe <span className="font-mono">({universeAssets.length})</span>
             </button>
           </div>
 
-          <div className="text-xs text-slate-400">
+          <div className="mt-2 px-1 text-[11px] text-slate-400 md:mt-0 md:px-0 md:text-xs">
             {market === "crypto"
-              ? "Kripto • 1 Aset = 1 Baris (Strict Threshold ≥ 65 & R:R ≥ 1:1.5)"
-              : "Saham IDX (BEI) • 1 Aset = 1 Baris (Delay Data Intraday ~15m)"}
+              ? "Kripto • 1 Aset = 1 Baris (Skor ≥ 65 & R:R ≥ 1:1.5)"
+              : "Saham IDX (BEI) • 1 Aset = 1 Baris (Delay ~15m)"}
           </div>
         </section>
 
-        {/* Filter Bar */}
+        {/* Compact Collapsible Filter Bar on Mobile, Inline on Desktop */}
         {viewTab === "signals" && (
-          <section className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-[#121826] p-3.5 text-xs">
-            <select
-              value={scoreMode}
-              onChange={(e) => setScoreMode(e.target.value as ScoreMode)}
-              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
-            >
-              <option value="combined">Metode: Gabungan</option>
-              <option value="technical">Metode: Teknikal</option>
-              <option value="context">
-                Metode: {market === "crypto" ? "Sentimen" : "Fundamental"}
-              </option>
-            </select>
-
-            <select
-              value={strategyFilter}
-              onChange={(e) => setStrategyFilter(e.target.value as "all" | StrategyType)}
-              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
-            >
-              <option value="all">Tipe: Semua Strategi</option>
-              <option value="scalping">Scalping</option>
-              <option value="intraday">Intraday</option>
-              <option value="breakout">Breakout</option>
-              <option value="swing">Swing / Hold</option>
-            </select>
-
-            {market === "crypto" ? (
-              <select
-                value={directionFilter}
-                onChange={(e) => setDirectionFilter(e.target.value as "ALL" | "LONG")}
-                className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
+          <section className="rounded-xl border border-slate-800 bg-[#121826] p-2.5 text-xs md:p-3.5">
+            {/* Mobile compact toggle row */}
+            <div className="flex items-center justify-between gap-2 md:hidden">
+              <button
+                type="button"
+                onClick={() => setFiltersOpen((prev) => !prev)}
+                aria-expanded={filtersOpen}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
               >
-                <option value="ALL">Arah: LONG &amp; SHORT</option>
-                <option value="LONG">Arah: LONG saja</option>
-              </select>
-            ) : (
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={syariahOnly}
-                  onChange={(e) => setSyariahOnly(e.target.checked)}
-                  className="accent-sky-400"
-                />
-                Hanya Syariah (ISSI)
-              </label>
-            )}
+                <SlidersHorizontal className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                <span>Filter</span>
+                {activeFilterCount > 0 && (
+                  <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
+                    {activeFilterCount}
+                  </span>
+                )}
+              </button>
 
-            <select
-              value={validityFilter}
-              onChange={(e) => setValidityFilter(e.target.value as "active" | "ideal" | "all")}
-              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200"
+              <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-slate-400">
+                <span className="truncate rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1">
+                  Skor ≥ <strong className="font-mono text-slate-200">{minScore}</strong>
+                </span>
+                <span className="truncate rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1 capitalize">
+                  {validityFilter === "active" ? "Aktif" : validityFilter === "ideal" ? "Ideal" : "Semua"}
+                </span>
+              </div>
+            </div>
+
+            <div
+              className={`${
+                filtersOpen ? "mt-3 grid" : "hidden"
+              } grid-cols-1 gap-2.5 sm:grid-cols-2 md:mt-0 md:flex md:flex-wrap md:items-center md:gap-3`}
             >
-              <option value="active">Status: IDEAL + LATE</option>
-              <option value="ideal">Status: Hanya IDEAL</option>
-              <option value="all">Status: Termasuk Riwayat</option>
-            </select>
+              <select
+                value={scoreMode}
+                onChange={(e) => setScoreMode(e.target.value as ScoreMode)}
+                aria-label="Metode Skor"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
+              >
+                <option value="combined">Metode: Gabungan</option>
+                <option value="technical">Metode: Teknikal</option>
+                <option value="context">
+                  Metode: {market === "crypto" ? "Sentimen" : "Fundamental"}
+                </option>
+              </select>
 
-            <label className="ml-auto inline-flex items-center gap-2 text-slate-300">
-              <span>Min Skor: <strong>{minScore}/100</strong></span>
-              <input
-                type="range"
-                min={65}
-                max={95}
-                step={5}
-                value={minScore}
-                onChange={(e) => setMinScore(Number(e.target.value))}
-                className="w-24 accent-emerald-500"
-              />
-            </label>
+              <select
+                value={strategyFilter}
+                onChange={(e) => setStrategyFilter(e.target.value as "all" | StrategyType)}
+                aria-label="Tipe Strategi"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
+              >
+                <option value="all">Tipe: Semua Strategi</option>
+                <option value="scalping">Scalping</option>
+                <option value="intraday">Intraday</option>
+                <option value="breakout">Breakout</option>
+                <option value="swing">Swing / Hold</option>
+              </select>
+
+              {market === "crypto" ? (
+                <select
+                  value={directionFilter}
+                  onChange={(e) => setDirectionFilter(e.target.value as "ALL" | "LONG")}
+                  aria-label="Arah Sinyal"
+                  className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
+                >
+                  <option value="ALL">Arah: LONG &amp; SHORT</option>
+                  <option value="LONG">Arah: LONG saja</option>
+                </select>
+              ) : (
+                <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs">
+                  <input
+                    type="checkbox"
+                    checked={syariahOnly}
+                    onChange={(e) => setSyariahOnly(e.target.checked)}
+                    className="h-4 w-4 accent-sky-400"
+                  />
+                  Hanya Syariah (ISSI)
+                </label>
+              )}
+
+              <select
+                value={validityFilter}
+                onChange={(e) => setValidityFilter(e.target.value as "active" | "ideal" | "all")}
+                aria-label="Status Validitas"
+                className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
+              >
+                <option value="active">Status: IDEAL + LATE</option>
+                <option value="ideal">Status: Hanya IDEAL</option>
+                <option value="all">Status: Termasuk Riwayat</option>
+              </select>
+
+              <label className="flex min-h-[44px] items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-300 sm:col-span-2 md:ml-auto md:min-h-0 md:justify-start md:border-0 md:bg-transparent md:p-0">
+                <span>
+                  Min Skor: <strong className="font-mono text-slate-100">{minScore}/100</strong>
+                </span>
+                <input
+                  type="range"
+                  min={65}
+                  max={95}
+                  step={5}
+                  value={minScore}
+                  onChange={(e) => setMinScore(Number(e.target.value))}
+                  className="h-2 w-32 accent-emerald-500 md:w-24"
+                />
+              </label>
+            </div>
           </section>
         )}
 
         {!configured ? (
-          <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-5 text-sm text-amber-200">
+          <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 text-sm text-amber-200 md:p-5">
             Tambahkan <code>NEXT_PUBLIC_SUPABASE_URL</code> dan <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> di Vercel.
           </section>
         ) : authRequired ? (
-          <section className="rounded-xl border border-slate-800 bg-[#121826] p-8 text-center">
+          <section className="rounded-xl border border-slate-800 bg-[#121826] p-6 text-center md:p-8">
             <p className="text-sm text-slate-300">Silakan masuk dengan akun Supabase Anda.</p>
             <Link
               href="/login"
-              className="mt-4 inline-block rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              className="mt-4 inline-flex min-h-[44px] items-center justify-center rounded-lg bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 md:text-xs"
             >
               Masuk ke Dashboard
             </Link>
@@ -299,16 +357,16 @@ export default function HomePage() {
           </div>
         ) : viewTab === "signals" ? (
           top50Signals.length === 0 ? (
-            <div className="rounded-xl border border-slate-800 bg-[#121826] p-8 text-center text-xs text-slate-400">
+            <div className="rounded-xl border border-slate-800 bg-[#121826] p-6 text-center text-xs text-slate-400 md:p-8">
               <p className="text-sm font-medium text-slate-200">
                 Belum ada sinyal aktif yang lolos Strict Threshold (Skor ≥ {minScore}/100 &amp; R:R ≥ 1:1.5).
               </p>
-              <p className="mt-1">
+              <p className="mt-1.5 leading-relaxed">
                 Sistem tidak memaksakan sinyal lemah. Kamu tetap bisa membuka tab{" "}
                 <button
                   type="button"
                   onClick={() => setViewTab("universe")}
-                  className="text-emerald-400 underline"
+                  className="inline-flex min-h-[32px] items-center font-medium text-emerald-400 underline"
                 >
                   Universe Likuid
                 </button>{" "}
@@ -316,232 +374,502 @@ export default function HomePage() {
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#121826]">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="px-3 py-3">#</th>
-                    <th className="px-3 py-3">Aset</th>
-                    <th className="px-3 py-3">Strategi</th>
-                    <th className="px-3 py-3">Status &amp; Freshness</th>
-                    <th className="px-3 py-3">Skor</th>
-                    <th className="px-3 py-3">Entry Zone / SL / TP1</th>
-                    <th className="px-3 py-3 text-right">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {top50Signals.map((s, idx) => {
-                    const score = Math.round(scoreFor(s));
-                    const curPrice = s.assets?.last_price ?? s.signal_close_price;
-                    const live = computeLiveValidity({
-                      direction: s.direction,
-                      entryMin: Number(s.entry_min),
-                      entryMax: Number(s.entry_max),
-                      stopLoss: Number(s.stop_loss),
-                      tp1: Number(s.tp1),
-                      currentPrice: Number(curPrice),
-                      expiresAt: s.expires_at,
-                    });
-                    const badgeClass =
-                      live.status === "IDEAL"
-                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                        : live.status === "LATE"
-                        ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
-                        : "bg-slate-800 text-slate-400 border-slate-700";
+            <>
+              {/* Mobile Card Stack */}
+              <div className="space-y-3 md:hidden">
+                {top50Signals.map((s, idx) => {
+                  const score = Math.round(scoreFor(s));
+                  const curPrice = s.assets?.last_price ?? s.signal_close_price;
+                  const live = computeLiveValidity({
+                    direction: s.direction,
+                    entryMin: Number(s.entry_min),
+                    entryMax: Number(s.entry_max),
+                    stopLoss: Number(s.stop_loss),
+                    tp1: Number(s.tp1),
+                    currentPrice: Number(curPrice),
+                    expiresAt: s.expires_at,
+                  });
+                  const badgeClass =
+                    live.status === "IDEAL"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      : live.status === "LATE"
+                      ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                      : "bg-slate-800 text-slate-400 border-slate-700";
 
-                    return (
-                      <tr key={s.id} className="hover:bg-slate-800/40">
-                        <td className="px-3 py-3 text-slate-500">{idx + 1}</td>
-                        <td className="px-3 py-3">
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void toggleWatchlist(s.asset_id)}
-                              className="text-slate-500 hover:text-amber-400"
-                              title="Pin Watchlist"
-                            >
-                              <Star
-                                className={`h-3.5 w-3.5 ${
-                                  watchlistIds.has(s.asset_id) ? "fill-amber-400 text-amber-400" : ""
+                  return (
+                    <article
+                      key={s.id}
+                      className="space-y-3 rounded-xl border border-slate-800 bg-[#121826] p-3.5"
+                    >
+                      {/* Top row: Rank, Star, Symbol, Direction, Score */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="w-5 shrink-0 font-mono text-[11px] text-slate-500">
+                            {idx + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void toggleWatchlist(s.asset_id)}
+                            aria-label={
+                              watchlistIds.has(s.asset_id)
+                                ? "Hapus dari Watchlist"
+                                : "Pin ke Watchlist"
+                            }
+                            className="-ml-1 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-500 active:bg-slate-800 hover:text-amber-400"
+                          >
+                            <Star
+                              className={`h-4 w-4 ${
+                                watchlistIds.has(s.asset_id) ? "fill-amber-400 text-amber-400" : ""
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-bold text-slate-100">
+                                {s.assets?.base_code ?? s.asset_id.slice(0, 6)}
+                              </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  s.direction === "LONG"
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : "bg-rose-500/20 text-rose-300"
                                 }`}
-                              />
-                            </button>
-                            <div>
-                              <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
-                                <span>{s.assets?.base_code ?? s.asset_id.slice(0, 6)}</span>
-                                <span
-                                  className={`rounded px-1.5 py-0.5 text-[10px] ${
-                                    s.direction === "LONG"
-                                      ? "bg-emerald-500/20 text-emerald-300"
-                                      : "bg-rose-500/20 text-rose-300"
-                                  }`}
-                                >
-                                  {s.direction}
+                              >
+                                {s.direction}
+                              </span>
+                              {activeTradeAssetIds.has(s.asset_id) && (
+                                <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                  Di-Trade
                                 </span>
-                                {activeTradeAssetIds.has(s.asset_id) && (
-                                  <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-                                    Sedang Di-Trade
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-slate-500">{s.assets?.symbol}</div>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                              <span className="capitalize">
+                                {s.strategy_type} ({s.timeframe})
+                              </span>
+                              {s.is_delayed_beta && (
+                                <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-300">
+                                  Beta
+                                </span>
+                              )}
                             </div>
                           </div>
-                        </td>
-                        <td className="px-3 py-3">
-                          <div className="capitalize text-slate-200">
-                            {s.strategy_type} ({s.timeframe})
+                        </div>
+
+                        <div className="shrink-0 text-right">
+                          <div className="font-mono text-sm font-bold text-emerald-300">
+                            {score}
+                            <span className="text-[10px] font-normal text-slate-500">/100</span>
                           </div>
-                          {s.is_delayed_beta && (
-                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
-                              Delayed / Beta
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-3 py-3">
-                          <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${badgeClass}`}>
-                            {live.status}
-                            {live.status === "LATE" ? ` • R:R 1:${live.liveRr}` : ""}
-                          </span>
-                          {live.nearSlWarning && (
-                            <div className="mt-0.5 text-[10px] text-amber-400">Dekat SL</div>
-                          )}
-                          <div className="mt-0.5 text-[10px] text-slate-500">
-                            {formatRelativeAge(s.created_at)}
-                            {s.data_delay_seconds > 60 ? ` • delay ${Math.round(s.data_delay_seconds / 60)}m` : ""}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3">
-                          <div className="font-mono font-semibold text-slate-100">Skor {score}/100</div>
-                          <div className="mt-1 h-1.5 w-20 overflow-hidden rounded-full bg-slate-800">
+                          <div className="mt-1 h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
                             <div
                               className="h-full bg-emerald-400"
                               style={{ width: `${Math.min(100, score)}%` }}
                             />
                           </div>
-                        </td>
-                        <td className="px-3 py-3 font-mono text-[11px]">
-                          <div className="text-sky-300">
-                            Entry: {s.entry_min} – {s.entry_max}
+                        </div>
+                      </div>
+
+                      {/* Status & Freshness */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`inline-block rounded border px-2 py-0.5 font-medium ${badgeClass}`}>
+                            {live.status}
+                            {live.status === "LATE" ? ` • R:R 1:${live.liveRr}` : ""}
+                          </span>
+                          {live.nearSlWarning && (
+                            <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-400">
+                              Dekat SL
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-slate-500">
+                          {formatRelativeAge(s.created_at)}
+                          {s.data_delay_seconds > 60 ? ` • delay ${Math.round(s.data_delay_seconds / 60)}m` : ""}
+                        </span>
+                      </div>
+
+                      {/* Entry / SL / TP1 compact grid */}
+                      <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/70 p-2 font-mono text-[11px]">
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-slate-500">Entry</div>
+                          <div className="truncate text-sky-300">
+                            {s.entry_min}–{s.entry_max}
                           </div>
-                          <div className="text-rose-400">SL: {s.stop_loss}</div>
-                          <div className="text-emerald-400">
-                            TP1: {s.tp1} (1:{s.initial_rr})
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <Link
-                              href={`/signal/${s.id}`}
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-500"
-                            >
-                              <LineChart className="h-3.5 w-3.5" /> Chart
-                            </Link>
-                            {activeTradeAssetIds.has(s.asset_id) ? (
-                              <Link
-                                href="/trades"
-                                className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
-                              >
-                                Sudah Diambil
-                              </Link>
-                            ) : (
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-slate-500">SL</div>
+                          <div className="truncate text-rose-400">{s.stop_loss}</div>
+                        </div>
+                        <div className="min-w-0 text-right">
+                          <div className="text-[10px] text-slate-500">TP1 (1:{s.initial_rr})</div>
+                          <div className="truncate text-emerald-400">{s.tp1}</div>
+                        </div>
+                      </div>
+
+                      {/* Actions */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <Link
+                          href={`/signal/${s.id}`}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
+                        >
+                          <LineChart className="h-4 w-4" aria-hidden="true" /> Chart
+                        </Link>
+                        {activeTradeAssetIds.has(s.asset_id) ? (
+                          <Link
+                            href="/trades"
+                            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 text-xs font-semibold text-sky-300 active:bg-sky-500/25"
+                          >
+                            Sudah Diambil
+                          </Link>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setTradeModalSignal(s)}
+                            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-semibold text-slate-950 active:bg-emerald-400"
+                          >
+                            <Lock className="h-3.5 w-3.5" aria-hidden="true" /> Ambil
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table */}
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label="Tabel Top 50 Sinyal"
+                className="hidden overflow-x-auto rounded-xl border border-slate-800 bg-[#121826] md:block"
+              >
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 border-b border-slate-800 bg-[#121826] text-slate-400">
+                    <tr>
+                      <th className="px-3 py-3">#</th>
+                      <th className="px-3 py-3">Aset</th>
+                      <th className="px-3 py-3">Strategi</th>
+                      <th className="px-3 py-3">Status &amp; Freshness</th>
+                      <th className="px-3 py-3">Skor</th>
+                      <th className="px-3 py-3">Entry Zone / SL / TP1</th>
+                      <th className="px-3 py-3 text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {top50Signals.map((s, idx) => {
+                      const score = Math.round(scoreFor(s));
+                      const curPrice = s.assets?.last_price ?? s.signal_close_price;
+                      const live = computeLiveValidity({
+                        direction: s.direction,
+                        entryMin: Number(s.entry_min),
+                        entryMax: Number(s.entry_max),
+                        stopLoss: Number(s.stop_loss),
+                        tp1: Number(s.tp1),
+                        currentPrice: Number(curPrice),
+                        expiresAt: s.expires_at,
+                      });
+                      const badgeClass =
+                        live.status === "IDEAL"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                          : live.status === "LATE"
+                          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                          : "bg-slate-800 text-slate-400 border-slate-700";
+
+                      return (
+                        <tr key={s.id} className="hover:bg-slate-800/40">
+                          <td className="px-3 py-3 text-slate-500">{idx + 1}</td>
+                          <td className="px-3 py-3">
+                            <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => setTradeModalSignal(s)}
-                                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                                onClick={() => void toggleWatchlist(s.asset_id)}
+                                className="text-slate-500 hover:text-amber-400"
+                                title="Pin Watchlist"
+                                aria-label={
+                                  watchlistIds.has(s.asset_id)
+                                    ? "Hapus dari Watchlist"
+                                    : "Pin ke Watchlist"
+                                }
                               >
-                                <Lock className="h-3 w-3" /> Ambil
+                                <Star
+                                  className={`h-3.5 w-3.5 ${
+                                    watchlistIds.has(s.asset_id) ? "fill-amber-400 text-amber-400" : ""
+                                  }`}
+                                  aria-hidden="true"
+                                />
                               </button>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                                  <span>{s.assets?.base_code ?? s.asset_id.slice(0, 6)}</span>
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[10px] ${
+                                      s.direction === "LONG"
+                                        ? "bg-emerald-500/20 text-emerald-300"
+                                        : "bg-rose-500/20 text-rose-300"
+                                    }`}
+                                  >
+                                    {s.direction}
+                                  </span>
+                                  {activeTradeAssetIds.has(s.asset_id) && (
+                                    <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                      Sedang Di-Trade
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-500">{s.assets?.symbol}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-3">
+                            <div className="capitalize text-slate-200">
+                              {s.strategy_type} ({s.timeframe})
+                            </div>
+                            {s.is_delayed_beta && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                Delayed / Beta
+                              </span>
                             )}
+                          </td>
+                          <td className="px-3 py-3">
+                            <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${badgeClass}`}>
+                              {live.status}
+                              {live.status === "LATE" ? ` • R:R 1:${live.liveRr}` : ""}
+                            </span>
+                            {live.nearSlWarning && (
+                              <div className="mt-0.5 text-[10px] text-amber-400">Dekat SL</div>
+                            )}
+                            <div className="mt-0.5 text-[10px] text-slate-500">
+                              {formatRelativeAge(s.created_at)}
+                              {s.data_delay_seconds > 60 ? ` • delay ${Math.round(s.data_delay_seconds / 60)}m` : ""}
+                            </div>
+                          </td>
+                          <td className="px-3 py-3">
+                            <div className="font-mono font-semibold text-slate-100">Skor {score}/100</div>
+                            <div className="mt-1 h-1.5 w-20 overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className="h-full bg-emerald-400"
+                                style={{ width: `${Math.min(100, score)}%` }}
+                              />
+                            </div>
+                          </td>
+                          <td className="px-3 py-3 font-mono text-[11px]">
+                            <div className="text-sky-300">
+                              Entry: {s.entry_min} – {s.entry_max}
+                            </div>
+                            <div className="text-rose-400">SL: {s.stop_loss}</div>
+                            <div className="text-emerald-400">
+                              TP1: {s.tp1} (1:{s.initial_rr})
+                            </div>
+                          </td>
+                          <td className="px-3 py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <Link
+                                href={`/signal/${s.id}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-500"
+                              >
+                                <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Chart
+                              </Link>
+                              {activeTradeAssetIds.has(s.asset_id) ? (
+                                <Link
+                                  href="/trades"
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                                >
+                                  Sudah Diambil
+                                </Link>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setTradeModalSignal(s)}
+                                  className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                                >
+                                  <Lock className="h-3 w-3" aria-hidden="true" /> Ambil
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )
+        ) : (
+          <>
+            {/* Mobile Compact Card List for Watchlist & Universe */}
+            <div className="space-y-2.5 md:hidden">
+              {(viewTab === "watchlist" ? watchlistAssets : universeAssets).length === 0 ? (
+                <div className="rounded-xl border border-slate-800 bg-[#121826] p-6 text-center text-xs text-slate-400">
+                  {viewTab === "watchlist"
+                    ? "Belum ada aset di Watchlist."
+                    : "Belum ada aset likuid."}
+                </div>
+              ) : (
+                (viewTab === "watchlist" ? watchlistAssets : universeAssets).map((asset, idx) => (
+                  <article
+                    key={asset.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#121826] p-3"
+                  >
+                    <div className="flex min-w-0 items-center gap-1">
+                      <span className="w-5 shrink-0 font-mono text-[11px] text-slate-500">
+                        {idx + 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void toggleWatchlist(asset.id)}
+                        aria-label={
+                          watchlistIds.has(asset.id)
+                            ? "Hapus dari Watchlist"
+                            : "Pin ke Watchlist"
+                        }
+                        className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-500 active:bg-slate-800 hover:text-amber-400"
+                      >
+                        <Star
+                          className={`h-4 w-4 ${
+                            watchlistIds.has(asset.id) ? "fill-amber-400 text-amber-400" : ""
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1 font-semibold text-slate-100">
+                          <span className="text-sm">{asset.base_code}</span>
+                          {asset.is_syariah && (
+                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                              ISSI
+                            </span>
+                          )}
+                          {activeTradeAssetIds.has(asset.id) && (
+                            <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                              Di-Trade
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 font-mono text-[11px]">
+                          <span className="text-slate-200">
+                            {asset.last_price != null ? asset.last_price.toLocaleString("en-US") : "—"}
+                          </span>
+                          <span
+                            className={
+                              (asset.price_change_24h_pct ?? 0) >= 0
+                                ? "text-emerald-400"
+                                : "text-rose-400"
+                            }
+                          >
+                            {asset.price_change_24h_pct != null
+                              ? `${asset.price_change_24h_pct >= 0 ? "+" : ""}${asset.price_change_24h_pct.toFixed(2)}%`
+                              : "—"}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <Link
+                      href={`/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`}
+                      className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
+                    >
+                      <LineChart className="h-4 w-4" aria-hidden="true" /> Chart
+                    </Link>
+                  </article>
+                ))
+              )}
+            </div>
+
+            {/* Desktop Table */}
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label={viewTab === "watchlist" ? "Tabel Watchlist" : "Tabel Universe Likuid"}
+              className="hidden overflow-x-auto rounded-xl border border-slate-800 bg-[#121826] md:block"
+            >
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 border-b border-slate-800 bg-[#121826] text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3">#</th>
+                    <th className="px-4 py-3">Simbol</th>
+                    <th className="px-4 py-3 text-right">Harga Terakhir</th>
+                    <th className="px-4 py-3 text-right">24h %</th>
+                    <th className="px-4 py-3 text-right">
+                      {market === "crypto" ? "Vol 24h (USD)" : "Avg Val 20D (IDR)"}
+                    </th>
+                    <th className="px-4 py-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {(viewTab === "watchlist" ? watchlistAssets : universeAssets).map((asset, idx) => (
+                    <tr key={asset.id} className="hover:bg-slate-800/40">
+                      <td className="px-4 py-3 text-slate-500">{idx + 1}</td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void toggleWatchlist(asset.id)}
+                            className="text-slate-500 hover:text-amber-400"
+                            aria-label={
+                              watchlistIds.has(asset.id)
+                                ? "Hapus dari Watchlist"
+                                : "Pin ke Watchlist"
+                            }
+                          >
+                            <Star
+                              className={`h-3.5 w-3.5 ${
+                                watchlistIds.has(asset.id) ? "fill-amber-400 text-amber-400" : ""
+                              }`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          <div>
+                            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                              <span>{asset.base_code}</span>
+                              {asset.is_syariah && (
+                                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                  ISSI
+                                </span>
+                              )}
+                              {activeTradeAssetIds.has(asset.id) && (
+                                <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                  Sedang Di-Trade
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500">{asset.symbol}</div>
                           </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-slate-200">
+                        {asset.last_price != null ? asset.last_price.toLocaleString("en-US") : "—"}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right font-mono ${
+                          (asset.price_change_24h_pct ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        {asset.price_change_24h_pct != null
+                          ? `${asset.price_change_24h_pct >= 0 ? "+" : ""}${asset.price_change_24h_pct.toFixed(2)}%`
+                          : "—"}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-slate-300">
+                        {asset.avg_daily_value != null
+                          ? Math.round(asset.avg_daily_value).toLocaleString("en-US")
+                          : "—"}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <Link
+                          href={`/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                        >
+                          <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Buka Chart
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-          )
-        ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#121826]">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="px-4 py-3">#</th>
-                  <th className="px-4 py-3">Simbol</th>
-                  <th className="px-4 py-3 text-right">Harga Terakhir</th>
-                  <th className="px-4 py-3 text-right">24h %</th>
-                  <th className="px-4 py-3 text-right">
-                    {market === "crypto" ? "Vol 24h (USD)" : "Avg Val 20D (IDR)"}
-                  </th>
-                  <th className="px-4 py-3 text-right">Aksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {(viewTab === "watchlist" ? watchlistAssets : universeAssets).map((asset, idx) => (
-                  <tr key={asset.id} className="hover:bg-slate-800/40">
-                    <td className="px-4 py-3 text-slate-500">{idx + 1}</td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void toggleWatchlist(asset.id)}
-                          className="text-slate-500 hover:text-amber-400"
-                        >
-                          <Star
-                            className={`h-3.5 w-3.5 ${
-                              watchlistIds.has(asset.id) ? "fill-amber-400 text-amber-400" : ""
-                            }`}
-                          />
-                        </button>
-                        <div>
-                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
-                            <span>{asset.base_code}</span>
-                            {asset.is_syariah && (
-                              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
-                                ISSI
-                              </span>
-                            )}
-                            {activeTradeAssetIds.has(asset.id) && (
-                              <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-                                Sedang Di-Trade
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500">{asset.symbol}</div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-slate-200">
-                      {asset.last_price != null ? asset.last_price.toLocaleString("en-US") : "—"}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right font-mono ${
-                        (asset.price_change_24h_pct ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
-                      }`}
-                    >
-                      {asset.price_change_24h_pct != null
-                        ? `${asset.price_change_24h_pct >= 0 ? "+" : ""}${asset.price_change_24h_pct.toFixed(2)}%`
-                        : "—"}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-slate-300">
-                      {asset.avg_daily_value != null
-                        ? Math.round(asset.avg_daily_value).toLocaleString("en-US")
-                        : "—"}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <Link
-                        href={`/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                      >
-                        <LineChart className="h-3.5 w-3.5" /> Buka Chart
-                      </Link>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          </>
         )}
       </main>
 

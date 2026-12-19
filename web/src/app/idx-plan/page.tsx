@@ -90,64 +90,72 @@ export default function IdxNextDayPlanPage() {
   const nextDateLabel = useMemo(() => getNextTradingDateLabel(holidays), [holidays]);
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-dvh">
       <TopBar />
-      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 text-xs">
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-[#121826] p-5">
-          <div>
+      <main className="mx-auto max-w-7xl space-y-3 px-3 py-3 text-xs md:space-y-5 md:px-4 md:py-6">
+        <section className="flex flex-col gap-3 rounded-xl border border-sky-500/30 bg-[#121826] p-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between md:p-5">
+          <div className="min-w-0">
             <div className="inline-flex items-center gap-2 text-sky-300">
-              <CalendarClock className="h-4 w-4" />
+              <CalendarClock className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span className="font-semibold uppercase tracking-wide">IDX Next-Day Buy Plan</span>
             </div>
-            <h1 className="mt-1 text-lg font-semibold text-slate-100">
+            <h1 className="mt-1 text-base font-semibold text-slate-100 md:text-lg">
               Rencana Beli Saham BEI — {nextDateLabel}
             </h1>
-            <p className="mt-1 text-slate-400">
+            <p className="mt-1 leading-relaxed text-slate-400">
               Hingga Top 50 saham IDX terbaik (Swing &amp; Breakout, 1 saham = 1 baris, bebas FCA). Daftar ini juga dikirim otomatis ke email setiap hari bursa pukul 18:00 WIB.
             </p>
           </div>
-          <span className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 font-mono text-sky-300">
+          <span className="w-fit shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 font-mono text-sky-300">
             {planRows.length} / 50 saham siap pantau
           </span>
         </section>
 
-        <section className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-[#121826] p-3.5">
-          <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+        <section className="space-y-2.5 rounded-xl border border-slate-800 bg-[#121826] p-3 md:flex md:flex-wrap md:items-center md:gap-3 md:space-y-0 md:p-3.5">
+          <div
+            className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 md:inline-flex"
+            role="tablist"
+            aria-label="Filter Setup IDX"
+          >
             {(["all", "swing", "breakout"] as const).map((t) => (
               <button
                 key={t}
                 type="button"
+                role="tab"
+                aria-selected={setupFilter === t}
                 onClick={() => setSetupFilter(t)}
-                className={`rounded-md px-3 py-1 capitalize transition ${
+                className={`min-h-[44px] rounded-md px-2 py-1.5 text-[11px] font-medium capitalize transition md:min-h-0 md:px-3 md:py-1 md:text-xs ${
                   setupFilter === t
                     ? "bg-sky-500/20 text-sky-300"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {t === "all" ? "Semua Setup" : t === "swing" ? "Swing / Hold" : "Breakout"}
+                {t === "all" ? "Semua" : t === "swing" ? "Swing" : "Breakout"}
               </button>
             ))}
           </div>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200">
-            <input
-              type="checkbox"
-              checked={syariahOnly}
-              onChange={(e) => setSyariahOnly(e.target.checked)}
-              className="accent-sky-400"
-            />
-            Hanya Syariah (ISSI)
-          </label>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:flex md:items-center md:gap-3">
+            <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200 md:min-h-0">
+              <input
+                type="checkbox"
+                checked={syariahOnly}
+                onChange={(e) => setSyariahOnly(e.target.checked)}
+                className="h-4 w-4 accent-sky-400 md:h-3.5 md:w-3.5"
+              />
+              Hanya Syariah (ISSI)
+            </label>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200">
-            <input
-              type="checkbox"
-              checked={liquidOnly}
-              onChange={(e) => setLiquidOnly(e.target.checked)}
-              className="accent-emerald-400"
-            />
-            Hanya Likuid (≥ Rp 1M/hari)
-          </label>
+            <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200 md:min-h-0">
+              <input
+                type="checkbox"
+                checked={liquidOnly}
+                onChange={(e) => setLiquidOnly(e.target.checked)}
+                className="h-4 w-4 accent-emerald-400 md:h-3.5 md:w-3.5"
+              />
+              Likuid (≥ Rp 1M/hari)
+            </label>
+          </div>
         </section>
 
         {loading ? (
@@ -155,7 +163,7 @@ export default function IdxNextDayPlanPage() {
             Memuat IDX Next-Day Buy Plan...
           </div>
         ) : planRows.length === 0 ? (
-          <div className="rounded-xl border border-slate-800 bg-[#121826] p-8 text-center text-slate-400">
+          <div className="rounded-xl border border-slate-800 bg-[#121826] p-6 text-center text-slate-400 md:p-8">
             <p className="text-sm font-medium text-slate-200">
               Belum ada saham IDX yang lolos filter ketat untuk rencana beli besok.
             </p>
@@ -164,34 +172,28 @@ export default function IdxNextDayPlanPage() {
             </p>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#121826]">
-            <table className="w-full text-left">
-              <thead className="border-b border-slate-800 text-slate-400">
-                <tr>
-                  <th className="px-3 py-3">#</th>
-                  <th className="px-3 py-3">Emiten</th>
-                  <th className="px-3 py-3">Setup</th>
-                  <th className="px-3 py-3">Skor</th>
-                  <th className="px-3 py-3">Rencana Entry / SL / TP</th>
-                  <th className="px-3 py-3">Batas Batal</th>
-                  <th className="px-3 py-3">Alasan Utama</th>
-                  <th className="px-3 py-3 text-right">Aksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {planRows.map((s, idx) => {
-                  const missedLevel = Number(
-                    (Number(s.entry_max) + 0.45 * (Number(s.tp1) - Number(s.entry_max))).toFixed(1)
-                  );
-                  const mainReason =
-                    (s.rule_breakdown?.checks ?? []).find((c) => c.passed)?.label ??
-                    "Setup teknikal valid";
-                  return (
-                    <tr key={s.id} className="hover:bg-slate-800/40">
-                      <td className="px-3 py-3 text-slate-500">{idx + 1}</td>
-                      <td className="px-3 py-3">
-                        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
-                          <span>{s.assets?.base_code ?? s.asset_id.slice(0, 6)}</span>
+          <>
+            {/* Mobile Card Stack */}
+            <div className="space-y-3 md:hidden">
+              {planRows.map((s, idx) => {
+                const missedLevel = Number(
+                  (Number(s.entry_max) + 0.45 * (Number(s.tp1) - Number(s.entry_max))).toFixed(1)
+                );
+                const mainReason =
+                  (s.rule_breakdown?.checks ?? []).find((c) => c.passed)?.label ??
+                  "Setup teknikal valid";
+                return (
+                  <article
+                    key={s.id}
+                    className="space-y-2.5 rounded-xl border border-slate-800 bg-[#121826] p-3.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-slate-500">#{idx + 1}</span>
+                          <span className="text-sm font-bold text-slate-100">
+                            {s.assets?.base_code ?? s.asset_id.slice(0, 6)}
+                          </span>
                           {s.assets?.is_syariah && (
                             <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
                               ISSI
@@ -204,70 +206,195 @@ export default function IdxNextDayPlanPage() {
                           )}
                           {activeTradeAssetIds.has(s.asset_id) && (
                             <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-                              Sedang Di-Trade
+                              Di-Trade
                             </span>
                           )}
                         </div>
-                        <div className="font-mono text-[11px] text-slate-500">
-                          Close: {s.signal_close_price}
+                        <div className="mt-0.5 text-[11px] text-slate-400">
+                          <span className="capitalize">
+                            {s.strategy_type} ({s.timeframe})
+                          </span>{" "}
+                          • Close <span className="font-mono text-slate-200">{s.signal_close_price}</span>
                         </div>
-                      </td>
-                      <td className="px-3 py-3 capitalize text-slate-200">
-                        {s.strategy_type} ({s.timeframe})
-                      </td>
-                      <td className="px-3 py-3 font-mono">
-                        <div className="font-semibold text-emerald-300">
-                          Skor {Math.round(Number(s.confidence_score))}/100
+                      </div>
+                      <div className="shrink-0 text-right font-mono">
+                        <div className="text-sm font-bold text-emerald-300">
+                          {Math.round(Number(s.confidence_score))}
+                          <span className="text-[10px] font-normal text-slate-500">/100</span>
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          T:{Math.round(Number(s.tech_score))} / F:{Math.round(Number(s.context_score))}
+                          T:{Math.round(Number(s.tech_score))} F:{Math.round(Number(s.context_score))}
                         </div>
-                      </td>
-                      <td className="px-3 py-3 font-mono text-[11px]">
-                        <div className="text-sky-300">Entry: {s.entry_min} – {s.entry_max}</div>
-                        <div className="text-rose-400">SL: {s.stop_loss}</div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/70 p-2 font-mono text-[11px]">
+                      <div>
+                        <div className="text-[10px] text-slate-500">Entry</div>
+                        <div className="text-sky-300">
+                          {s.entry_min} – {s.entry_max}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-500">SL</div>
+                        <div className="text-rose-400">{s.stop_loss}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-500">TP1 / TP2 / TP3</div>
                         <div className="text-emerald-400">
-                          TP: {s.tp1} / {s.tp2} / {s.tp3}
+                          {s.tp1} / {s.tp2} / {s.tp3}
                         </div>
-                      </td>
-                      <td className="px-3 py-3 font-mono text-[11px] text-amber-300">
-                        &gt; {missedLevel} atau &lt; {s.stop_loss}
-                      </td>
-                      <td className="max-w-[220px] px-3 py-3 text-[11px] text-slate-300">
-                        {mainReason}
-                      </td>
-                      <td className="px-3 py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <Link
-                            href={`/signal/${s.id}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-500"
-                          >
-                            <LineChart className="h-3.5 w-3.5" /> Chart
-                          </Link>
-                          {activeTradeAssetIds.has(s.asset_id) ? (
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-500">Batas Batal</div>
+                        <div className="text-amber-300">
+                          &gt;{missedLevel} / &lt;{s.stop_loss}
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] leading-snug text-slate-300">{mainReason}</p>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <Link
+                        href={`/signal/${s.id}`}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
+                      >
+                        <LineChart className="h-4 w-4" aria-hidden="true" /> Chart
+                      </Link>
+                      {activeTradeAssetIds.has(s.asset_id) ? (
+                        <Link
+                          href="/trades"
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 text-xs font-semibold text-sky-300 active:bg-sky-500/25"
+                        >
+                          Sudah Diambil
+                        </Link>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setTradeModalSignal(s)}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-semibold text-slate-950 active:bg-emerald-400"
+                        >
+                          <Lock className="h-3.5 w-3.5" aria-hidden="true" /> Ambil
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table */}
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="Tabel IDX Next-Day Buy Plan"
+              className="hidden overflow-x-auto rounded-xl border border-slate-800 bg-[#121826] md:block"
+            >
+              <table className="w-full text-left">
+                <thead className="sticky top-0 border-b border-slate-800 bg-[#121826] text-slate-400">
+                  <tr>
+                    <th className="px-3 py-3">#</th>
+                    <th className="px-3 py-3">Emiten</th>
+                    <th className="px-3 py-3">Setup</th>
+                    <th className="px-3 py-3">Skor</th>
+                    <th className="px-3 py-3">Rencana Entry / SL / TP</th>
+                    <th className="px-3 py-3">Batas Batal</th>
+                    <th className="px-3 py-3">Alasan Utama</th>
+                    <th className="px-3 py-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {planRows.map((s, idx) => {
+                    const missedLevel = Number(
+                      (Number(s.entry_max) + 0.45 * (Number(s.tp1) - Number(s.entry_max))).toFixed(1)
+                    );
+                    const mainReason =
+                      (s.rule_breakdown?.checks ?? []).find((c) => c.passed)?.label ??
+                      "Setup teknikal valid";
+                    return (
+                      <tr key={s.id} className="hover:bg-slate-800/40">
+                        <td className="px-3 py-3 text-slate-500">{idx + 1}</td>
+                        <td className="px-3 py-3">
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
+                            <span>{s.assets?.base_code ?? s.asset_id.slice(0, 6)}</span>
+                            {s.assets?.is_syariah && (
+                              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                ISSI
+                              </span>
+                            )}
+                            {s.assets && !s.assets.is_liquid && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                Non-Likuid
+                              </span>
+                            )}
+                            {activeTradeAssetIds.has(s.asset_id) && (
+                              <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                Sedang Di-Trade
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            Close: {s.signal_close_price}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 capitalize text-slate-200">
+                          {s.strategy_type} ({s.timeframe})
+                        </td>
+                        <td className="px-3 py-3 font-mono">
+                          <div className="font-semibold text-emerald-300">
+                            Skor {Math.round(Number(s.confidence_score))}/100
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            T:{Math.round(Number(s.tech_score))} / F:{Math.round(Number(s.context_score))}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px]">
+                          <div className="text-sky-300">Entry: {s.entry_min} – {s.entry_max}</div>
+                          <div className="text-rose-400">SL: {s.stop_loss}</div>
+                          <div className="text-emerald-400">
+                            TP: {s.tp1} / {s.tp2} / {s.tp3}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px] text-amber-300">
+                          &gt; {missedLevel} atau &lt; {s.stop_loss}
+                        </td>
+                        <td className="max-w-[220px] px-3 py-3 text-[11px] text-slate-300">
+                          {mainReason}
+                        </td>
+                        <td className="px-3 py-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
                             <Link
-                              href="/trades"
-                              className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                              href={`/signal/${s.id}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-500"
                             >
-                              Sudah Diambil
+                              <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Chart
                             </Link>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setTradeModalSignal(s)}
-                              className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-                            >
-                              <Lock className="h-3 w-3" /> Ambil
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                            {activeTradeAssetIds.has(s.asset_id) ? (
+                              <Link
+                                href="/trades"
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                              >
+                                Sudah Diambil
+                              </Link>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setTradeModalSignal(s)}
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                              >
+                                <Lock className="h-3 w-3" aria-hidden="true" /> Ambil
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </main>
 

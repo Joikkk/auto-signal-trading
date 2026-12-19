@@ -83,8 +83,14 @@ export function TradingChart({
 
     const onResize = () => chart?.resize();
     window.addEventListener("resize", onResize);
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => chart?.resize())
+        : null;
+    if (ro && containerRef.current) ro.observe(containerRef.current);
     return () => {
       window.removeEventListener("resize", onResize);
+      ro?.disconnect();
       if (containerRef.current) dispose(containerRef.current);
       chartRef.current = null;
     };
@@ -254,19 +260,24 @@ export function TradingChart({
   };
 
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#121826]">
-      {/* TradingView-style Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1">
+    <div className="w-full max-w-full min-w-0 overflow-hidden rounded-xl border border-slate-800 bg-[#121826]">
+      {/* TradingView-style Toolbar: scrollable single-row pills on mobile */}
+      <div className="space-y-1.5 border-b border-slate-800 px-2.5 py-2 text-xs md:flex md:flex-wrap md:items-center md:justify-between md:gap-2 md:space-y-0 md:px-3">
+        <div
+          className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto"
+          role="group"
+          aria-label="Pilih Timeframe"
+        >
           {tfs.map((item) => (
             <button
               key={item}
               type="button"
               onClick={() => setTf(item)}
-              className={`rounded px-2 py-1 font-medium transition ${
+              aria-pressed={tf === item}
+              className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition md:min-h-0 md:rounded md:px-2 md:py-1 ${
                 tf === item
                   ? "bg-emerald-500/20 text-emerald-300"
-                  : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  : "text-slate-400 hover:bg-slate-800 hover:text-slate-200 active:bg-slate-800"
               }`}
             >
               {item.toUpperCase()}
@@ -275,16 +286,21 @@ export function TradingChart({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1">
+        <div
+          className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto"
+          role="group"
+          aria-label="Indikator Chart"
+        >
           {INDICATORS.map((ind) => (
             <button
               key={ind}
               type="button"
               onClick={() => toggleIndicator(ind)}
-              className={`rounded border px-2 py-0.5 text-[11px] transition ${
+              aria-pressed={activeIndicators.includes(ind)}
+              className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition md:min-h-0 md:rounded md:px-2 md:py-0.5 ${
                 activeIndicators.includes(ind)
                   ? "border-sky-500/40 bg-sky-500/15 text-sky-300"
-                  : "border-slate-800 text-slate-400 hover:text-slate-200"
+                  : "border-slate-800 text-slate-400 hover:text-slate-200 active:bg-slate-800"
               }`}
             >
               {ind}
@@ -294,15 +310,19 @@ export function TradingChart({
       </div>
 
       {/* Drawing Tools & Overlay Toggles */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0e1420] px-3 py-1.5 text-[11px]">
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="mr-1 text-slate-500">Gambar:</span>
+      <div className="space-y-1.5 border-b border-slate-800/80 bg-[#0e1420] px-2.5 py-1.5 text-[11px] md:flex md:flex-wrap md:items-center md:justify-between md:gap-2 md:space-y-0 md:px-3">
+        <div
+          className="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto"
+          role="group"
+          aria-label="Alat Gambar Chart"
+        >
+          <span className="mr-0.5 shrink-0 text-slate-500">Gambar:</span>
           {DRAW_TOOLS.map((tool) => (
             <button
               key={tool.id}
               type="button"
               onClick={() => chartRef.current?.createOverlay({ name: tool.id, groupId: "user_draw" })}
-              className="rounded border border-slate-800 px-2 py-0.5 text-slate-300 hover:border-slate-600 hover:bg-slate-800"
+              className="min-h-[36px] shrink-0 whitespace-nowrap rounded-md border border-slate-800 px-2.5 py-1 text-slate-300 hover:border-slate-600 hover:bg-slate-800 active:bg-slate-800 md:min-h-0 md:rounded md:px-2 md:py-0.5"
             >
               {tool.label}
             </button>
@@ -310,41 +330,42 @@ export function TradingChart({
           <button
             type="button"
             onClick={() => chartRef.current?.removeOverlay({ groupId: "user_draw" })}
-            className="inline-flex items-center gap-1 rounded border border-slate-800 px-2 py-0.5 text-rose-300 hover:bg-rose-500/10"
+            className="inline-flex min-h-[36px] shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800 px-2.5 py-1 text-rose-300 hover:bg-rose-500/10 active:bg-rose-500/15 md:min-h-0 md:rounded md:px-2 md:py-0.5"
             title="Hapus gambar manual"
+            aria-label="Hapus semua gambar manual"
           >
-            <Trash2 className="h-3 w-3" /> Hapus
+            <Trash2 className="h-3.5 w-3.5 md:h-3 md:w-3" aria-hidden="true" /> Hapus
           </button>
         </div>
 
-        <div className="flex items-center gap-3 text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 md:justify-end md:gap-3">
           {signalOverlay && (
-            <>
-              <label className="inline-flex cursor-pointer items-center gap-1">
+            <div className="flex items-center gap-3">
+              <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
                 <input
                   type="checkbox"
                   checked={showSignalLines}
                   onChange={(e) => setShowSignalLines(e.target.checked)}
-                  className="accent-emerald-500"
+                  className="h-4 w-4 accent-emerald-500 md:h-3.5 md:w-3.5"
                 />
-                Entry/SL/TP
+                <span>Entry/SL/TP</span>
               </label>
-              <label className="inline-flex cursor-pointer items-center gap-1">
+              <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
                 <input
                   type="checkbox"
                   checked={showSrZones}
                   onChange={(e) => setShowSrZones(e.target.checked)}
-                  className="accent-amber-500"
+                  className="h-4 w-4 accent-amber-500 md:h-3.5 md:w-3.5"
                 />
-                S&amp;R
+                <span>S&amp;R</span>
               </label>
-            </>
+            </div>
           )}
-          <span className="text-slate-500">{statusMsg}</span>
+          <span className="truncate text-[10px] text-slate-500 md:text-[11px]">{statusMsg}</span>
         </div>
       </div>
 
-      <div ref={containerRef} className="h-[460px] w-full" />
+      <div ref={containerRef} className="h-[320px] w-full min-w-0 sm:h-[400px] lg:h-[460px]" />
     </div>
   );
 }

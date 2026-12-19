@@ -85,23 +85,29 @@ export default function PerformancePage() {
   }, [rows, marketFilter]);
 
   return (
-    <div className="min-h-screen">
+    <div className="min-h-dvh">
       <TopBar />
-      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <main className="mx-auto max-w-7xl space-y-4 px-3 py-3 text-xs md:space-y-5 md:px-4 md:py-6">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
           <div>
-            <h1 className="text-lg font-semibold text-slate-100">Auto Forward-Test Analytics</h1>
+            <h1 className="text-base font-semibold text-slate-100 md:text-lg">Auto Forward-Test Analytics</h1>
             <p className="text-slate-400">
               Pelacakan shadow otomatis seluruh sinyal terbit (exit bertahap 1/3 + BE setelah TP1, bersih setelah biaya).
             </p>
           </div>
-          <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+          <div
+            className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 sm:inline-flex"
+            role="tablist"
+            aria-label="Filter Pasar Performa"
+          >
             {(["all", "crypto", "idx"] as const).map((m) => (
               <button
                 key={m}
                 type="button"
+                role="tab"
+                aria-selected={marketFilter === m}
                 onClick={() => setMarketFilter(m)}
-                className={`rounded-md px-3 py-1 uppercase ${
+                className={`min-h-[44px] rounded-md px-3 py-1.5 uppercase transition md:min-h-0 md:py-1 ${
                   marketFilter === m
                     ? "bg-emerald-500/20 text-emerald-300"
                     : "text-slate-400 hover:text-slate-200"
@@ -119,24 +125,57 @@ export default function PerformancePage() {
           </div>
         ) : (
           <>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-2.5 md:gap-3 lg:grid-cols-5">
               {[
                 { label: "Total / Terisi", val: `${stats.total} / ${stats.filled}` },
                 { label: "Win Rate", val: `${stats.winRate.toFixed(1)}%` },
                 { label: "Profit Factor", val: stats.profitFactor.toFixed(2) },
                 { label: "Rata-rata R (Bersih)", val: `${stats.avgR >= 0 ? "+" : ""}${stats.avgR.toFixed(3)}R` },
                 { label: "Total Kumulatif R", val: `${stats.totalR >= 0 ? "+" : ""}${stats.totalR.toFixed(2)}R` },
-              ].map((card) => (
-                <div key={card.label} className="rounded-xl border border-slate-800 bg-[#121826] p-4">
-                  <div className="text-slate-400">{card.label}</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-slate-100">{card.val}</div>
+              ].map((card, i) => (
+                <div
+                  key={card.label}
+                  className={`rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4 ${
+                    i === 4 ? "col-span-2 lg:col-span-1" : ""
+                  }`}
+                >
+                  <div className="text-[11px] text-slate-400">{card.label}</div>
+                  <div className="mt-1 font-mono text-base font-semibold text-slate-100 md:text-lg">
+                    {card.val}
+                  </div>
                 </div>
               ))}
             </div>
 
-            <section className="rounded-xl border border-slate-800 bg-[#121826] p-4">
+            <section className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
               <h2 className="mb-3 text-sm font-semibold text-slate-100">Kalibrasi Skor vs Win Rate Nyata</h2>
-              <table className="w-full text-left">
+
+              {/* Mobile Compact List */}
+              <div className="space-y-2 md:hidden">
+                {stats.buckets.map((b) => (
+                  <div
+                    key={b.label}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 p-3 font-mono"
+                  >
+                    <div>
+                      <div className="text-xs font-semibold text-slate-200">Skor {b.label}</div>
+                      <div className="text-[11px] text-slate-400">{b.count} sampel terisi</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-xs font-semibold text-emerald-300">
+                        WR {b.winRate.toFixed(1)}%
+                      </div>
+                      <div className="text-[11px] text-slate-300">
+                        {b.avgR >= 0 ? "+" : ""}
+                        {b.avgR.toFixed(3)}R
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table */}
+              <table className="hidden w-full text-left md:table">
                 <thead className="border-b border-slate-800 text-slate-400">
                   <tr>
                     <th className="py-2">Rentang Skor</th>

@@ -33,10 +33,10 @@ export default function LoginPage() {
   };
 
   return (
-    <main className="mx-auto flex min-h-[80vh] max-w-md items-center justify-center px-4">
+    <main className="mx-auto flex min-h-[80dvh] max-w-md items-center justify-center px-4 py-6">
       <form
         onSubmit={handleSubmit}
-        className="w-full space-y-4 rounded-xl border border-slate-800 bg-[#121826] p-6"
+        className="w-full space-y-4 rounded-xl border border-slate-800 bg-[#121826] p-5 sm:p-6"
       >
         <div>
           <h1 className="text-lg font-semibold text-slate-100">Masuk Auto-Signal</h1>
@@ -56,9 +56,10 @@ export default function LoginPage() {
           <input
             type="email"
             required
+            autoComplete="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-emerald-500"
+            className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-100 outline-none focus:border-emerald-500 sm:text-sm"
           />
         </div>
 
@@ -67,16 +68,17 @@ export default function LoginPage() {
           <input
             type="password"
             required
+            autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-emerald-500"
+            className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-100 outline-none focus:border-emerald-500 sm:text-sm"
           />
         </div>
 
         <button
           type="submit"
           disabled={loading}
-          className="w-full rounded-lg bg-emerald-500 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-60"
+          className="min-h-[48px] w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 active:bg-emerald-400 disabled:opacity-60"
         >
           {loading ? "Memproses..." : "Masuk"}
         </button>
