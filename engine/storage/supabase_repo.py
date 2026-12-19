@@ -3,14 +3,23 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from supabase import Client, create_client
 
 from engine.providers.base import AssetCandidate, Candle
+from engine.strategies.multi_strategy import SignalDraft
 
 logger = logging.getLogger(__name__)
+
+
+def score_bucket_for(score: float) -> str:
+    if score >= 85:
+        return "85+"
+    if score >= 75:
+        return "75-84"
+    return "65-74"
 
 
 class SupabaseRepo:
@@ -69,6 +78,18 @@ class SupabaseRepo:
         ).execute()
         return len(rows)
 
+    def fetch_assets_map(self, market: str) -> dict[str, dict[str, Any]]:
+        if not self.client:
+            return {}
+        resp = (
+            self.client.table("assets")
+            .select("id, symbol, base_code, sector, tick_size, last_price, price_change_24h_pct, is_liquid")
+            .eq("market", market)
+            .eq("is_active", True)
+            .execute()
+        )
+        return {str(row["symbol"]): row for row in (resp.data or [])}
+
     def fetch_idx_holidays(self) -> set[str]:
         if not self.client:
             return set()
@@ -95,7 +116,6 @@ class SupabaseRepo:
     def upload_ohlcv_snapshot(
         self, market: str, symbol: str, timeframe: str, candles: list[Candle]
     ) -> None:
-        """Uploads compact OHLCV JSON snapshot to private Supabase Storage bucket `ohlcv`."""
         if not self.client or not candles:
             return
         storage_path = f"{market}/{symbol}/{timeframe}.json"
@@ -105,3 +125,337 @@ class SupabaseRepo:
             file=payload,
             file_options={"content-type": "application/json", "upsert": "true"},
         )
+
+    def upsert_crypto_sentiment(
+        self, asset_id: str, payload: dict[str, Any], sentiment_score: float
+    ) -> None:
+        if not self.client:
+            return
+        self.client.table("crypto_sentiments").upsert(
+            {
+                "asset_id": asset_id,
+                "fear_greed_index": payload.get("fear_greed_index"),
+                "funding_rate": payload.get("funding_rate"),
+                "open_interest_usd": payload.get("open_interest_usd"),
+                "oi_change_24h_pct": payload.get("oi_change_24h_pct"),
+                "long_short_ratio": payload.get("long_short_ratio"),
+                "taker_buy_sell_ratio": payload.get("taker_buy_sell_ratio"),
+                "sentiment_score": sentiment_score,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).execute()
+
+    def fetch_idx_fundamental_override(self, asset_id: str) -> dict[str, Any] | None:
+        if not self.client:
+            return None
+        resp = (
+            self.client.table("idx_fundamental_overrides")
+            .select("*")
+            .eq("asset_id", asset_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return rows[0] if rows else None
+
+    def upsert_idx_fundamental(
+        self,
+        asset_id: str,
+        metrics: dict[str, Any],
+        score: float,
+        completeness: float,
+        data_source: str = "auto_yfinance",
+        fiscal_period: str | None = None,
+    ) -> None:
+        if not self.client:
+            return
+        self.client.table("idx_fundamentals").upsert(
+            {
+                "asset_id": asset_id,
+                "per": metrics.get("per"),
+                "pbv": metrics.get("pbv"),
+                "roe_pct": metrics.get("roe_pct"),
+                "der": metrics.get("der"),
+                "npm_pct": metrics.get("npm_pct"),
+                "eps_growth_yoy_pct": metrics.get("eps_growth_yoy_pct"),
+                "revenue_growth_yoy_pct": metrics.get("revenue_growth_yoy_pct"),
+                "dividend_yield_pct": metrics.get("dividend_yield_pct"),
+                "market_cap_idr": metrics.get("market_cap_idr"),
+                "fundamental_score": score,
+                "completeness_ratio": completeness,
+                "data_source": data_source,
+                "fiscal_period": fiscal_period,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).execute()
+
+    def has_active_or_cooldown_signal(
+        self, asset_id: str, strategy_type: str, direction: str, cooldown_minutes: int
+    ) -> bool:
+        """PRD v1.1 Sec 5.6: block new signal if IDEAL/LATE exists or within strategy cooldown."""
+        if not self.client:
+            return False
+        active_resp = (
+            self.client.table("signals")
+            .select("id")
+            .eq("asset_id", asset_id)
+            .eq("strategy_type", strategy_type)
+            .eq("direction", direction)
+            .in_("validity_status", ["IDEAL", "LATE"])
+            .limit(1)
+            .execute()
+        )
+        if active_resp.data:
+            return True
+
+        since = (datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes)).isoformat()
+        cd_resp = (
+            self.client.table("signals")
+            .select("id")
+            .eq("asset_id", asset_id)
+            .eq("strategy_type", strategy_type)
+            .eq("direction", direction)
+            .gte("created_at", since)
+            .limit(1)
+            .execute()
+        )
+        return bool(cd_resp.data)
+
+    def insert_signal_with_perf(
+        self,
+        *,
+        asset_id: str,
+        draft: SignalDraft,
+        data_delay_seconds: int,
+        expires_at: datetime,
+        max_hold_until: datetime,
+        is_next_day_plan: bool = False,
+    ) -> str | None:
+        if not self.client:
+            return None
+        candle_iso = datetime.fromtimestamp(draft.candle_ts_ms / 1000.0, tz=timezone.utc).isoformat()
+        sig_resp = (
+            self.client.table("signals")
+            .insert(
+                {
+                    "asset_id": asset_id,
+                    "market": draft.market,
+                    "strategy_type": draft.strategy_type,
+                    "direction": draft.direction,
+                    "timeframe": draft.timeframe,
+                    "strategy_version": draft.strategy_version,
+                    "is_delayed_beta": draft.is_delayed_beta,
+                    "confidence_score": draft.confidence_score,
+                    "tech_score": draft.tech_score,
+                    "context_score": draft.context_score,
+                    "signal_close_price": draft.plan.signal_close_price,
+                    "entry_min": draft.plan.entry_min,
+                    "entry_max": draft.plan.entry_max,
+                    "stop_loss": draft.plan.stop_loss,
+                    "tp1": draft.plan.tp1,
+                    "tp2": draft.plan.tp2,
+                    "tp3": draft.plan.tp3,
+                    "initial_rr": draft.plan.initial_rr,
+                    "validity_status": "IDEAL",
+                    "live_rr": draft.plan.initial_rr,
+                    "price_deviation_pct": 0.0,
+                    "candle_time": candle_iso,
+                    "data_delay_seconds": max(0, data_delay_seconds),
+                    "expires_at": expires_at.isoformat(),
+                    "rule_breakdown": draft.rule_breakdown,
+                    "chart_overlays": draft.chart_overlays,
+                    "is_next_day_plan": is_next_day_plan,
+                }
+            )
+            .execute()
+        )
+        if not sig_resp.data:
+            return None
+        signal_id = str(sig_resp.data[0]["id"])
+        self.client.table("signal_performance").insert(
+            {
+                "signal_id": signal_id,
+                "outcome": "PENDING",
+                "max_hold_until": max_hold_until.isoformat(),
+            }
+        ).execute()
+        return signal_id
+
+    def fetch_live_signals(self) -> list[dict[str, Any]]:
+        if not self.client:
+            return []
+        resp = (
+            self.client.table("signals")
+            .select("*, assets(symbol, base_code, last_price)")
+            .in_("validity_status", ["IDEAL", "LATE"])
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def update_signal_validity(
+        self, signal_id: str, validity_status: str, live_rr: float, deviation_pct: float
+    ) -> None:
+        """Writes to `signals` ONLY on status transition to conserve Supabase Realtime quota."""
+        if not self.client:
+            return
+        self.client.table("signals").update(
+            {
+                "validity_status": validity_status,
+                "live_rr": live_rr,
+                "price_deviation_pct": deviation_pct,
+                "status_changed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("id", signal_id).execute()
+
+    def fetch_open_signal_performances(self) -> list[dict[str, Any]]:
+        if not self.client:
+            return []
+        resp = (
+            self.client.table("signal_performance")
+            .select("*, signals(*, assets(symbol, last_price))")
+            .in_("outcome", ["PENDING", "OPEN"])
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def update_signal_performance(self, signal_id: str, payload: dict[str, Any]) -> None:
+        if not self.client or not payload:
+            return
+        self.client.table("signal_performance").update(payload).eq("signal_id", signal_id).execute()
+
+    def fetch_running_active_trades(self) -> list[dict[str, Any]]:
+        if not self.client:
+            return []
+        resp = (
+            self.client.table("active_trades")
+            .select("*, assets(symbol, base_code, last_price)")
+            .in_("status", ["OPEN", "HIT_TP1", "HIT_TP2"])
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def update_active_trade(self, trade_id: str, payload: dict[str, Any]) -> None:
+        if not self.client or not payload:
+            return
+        self.client.table("active_trades").update(payload).eq("id", trade_id).execute()
+
+    def insert_inbox_notification(
+        self,
+        *,
+        user_id: str,
+        category: str,
+        title: str,
+        body: str,
+        market: str | None = None,
+        signal_id: str | None = None,
+        active_trade_id: str | None = None,
+    ) -> None:
+        if not self.client:
+            return
+        self.client.table("inbox_notifications").insert(
+            {
+                "user_id": user_id,
+                "category": category,
+                "market": market,
+                "signal_id": signal_id,
+                "active_trade_id": active_trade_id,
+                "title": title,
+                "body": body,
+            }
+        ).execute()
+
+    def summarize_and_prune_old_data(self) -> dict[str, int]:
+        """PRD v1.1 Sec 8.3: roll up resolved signals > 90d into performance_summary, then prune."""
+        if not self.client:
+            return {"pruned_signals": 0, "pruned_inbox": 0, "pruned_notif_log": 0}
+
+        now = datetime.now(timezone.utc)
+        cutoff_90d = (now - timedelta(days=90)).isoformat()
+        cutoff_30d = (now - timedelta(days=30)).isoformat()
+
+        # 1. Fetch old signals (> 90d) and roll up resolved performance into performance_summary
+        old_sigs = (
+            self.client.table("signals")
+            .select("id, market, strategy_type, direction, strategy_version, confidence_score, created_at, signal_performance(outcome, realized_r)")
+            .lt("created_at", cutoff_90d)
+            .limit(500)
+            .execute()
+        ).data or []
+
+        linked_ids_resp = (
+            self.client.table("active_trades")
+            .select("signal_id")
+            .not_.is_("signal_id", "null")
+            .execute()
+        ).data or []
+        protected_ids = {str(r["signal_id"]) for r in linked_ids_resp}
+
+        buckets: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+        deletable_ids: list[str] = []
+        for s in old_sigs:
+            sid = str(s["id"])
+            if sid in protected_ids:
+                continue
+            deletable_ids.append(sid)
+            created_dt = datetime.fromisoformat(str(s["created_at"]).replace("Z", "+00:00"))
+            period_month = created_dt.strftime("%Y-%m-01")
+            bkey = (
+                str(s["market"]),
+                str(s["strategy_type"]),
+                str(s["direction"]),
+                str(s["strategy_version"]),
+                period_month,
+                score_bucket_for(float(s["confidence_score"])),
+            )
+            agg = buckets.setdefault(
+                bkey,
+                {"n_signals": 0, "n_filled": 0, "n_wins": 0, "n_losses": 0, "sum_r": 0.0, "win_r": 0.0, "loss_r": 0.0},
+            )
+            agg["n_signals"] += 1
+            perf_list = s.get("signal_performance") or []
+            perf = perf_list[0] if isinstance(perf_list, list) and perf_list else (perf_list if isinstance(perf_list, dict) else None)
+            if perf and perf.get("outcome") not in (None, "PENDING", "OPEN", "NO_FILL") and perf.get("realized_r") is not None:
+                r = float(perf["realized_r"])
+                agg["n_filled"] += 1
+                agg["sum_r"] += r
+                if r > 0:
+                    agg["n_wins"] += 1
+                    agg["win_r"] += r
+                else:
+                    agg["n_losses"] += 1
+                    agg["loss_r"] += abs(r)
+
+        for (mkt, strat, direc, ver, month, sb), agg in buckets.items():
+            self.client.table("performance_summary").upsert(
+                {
+                    "market": mkt,
+                    "strategy_type": strat,
+                    "direction": direc,
+                    "strategy_version": ver,
+                    "period_month": month,
+                    "score_bucket": sb,
+                    "n_signals": agg["n_signals"],
+                    "n_filled": agg["n_filled"],
+                    "n_wins": agg["n_wins"],
+                    "n_losses": agg["n_losses"],
+                    "sum_realized_r": round(agg["sum_r"], 4),
+                    "gross_win_r": round(agg["win_r"], 4),
+                    "gross_loss_r": round(agg["loss_r"], 4),
+                    "updated_at": now.isoformat(),
+                }
+            ).execute()
+
+        if deletable_ids:
+            self.client.table("signals").delete().in_("id", deletable_ids).execute()
+
+        # 2. Prune inbox (>30d read, >90d unread) & notification_log (>30d)
+        r1 = self.client.table("inbox_notifications").delete().eq("is_read", True).lt("created_at", cutoff_30d).execute()
+        r2 = self.client.table("inbox_notifications").delete().eq("is_read", False).lt("created_at", cutoff_90d).execute()
+        r3 = self.client.table("notification_log").delete().lt("sent_at", cutoff_30d).execute()
+
+        return {
+            "pruned_signals": len(deletable_ids),
+            "pruned_inbox": len(r1.data or []) + len(r2.data or []),
+            "pruned_notif_log": len(r3.data or []),
+        }
