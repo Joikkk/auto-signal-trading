@@ -37,17 +37,20 @@ async def dispatch_new_signal_notifications(
     now_utc = datetime.now(timezone.utc)
     prefs_list = repo.fetch_all_user_preferences()
 
+    min_inbox_score = float(os.getenv("MIN_INBOX_SCORE", "65"))
+
     for pref in prefs_list:
         uid = str(pref["user_id"])
-        # 1. Always write In-App Inbox (score >= 65 already enforced by engine)
-        repo.insert_inbox_notification(
-            user_id=uid,
-            category="NEW_SIGNAL",
-            market=draft.market,
-            signal_id=signal_id,
-            title=f"{draft.symbol} • {draft.strategy_type.upper()} {draft.direction} (Skor {round(draft.confidence_score)}/100)",
-            body=f"Entry {draft.plan.entry_min}–{draft.plan.entry_max} | SL {draft.plan.stop_loss} | TP1 {draft.plan.tp1}",
-        )
+        # 1. Only write In-App Inbox for tradeable signals meeting the combined score threshold (>= 65)
+        if draft.confidence_score >= min_inbox_score:
+            repo.insert_inbox_notification(
+                user_id=uid,
+                category="NEW_SIGNAL",
+                market=draft.market,
+                signal_id=signal_id,
+                title=f"{draft.symbol} • {draft.strategy_type.upper()} {draft.direction} (Skor {round(draft.confidence_score)}/100)",
+                body=f"Entry {draft.plan.entry_min}–{draft.plan.entry_max} | SL {draft.plan.stop_loss} | TP1 {draft.plan.tp1}",
+            )
 
         # 2. Selective Telegram push with persistent cooldown & hourly cap
         rule = repo.fetch_user_alert_rule(uid, draft.market, draft.strategy_type)

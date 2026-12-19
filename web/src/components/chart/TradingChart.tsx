@@ -143,8 +143,21 @@ export function TradingChart({
           return;
         }
 
-        chart.applyNewData(rows);
         const lastClose = rows[rows.length - 1].close;
+        const pricePrecision =
+          market === "idx"
+            ? 0
+            : lastClose >= 10
+            ? 2
+            : lastClose >= 1
+            ? 4
+            : lastClose >= 0.01
+            ? 5
+            : lastClose >= 0.0001
+            ? 6
+            : 8;
+        chart.setPriceVolumePrecision(pricePrecision, market === "idx" ? 0 : 2);
+        chart.applyNewData(rows);
         onLivePrice?.(lastClose);
         onCandlesLoaded?.(rows, tf);
         setStatusMsg(market === "crypto" ? "Live WebSocket (Binance Vision)" : `Snapshot IDX (${tf})`);

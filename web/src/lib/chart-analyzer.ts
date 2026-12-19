@@ -74,9 +74,11 @@ function calcAtr(candles: KLineData[], period = 14): number {
 
 function fmtPrice(price: number, market: Market, dir: "up" | "down"): number {
   if (market === "idx") return roundIdxPrice(price, dir);
-  if (price >= 100) return Number(price.toFixed(2));
+  if (price >= 10) return Number(price.toFixed(2));
   if (price >= 1) return Number(price.toFixed(4));
-  return Number(price.toFixed(6));
+  if (price >= 0.01) return Number(price.toFixed(5));
+  if (price >= 0.0001) return Number(price.toFixed(6));
+  return Number(price.toFixed(8));
 }
 
 /**
