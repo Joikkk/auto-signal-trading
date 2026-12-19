@@ -101,7 +101,7 @@ class BinanceFuturesProvider(MarketDataProvider):
                     max_candidates=self.max_candidates,
                 )
             except Exception as exc:
-                logger.warning("Binance fapi unavailable (%s); falling back to Bybit Linear", exc)
+                logger.warning("Binance fapi unavailable (%r); falling back to Bybit Linear", exc)
                 return await self._fetch_universe_bybit(client)
 
     async def _fetch_universe_bybit(self, client: httpx.AsyncClient) -> list[AssetCandidate]:

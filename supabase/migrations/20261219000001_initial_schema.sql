@@ -420,7 +420,27 @@ create trigger on_auth_user_created
   for each row execute function public.handle_new_user();
 
 -- ============================================================================
--- 10. Private Storage Bucket `ohlcv` (for IDX & fallback Crypto chart snapshots)
+-- 10. Explicit Grants (for Supabase projects with restricted default privileges)
+-- ============================================================================
+grant usage on schema public to authenticated, service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+grant select on all tables in schema public to authenticated;
+grant insert, update, delete on
+  public.active_trades,
+  public.user_watchlists,
+  public.user_preferences,
+  public.user_alert_rules,
+  public.inbox_notifications,
+  public.app_admins,
+  public.idx_fundamental_overrides,
+  public.idx_reference_lists,
+  public.market_calendar
+to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+
+-- ============================================================================
+-- 11. Private Storage Bucket `ohlcv` (for IDX & fallback Crypto chart snapshots)
 -- ============================================================================
 insert into storage.buckets (id, name, public)
 values ('ohlcv', 'ohlcv', false)

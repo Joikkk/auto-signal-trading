@@ -115,7 +115,7 @@ async def run_engine(once: bool = False) -> None:
             try:
                 await run_crypto_stage1_cycle(params, cache, repo)
             except Exception as exc:
-                logger.error("Crypto Stage-1 cycle failed: %s", exc)
+                logger.error("Crypto Stage-1 cycle failed: %r", exc)
             await asyncio.sleep(crypto_sec)
 
     async def idx_loop() -> None:
@@ -123,7 +123,7 @@ async def run_engine(once: bool = False) -> None:
             try:
                 await run_idx_stage1_cycle(params, cache, repo)
             except Exception as exc:
-                logger.error("IDX Stage-1 cycle failed: %s", exc)
+                logger.error("IDX Stage-1 cycle failed: %r", exc)
             await asyncio.sleep(idx_sec)
 
     await asyncio.gather(
