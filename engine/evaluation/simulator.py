@@ -18,6 +18,8 @@ class TradeOutcome:
     gross_r: float
     fees_r: float
     realized_r: float
+    lowest_r_reached: float = 0.0
+    r_plan: float = 0.0
 
 
 def compute_round_trip_fees_r(
@@ -115,17 +117,18 @@ def simulate_signal_outcome(
     if fill_price is None or fill_idx is None:
         return TradeOutcome("NO_FILL", None, None, None, 0.0, 0.0, 0.0, 0.0)
 
-    r_unit = (fill_price - stop_loss) if is_long else (stop_loss - fill_price)
-    if r_unit <= 0:
-        return TradeOutcome("NO_FILL", None, None, filled_ts_ms, 0.0, 0.0, 0.0, 0.0)
+    r_plan = (entry_max - stop_loss) if is_long else (stop_loss - entry_min)
+    if r_plan <= 0:
+        return TradeOutcome("NO_FILL", None, None, filled_ts_ms, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-    # Phase 2: Manage staged 1/3 exits from fill bar until SL or TP3 (no timeout when max_hold_bars is None)
+    # Phase 2: Manage staged 1/3 exits from fill bar up to max_hold_bars (M3: normalized by R_plan + MAE)
     active_sl = stop_loss
     tp1_hit = False
     tp2_hit = False
     realized_legs_r = 0.0
     remaining_legs = 3
     highest_r = 0.0
+    lowest_r = 0.0
     exit_ts = filled_ts_ms
 
     hold_slice = (
@@ -135,8 +138,10 @@ def simulate_signal_outcome(
     )
     for bar_offset, c in enumerate(hold_slice):
         exit_ts = c.ts_ms
-        fav_r = ((c.high - fill_price) / r_unit) if is_long else ((fill_price - c.low) / r_unit)
+        fav_r = ((c.high - fill_price) / r_plan) if is_long else ((fill_price - c.low) / r_plan)
+        adv_r = ((c.low - fill_price) / r_plan) if is_long else ((fill_price - c.high) / r_plan)
         highest_r = max(highest_r, fav_r)
+        lowest_r = min(lowest_r, adv_r)
 
         sl_touched = (c.low <= active_sl) if is_long else (c.high >= active_sl)
         tp1_touched = (c.high >= tp1) if is_long else (c.low <= tp1)
@@ -145,37 +150,70 @@ def simulate_signal_outcome(
 
         # Conservative rule: if SL & TP hit on same bar, SL executes first
         if sl_touched:
-            leg_r = ((active_sl - fill_price) / r_unit) if is_long else ((fill_price - active_sl) / r_unit)
+            leg_r = ((active_sl - fill_price) / r_plan) if is_long else ((fill_price - active_sl) / r_plan)
             gross_r = realized_legs_r + (remaining_legs / 3.0) * leg_r
             outcome = "TP2_BE" if tp2_hit else ("TP1_BE" if tp1_hit else "SL")
-            fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_unit, fees_cfg=fees_cfg) if apply_fees else 0.0
-            return TradeOutcome(outcome, fill_price, filled_ts_ms, exit_ts, round(highest_r, 3), round(gross_r, 4), fees_r, round(gross_r - fees_r, 4))
+            fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_plan, fees_cfg=fees_cfg) if apply_fees else 0.0
+            return TradeOutcome(
+                outcome,
+                fill_price,
+                filled_ts_ms,
+                exit_ts,
+                round(highest_r, 3),
+                round(gross_r, 4),
+                fees_r,
+                round(gross_r - fees_r, 4),
+                round(lowest_r, 3),
+                round(r_plan, 8),
+            )
 
         if not tp1_hit and tp1_touched:
             tp1_hit = True
-            leg_r = ((tp1 - fill_price) / r_unit) if is_long else ((fill_price - tp1) / r_unit)
+            leg_r = ((tp1 - fill_price) / r_plan) if is_long else ((fill_price - tp1) / r_plan)
             realized_legs_r += leg_r / 3.0
             remaining_legs -= 1
             active_sl = fill_price  # Move SL to break-even
 
         if tp1_hit and not tp2_hit and tp2_touched:
             tp2_hit = True
-            leg_r = ((tp2 - fill_price) / r_unit) if is_long else ((fill_price - tp2) / r_unit)
+            leg_r = ((tp2 - fill_price) / r_plan) if is_long else ((fill_price - tp2) / r_plan)
             realized_legs_r += leg_r / 3.0
             remaining_legs -= 1
 
         if tp2_hit and tp3_touched:
-            leg_r = ((tp3 - fill_price) / r_unit) if is_long else ((fill_price - tp3) / r_unit)
+            leg_r = ((tp3 - fill_price) / r_plan) if is_long else ((fill_price - tp3) / r_plan)
             gross_r = realized_legs_r + leg_r / 3.0
-            fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_unit, fees_cfg=fees_cfg) if apply_fees else 0.0
-            return TradeOutcome("TP3", fill_price, filled_ts_ms, exit_ts, round(highest_r, 3), round(gross_r, 4), fees_r, round(gross_r - fees_r, 4))
+            fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_plan, fees_cfg=fees_cfg) if apply_fees else 0.0
+            return TradeOutcome(
+                "TP3",
+                fill_price,
+                filled_ts_ms,
+                exit_ts,
+                round(highest_r, 3),
+                round(gross_r, 4),
+                fees_r,
+                round(gross_r - fees_r, 4),
+                round(lowest_r, 3),
+                round(r_plan, 8),
+            )
 
-    # Max holding timeout: close remaining legs at last bar close (M2)
+    # Max holding timeout: close remaining legs at last bar close (M2 + M3)
     last_close = hold_slice[-1].close
-    rem_r = ((last_close - fill_price) / r_unit) if is_long else ((fill_price - last_close) / r_unit)
+    rem_r = ((last_close - fill_price) / r_plan) if is_long else ((fill_price - last_close) / r_plan)
     gross_r = realized_legs_r + (remaining_legs / 3.0) * rem_r
-    fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_unit, fees_cfg=fees_cfg) if apply_fees else 0.0
-    return TradeOutcome("TIMEOUT", fill_price, filled_ts_ms, exit_ts, round(highest_r, 3), round(gross_r, 4), fees_r, round(gross_r - fees_r, 4))
+    fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_plan, fees_cfg=fees_cfg) if apply_fees else 0.0
+    return TradeOutcome(
+        "TIMEOUT",
+        fill_price,
+        filled_ts_ms,
+        exit_ts,
+        round(highest_r, 3),
+        round(gross_r, 4),
+        fees_r,
+        round(gross_r - fees_r, 4),
+        round(lowest_r, 3),
+        round(r_plan, 8),
+    )
 
 
 def summarize_outcomes(outcomes: list[TradeOutcome]) -> dict[str, float | int]:

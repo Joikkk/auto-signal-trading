@@ -72,17 +72,20 @@ def step_forward_test(
         if fill_price is None:
             return None
 
+        r_plan_fill = (e_max - sl) if is_long else (sl - e_min)
         return {
             "outcome": "OPEN",
             "filled_at": now_iso,
             "fill_price": fill_price,
+            "r_plan": round(r_plan_fill, 8) if r_plan_fill > 0 else None,
+            "lowest_r_reached": 0.0,
             "updated_at": now_iso,
         }
 
-    # Phase 2: OPEN -> staged 1/3 exits, BE stop, or TIMEOUT
+    # Phase 2: OPEN -> staged 1/3 exits, BE stop, or TIMEOUT (M3: normalized by R_plan + MAE)
     fill_price = float(perf["fill_price"])
-    r_unit = (fill_price - sl) if is_long else (sl - fill_price)
-    if r_unit <= 0:
+    r_plan = (e_max - sl) if is_long else (sl - e_min)
+    if r_plan <= 0:
         return {"outcome": "NO_FILL", "resolved_at": now_iso, "updated_at": now_iso}
 
     tp1_hit = bool(perf.get("tp1_hit_at"))
@@ -90,8 +93,11 @@ def step_forward_test(
     active_sl = fill_price if tp1_hit else sl
 
     prev_high_r = float(perf.get("highest_r_reached") or 0.0)
-    fav_r = ((candle_high - fill_price) / r_unit) if is_long else ((fill_price - candle_low) / r_unit)
+    prev_low_r = float(perf.get("lowest_r_reached") or 0.0)
+    fav_r = ((candle_high - fill_price) / r_plan) if is_long else ((fill_price - candle_low) / r_plan)
+    adv_r = ((candle_low - fill_price) / r_plan) if is_long else ((fill_price - candle_high) / r_plan)
     highest_r = round(max(prev_high_r, fav_r), 3)
+    lowest_r = round(min(prev_low_r, adv_r), 3)
 
     sl_touched = (candle_low <= active_sl) if is_long else (candle_high >= active_sl)
     tp1_touched = (candle_high >= tp1) if is_long else (candle_low <= tp1)
@@ -99,18 +105,20 @@ def step_forward_test(
     tp3_touched = (candle_high >= tp3) if is_long else (candle_low <= tp3)
 
     def _leg_r(exit_px: float) -> float:
-        return (((exit_px - fill_price) / r_unit) if is_long else ((fill_price - exit_px) / r_unit)) / 3.0
+        return (((exit_px - fill_price) / r_plan) if is_long else ((fill_price - exit_px) / r_plan)) / 3.0
 
     def _finalize(final_outcome: str, gross_r: float) -> dict[str, Any]:
         fees_r = compute_round_trip_fees_r(
             market=str(signal["market"]),
             fill_price=fill_price,
-            r_unit=r_unit,
+            r_unit=r_plan,
             fees_cfg=fees_cfg,
         )
         return {
             "outcome": final_outcome,
+            "r_plan": round(r_plan, 8),
             "highest_r_reached": highest_r,
+            "lowest_r_reached": lowest_r,
             "gross_r": round(gross_r, 4),
             "fees_r": fees_r,
             "realized_r": round(gross_r - fees_r, 4),
@@ -127,7 +135,7 @@ def step_forward_test(
         if tp1_hit:
             gross = _leg_r(tp1) + 2.0 * _leg_r(fill_price)
             return _finalize("TP1_BE", gross)
-        return _finalize("SL", -1.0)
+        return _finalize("SL", 3.0 * _leg_r(sl))
 
     updates: dict[str, Any] = {}
     if not tp1_hit and tp1_touched:
@@ -155,8 +163,10 @@ def step_forward_test(
             res.update(updates)
             return res
 
-    if updates or highest_r > prev_high_r:
+    if updates or highest_r > prev_high_r or lowest_r < prev_low_r:
+        updates["r_plan"] = round(r_plan, 8)
         updates["highest_r_reached"] = highest_r
+        updates["lowest_r_reached"] = lowest_r
         updates["updated_at"] = now_iso
         return updates
     return None

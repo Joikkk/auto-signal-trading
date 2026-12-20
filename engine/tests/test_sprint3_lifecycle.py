@@ -124,22 +124,34 @@ def test_incremental_forward_test_matches_section_5_7() -> None:
         "highest_r_reached": 0.0,
     }
 
-    # Step 1: Fill at 100.0
+    # Step 1: Fill at 100.0 (R_plan = 2.0)
     u1 = step_forward_test(signal, perf, candle_open=100.0, candle_high=101.0, candle_low=99.8, candle_close=100.5, now=now)
     assert u1 is not None and u1["outcome"] == "OPEN" and u1["fill_price"] == 100.0
+    assert u1["r_plan"] == pytest.approx(2.0)
+    assert u1["lowest_r_reached"] == pytest.approx(0.0)
     perf.update(u1)
 
-    # Step 2: Hit TP1 (103.0)
-    u2 = step_forward_test(signal, perf, candle_open=100.5, candle_high=103.2, candle_low=100.4, candle_close=102.8, now=now + timedelta(minutes=15))
+    # Step 2: Dip to 99.4 (MAE = -0.30R) then hit TP1 (103.0)
+    u2 = step_forward_test(signal, perf, candle_open=100.5, candle_high=103.2, candle_low=99.4, candle_close=102.8, now=now + timedelta(minutes=15))
     assert u2 is not None and "tp1_hit_at" in u2
+    assert u2["lowest_r_reached"] == pytest.approx(-0.30, abs=1e-3)
     perf.update(u2)
 
-    # Step 3: Return to break-even (100.0) -> TP1_BE (+0.50R gross minus fees)
+    # Step 3: Return to break-even (100.0) -> TP1_BE (+0.50R gross minus fees, normalized by R_plan=2.0)
     u3 = step_forward_test(signal, perf, candle_open=102.8, candle_high=102.9, candle_low=99.9, candle_close=100.1, now=now + timedelta(minutes=30))
     assert u3 is not None
     assert u3["outcome"] == "TP1_BE"
+    assert u3["r_plan"] == pytest.approx(2.0)
+    assert u3["lowest_r_reached"] == pytest.approx(-0.30, abs=1e-3)
     assert u3["gross_r"] == pytest.approx(0.50, abs=1e-3)
     assert u3["realized_r"] == pytest.approx(u3["gross_r"] - u3["fees_r"], abs=1e-4)
+
+    # Step 4 (M3): Gap-down fill near SL (fill=98.2, SL=98.0, R_plan=2.0) -> SL loss is -0.10R, not -1.0R
+    perf_gap = {"outcome": "OPEN", "fill_price": 98.2, "highest_r_reached": 0.0, "lowest_r_reached": 0.0}
+    u_gap = step_forward_test(signal, perf_gap, candle_open=98.2, candle_high=98.3, candle_low=97.9, candle_close=98.0, now=now + timedelta(minutes=45))
+    assert u_gap is not None and u_gap["outcome"] == "SL"
+    assert u_gap["gross_r"] == pytest.approx(-0.10, abs=1e-3)
+    assert u_gap["lowest_r_reached"] == pytest.approx(-0.15, abs=1e-3)
 
 
 def test_forward_test_timeout_closes_at_max_hold() -> None:

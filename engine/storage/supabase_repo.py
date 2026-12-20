@@ -277,6 +277,8 @@ class SupabaseRepo:
             {
                 "signal_id": signal_id,
                 "outcome": "PENDING",
+                "r_plan": draft.plan.risk_r,
+                "lowest_r_reached": 0.0,
                 "max_hold_until": max_hold_until.isoformat(),
             }
         ).execute()

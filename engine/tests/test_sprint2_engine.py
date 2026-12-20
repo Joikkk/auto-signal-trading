@@ -242,7 +242,7 @@ def test_evaluation_simulator_golden_table_5_7() -> None:
     )
     assert out_miss.outcome == "NO_FILL"
 
-    # 7. Fees subtracted cleanly
+    # 7. Fees subtracted cleanly (normalized by R_plan = 2.0)
     out_fees = simulate_signal_outcome(
         **{**base, "apply_fees": True},
         future_candles=[
@@ -251,8 +251,23 @@ def test_evaluation_simulator_golden_table_5_7() -> None:
             Candle(3, 105.0, 108.5, 104.5, 108.1, 100),
         ],
     )
+    assert out_fees.r_plan == pytest.approx(2.0)
+    assert out_fees.lowest_r_reached == pytest.approx(-0.1, abs=1e-3)
     assert out_fees.fees_r > 0
     assert out_fees.realized_r == pytest.approx(out_fees.gross_r - out_fees.fees_r, abs=1e-4)
+
+    # 8. M3: Gap-down fill inside zone near SL (fill=99.0, SL=98.0, R_plan=2.0) -> R stays bounded
+    out_gap_sl = simulate_signal_outcome(
+        **base,
+        future_candles=[
+            Candle(1, 99.0, 99.6, 98.5, 99.2, 100),
+            Candle(2, 99.2, 99.3, 97.8, 98.1, 100),
+        ],
+    )
+    assert out_gap_sl.outcome == "SL"
+    assert out_gap_sl.r_plan == pytest.approx(2.0)
+    assert out_gap_sl.gross_r == pytest.approx(-0.50, abs=1e-3)  # (98 - 99) / 2.0
+    assert out_gap_sl.lowest_r_reached == pytest.approx(-0.60, abs=1e-3)  # (97.8 - 99) / 2.0
 
     summary = summarize_outcomes([out_sl, out_tp1, out_tp2, out_tp3, out_miss])
     assert summary["total_signals"] == 5
