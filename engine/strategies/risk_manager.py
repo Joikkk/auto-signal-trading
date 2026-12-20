@@ -52,6 +52,7 @@ class TradePlan:
     initial_rr: float
     sl_distance_pct: float
     headroom_r: float
+    headroom_known: bool = True
 
 
 def build_trade_plan(
@@ -112,17 +113,24 @@ def build_trade_plan(
         raw_tp2 = e_max + float(tp_mults["tp2"]) * r_unit
         raw_tp3 = e_max + float(tp_mults["tp3"]) * r_unit
 
-        # Check opposing Major Resistance above E_max
+        # B3: Check opposing Major Resistance above E_max OR containing E_max
         opposing = sorted(
-            [z for z in zones if z.is_major and z.kind == "RESISTANCE" and z.low > e_max],
+            [
+                z
+                for z in zones
+                if z.is_major
+                and z.kind == "RESISTANCE"
+                and (z.low > e_max or (z.low <= e_max < z.high))
+            ],
             key=lambda z: z.low,
         )
         headroom_r = float("inf")
+        headroom_known = bool(opposing)
         if opposing:
             nearest_res = opposing[0].low
             headroom_r = (nearest_res - e_max) / r_unit
             if nearest_res < raw_tp1:
-                return None  # Major Resistance blocks path to TP1
+                return None  # Major Resistance blocks path to TP1 (or price inside zone)
             if raw_tp1 < nearest_res < raw_tp2:
                 raw_tp2 = nearest_res
 
@@ -165,17 +173,25 @@ def build_trade_plan(
         if raw_tp3 <= 0:
             return None
 
+        # B3: Check opposing Major Support below E_min OR containing E_min
         opposing = sorted(
-            [z for z in zones if z.is_major and z.kind == "SUPPORT" and z.high < e_min],
+            [
+                z
+                for z in zones
+                if z.is_major
+                and z.kind == "SUPPORT"
+                and (z.high < e_min or (z.low < e_min <= z.high))
+            ],
             key=lambda z: z.high,
             reverse=True,
         )
         headroom_r = float("inf")
+        headroom_known = bool(opposing)
         if opposing:
             nearest_sup = opposing[0].high
             headroom_r = (e_min - nearest_sup) / r_unit
             if nearest_sup > raw_tp1:
-                return None  # Major Support blocks path to TP1
+                return None  # Major Support blocks path to TP1 (or price inside zone)
             if raw_tp2 < nearest_sup < raw_tp1:
                 raw_tp2 = nearest_sup
 
@@ -200,4 +216,5 @@ def build_trade_plan(
         initial_rr=round(initial_rr, 3),
         sl_distance_pct=round(sl_pct, 3),
         headroom_r=round(headroom_r, 3) if math.isfinite(headroom_r) else 99.0,
+        headroom_known=headroom_known,
     )

@@ -100,6 +100,53 @@ def test_risk_manager_worst_entry_rr_and_rejections() -> None:
     assert idx_plan is not None
     assert idx_plan.tp1 == 1080.0
     assert idx_plan.initial_rr == pytest.approx(1.455, abs=0.01)
+    assert idx_plan.headroom_known is False
+
+    # B3: Reject LONG if price (E_max=100) is inside Major Resistance [99.0, 101.0]
+    inside_res = SRZone(low=99.0, high=101.0, kind="RESISTANCE", touches=4, last_touch_idx=50, is_major=True)
+    rejected_inside_res = build_trade_plan(
+        market="crypto",
+        direction="LONG",
+        close_price=100.0,
+        atr_value=1.0,
+        swing_level=97.5,
+        strategy_cfg=breakout_cfg,
+        general_cfg=gen,
+        major_zones=[inside_res],
+        tick_size=0.01,
+    )
+    assert rejected_inside_res is None
+
+    # B3: Reject SHORT if price (E_min=100) is inside Major Support [99.0, 101.0]
+    inside_sup = SRZone(low=99.0, high=101.0, kind="SUPPORT", touches=4, last_touch_idx=50, is_major=True)
+    rejected_inside_sup = build_trade_plan(
+        market="crypto",
+        direction="SHORT",
+        close_price=100.0,
+        atr_value=1.0,
+        swing_level=102.5,
+        strategy_cfg=breakout_cfg,
+        general_cfg=gen,
+        major_zones=[inside_sup],
+        tick_size=0.01,
+    )
+    assert rejected_inside_sup is None
+
+    # B3: Clear opposing zone above TP1 sets headroom_known = True
+    far_res = SRZone(low=115.0, high=116.0, kind="RESISTANCE", touches=4, last_touch_idx=50, is_major=True)
+    plan_with_far_res = build_trade_plan(
+        market="crypto",
+        direction="LONG",
+        close_price=100.0,
+        atr_value=1.0,
+        swing_level=97.5,
+        strategy_cfg=breakout_cfg,
+        general_cfg=gen,
+        major_zones=[far_res],
+        tick_size=0.01,
+    )
+    assert plan_with_far_res is not None
+    assert plan_with_far_res.headroom_known is True
 
 
 def test_anti_lookahead_pivot_confirmation() -> None:
