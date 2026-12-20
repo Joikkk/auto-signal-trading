@@ -110,6 +110,8 @@ def summarize_backtest_outcomes(outcomes: list[TradeOutcome], exec_tf: str = "1h
         for o in filled
         if o.exit_ts_ms is not None and o.filled_ts_ms is not None and dur_ms > 0
     ]
+    base["n_signals"] = base["total_signals"]
+    base["n_filled"] = base["filled_signals"]
     base["tp1_first_rate"] = round((tp1_first / n_filled) * 100.0, 2) if n_filled else 0.0
     base["avg_hold_bars"] = round(sum(hold_bars_list) / len(hold_bars_list), 2) if hold_bars_list else 0.0
     base["timeout_pct"] = round((timeouts / n_filled) * 100.0, 2) if n_filled else 0.0
@@ -165,6 +167,7 @@ def run_backtest_on_candles(
     full_df = candles_to_df(candles)
     confirm_full_df = candles_to_df(confirm_candles) if confirm_candles else None
     bias_full_df = candles_to_df(bias_candles) if bias_candles else None
+    regime_full_df = candles_to_df(regime_candles) if regime_candles else None
     results: list[tuple[SignalDraft, TradeOutcome]] = []
     next_allowed_bar: dict[str, int] = {}
 
@@ -270,12 +273,13 @@ def run_multi_symbol_backtest(
     ttl_bars, hold_bars, cooldown_bars = _bars_for_strategy(strategy_type, market, exec_tf, strat_cfg)
     min_score = float(params["general"]["min_board_score"])
     exec_dur_ms = tf_duration_ms(exec_tf)
+    regime_full_df = candles_to_df(regime_candles) if regime_candles else None
     evaluator = _resolve_evaluator(pipeline)
 
     prepared: dict[str, dict[str, Any]] = {}
     timeline: list[tuple[int, str, int]] = []
     for sym, cfg in symbols_data.items():
-        candles: list[Candle] = cfg.get("exec_candles") or []
+        candles: list[Candle] = cfg.get("exec_candles") or cfg.get("candles") or []
         if len(candles) < max(60, start_bar + 3):
             continue
         prepared[sym] = {

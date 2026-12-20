@@ -82,7 +82,7 @@ def log_trial_row(
         "period": period,
         "flags": flags_str,
         "n_signals": summary.get("n_signals", summary.get("total_signals", 0)),
-        "n_filled": summary.get("n_filled", summary.get("filled", 0)),
+        "n_filled": summary.get("n_filled", summary.get("filled_signals", summary.get("filled", 0))),
         "tp1_first_rate": summary.get("tp1_first_rate", 0.0),
         "expectancy_r": summary.get("expectancy_r", 0.0),
         "profit_factor": summary.get("profit_factor", 0.0),

@@ -58,9 +58,12 @@ def test_u1_u3_ablation_suite_smoke_and_trials_csv(tmp_path: Path):
         trials_path=trials_csv,
         run_ids=["full", "a", "l"],
     )
+    assert report["baseline"]["n_filled"] > 0
+    assert "tp1_first_rate" in report["baseline"]
     assert report["idx_survivorship_warning"] is not None
     assert "full" in report["runs"] and "a" in report["runs"] and "l" in report["runs"]
     text = format_u3_report(report)
     assert "SURVIVORSHIP" in text and "BASELINE (U1)" in text
     rows = list(csv.DictReader(trials_csv.open()))
     assert len(rows) == 4  # 1 baseline + 3 ablation runs
+    assert int(rows[0]["n_filled"]) > 0

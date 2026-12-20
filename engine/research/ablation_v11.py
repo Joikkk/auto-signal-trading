@@ -164,14 +164,15 @@ def run_ablation_suite(
     run_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Runs U1 (random baseline) + U2 (ablation matrix) + U3/U4 reporting and logs all runs to D3 trials.csv."""
-    # U1: Random baseline on the first symbol's candles (or aggregated across all symbols)
+    # U1: Random baseline aggregated across all symbols
     all_base_outcomes = []
     for sym, cfg in symbol_data.items():
+        exec_list = cfg.get("exec_candles") or cfg.get("candles") or []
         b_outcomes, _ = run_random_baseline_on_candles(
             market=market,
             symbol=sym,
             strategy_type=strategy_type,
-            candles=cfg["candles"],
+            candles=exec_list,
             params=params,
             tick_size=cfg.get("tick_size"),
             n_samples=150,
@@ -179,18 +180,9 @@ def run_ablation_suite(
         )
         all_base_outcomes.extend(row[3] for row in b_outcomes)
 
-    from engine.evaluation.simulator import summarize_outcomes
-    baseline_raw = summarize_outcomes(all_base_outcomes)
-    baseline_summary = {
-        "n_signals": len(all_base_outcomes),
-        "n_filled": baseline_raw.get("filled", 0),
-        "tp1_first_rate": baseline_raw.get("tp1_first_rate", 0.0),
-        "expectancy_r": baseline_raw.get("expectancy_r", 0.0),
-        "profit_factor": baseline_raw.get("profit_factor", 0.0),
-        "max_drawdown_r": baseline_raw.get("max_drawdown_r", 0.0),
-        "avg_hold_bars": 0.0,
-        "timeout_pct": 0.0,
-    }
+    from engine.backtest.cli import summarize_backtest_outcomes
+    exec_tf = str(params["strategies"][strategy_type]["crypto_tf" if market == "crypto" else "idx_tf"]["exec"])
+    baseline_summary = summarize_backtest_outcomes(all_base_outcomes, exec_tf=exec_tf)
     log_trial_row(
         run_kind="baseline_u1",
         run_id="random_baseline",
@@ -289,8 +281,8 @@ async def _main_async(args: argparse.Namespace) -> None:
     if args.synthetic:
         step = 86_400_000 if args.market == "idx" else 3_600_000
         sym_data = {
-            "SYN1": {"candles": generate_synthetic_candles(320, step, seed=42), "tick_size": 0.01},
-            "SYN2": {"candles": generate_synthetic_candles(320, step, seed=99), "tick_size": 0.01},
+            "SYN1": {"exec_candles": generate_synthetic_candles(320, step, seed=42), "tick_size": 0.01},
+            "SYN2": {"exec_candles": generate_synthetic_candles(320, step, seed=99), "tick_size": 0.01},
         }
         period_label = "synthetic_smoke"
     else:
@@ -307,7 +299,7 @@ async def _main_async(args: argparse.Namespace) -> None:
                 conf_c = await _load_candles("crypto", sym, str(tf_cfg["confirm"]), limit=args.limit)
                 bias_c = await _load_candles("crypto", sym, str(tf_cfg["bias"]), limit=args.limit)
                 if exec_c:
-                    sym_data[sym] = {"candles": exec_c, "confirm_candles": conf_c, "bias_candles": bias_c, "tick_size": None}
+                    sym_data[sym] = {"exec_candles": exec_c, "confirm_candles": conf_c, "bias_candles": bias_c, "tick_size": None}
             else:
                 exec_c = await _load_candles("idx", sym, "1d", limit=args.limit)
                 if exec_c:
@@ -316,7 +308,7 @@ async def _main_async(args: argparse.Namespace) -> None:
                         Candle(int(r["ts_ms"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"]))
                         for _, r in df_w.iterrows()
                     ] if len(df_w) >= 25 else exec_c
-                    sym_data[sym] = {"candles": exec_c, "confirm_candles": conf_c, "bias_candles": exec_c, "tick_size": None}
+                    sym_data[sym] = {"exec_candles": exec_c, "confirm_candles": conf_c, "bias_candles": exec_c, "tick_size": None}
 
         regime_sym = "BTCUSDT" if args.market == "crypto" else "^JKSE"
         regime_candles = await _load_candles(args.market, regime_sym, regime_tf, limit=args.limit)
