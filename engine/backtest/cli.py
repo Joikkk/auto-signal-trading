@@ -103,7 +103,7 @@ def run_backtest_on_candles(
                 tp3=draft.plan.tp3,
                 future_candles=candles[i + 1 :],
                 ttl_bars=ttl_bars,
-                max_hold_bars=hold_bars,
+                max_hold_bars=None,
                 missed_ratio=float(params["general"]["missed_progress_ratio"]),
                 fees_cfg=params.get("fees"),
                 apply_fees=True,

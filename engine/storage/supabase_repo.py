@@ -313,7 +313,7 @@ class SupabaseRepo:
             return []
         resp = (
             self.client.table("signal_performance")
-            .select("*, signals(*, assets(symbol, last_price))")
+            .select("*, signals(*, assets(symbol, base_code, last_price))")
             .in_("outcome", ["PENDING", "OPEN"])
             .execute()
         )

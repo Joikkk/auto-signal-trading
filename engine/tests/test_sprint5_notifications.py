@@ -125,3 +125,111 @@ def test_telegram_format_and_idx_next_day_email_html() -> None:
     assert "BBCA" in html
     assert "/idx-plan" in html
     assert "bukan rekomendasi investasi" in html
+
+
+def test_signal_outcome_event_and_telegram_min_score_filter(monkeypatch) -> None:
+    import asyncio
+    from engine.notifications import dispatcher
+    from engine.notifications.telegram_bot import format_signal_outcome_telegram_message
+
+    assert dispatcher.extract_signal_outcome_event({"outcome": "SL"}) == "SL"
+    assert dispatcher.extract_signal_outcome_event({"outcome": "TP1_BE"}) == "TP1_BE"
+    assert dispatcher.extract_signal_outcome_event({"outcome": "TP2_BE"}) == "TP2_BE"
+    assert dispatcher.extract_signal_outcome_event({"outcome": "TP3", "tp3_hit_at": "x"}) == "TP3"
+    assert dispatcher.extract_signal_outcome_event({"tp1_hit_at": "x"}) == "TP1"
+    assert dispatcher.extract_signal_outcome_event({"tp2_hit_at": "x"}) == "TP2"
+    assert dispatcher.extract_signal_outcome_event({"outcome": "OPEN"}) is None
+    assert dispatcher.extract_signal_outcome_event({"outcome": "NO_FILL"}) is None
+    assert dispatcher.extract_signal_outcome_event({"highest_r_reached": 0.5}) is None
+
+    msg = format_signal_outcome_telegram_message(
+        market="crypto",
+        symbol="BTCUSDT",
+        strategy_type="breakout",
+        direction="LONG",
+        timeframe="1h",
+        score=82.0,
+        event="TP1_BE",
+        price=100.0,
+        signal_id="sig-999",
+        app_base_url="https://joautotradealgo.vercel.app",
+        realized_r=0.45,
+    )
+    assert "BEP SETELAH TP1" in msg
+    assert "Skor: 82/100" in msg
+    assert "+0.45R" in msg
+    assert "/signal/sig-999" in msg
+    assert "bukan rekomendasi investasi" in msg
+
+    inbox_calls: list[dict] = []
+    tg_calls: list[tuple[str, str]] = []
+    log_calls: list[dict] = []
+
+    class _FakeRepo:
+        def fetch_all_user_preferences(self):
+            return [
+                {
+                    "user_id": "u1",
+                    "telegram_enabled": True,
+                    "telegram_chat_id": "12345",
+                    "telegram_min_score": 75,
+                    "quiet_hours_start": None,
+                    "quiet_hours_end": None,
+                    "timezone": "Asia/Jakarta",
+                }
+            ]
+
+        def fetch_user_alert_rule(self, user_id, market, strategy_type):
+            return None
+
+        def insert_inbox_notification(self, **kwargs):
+            inbox_calls.append(kwargs)
+
+        def log_notification(self, **kwargs):
+            log_calls.append(kwargs)
+
+    async def _fake_send(chat_id: str, text: str) -> bool:
+        tg_calls.append((chat_id, text))
+        return True
+
+    monkeypatch.setattr(dispatcher, "send_telegram_message", _fake_send)
+
+    # Score 70 (< 75 min_score): goes to App Inbox, NOT Telegram
+    sig_low = {
+        "id": "sig-low",
+        "asset_id": "a1",
+        "market": "crypto",
+        "strategy_type": "intraday",
+        "direction": "LONG",
+        "timeframe": "15m",
+        "confidence_score": 70.0,
+        "assets": {"symbol": "ETHUSDT", "base_code": "ETH"},
+    }
+    asyncio.run(
+        dispatcher.dispatch_signal_outcome_notifications(
+            repo=_FakeRepo(),  # type: ignore[arg-type]
+            signal=sig_low,
+            event="SL",
+            price=2900.0,
+            realized_r=-1.02,
+        )
+    )
+    assert len(inbox_calls) == 1
+    assert len(tg_calls) == 0
+
+    # Score 80 (>= 75 min_score): goes to BOTH App Inbox and Telegram
+    sig_high = {**sig_low, "id": "sig-high", "confidence_score": 80.0}
+    asyncio.run(
+        dispatcher.dispatch_signal_outcome_notifications(
+            repo=_FakeRepo(),  # type: ignore[arg-type]
+            signal=sig_high,
+            event="TP1",
+            price=3100.0,
+            realized_r=None,
+        )
+    )
+    assert len(inbox_calls) == 2
+    assert len(tg_calls) == 1
+    assert "TP1 TERCAPAI" in tg_calls[0][1]
+    assert len(log_calls) == 1
+

@@ -14,6 +14,7 @@ from engine.notifications.email_digest import (
 )
 from engine.notifications.telegram_bot import (
     format_active_trade_telegram_message,
+    format_signal_outcome_telegram_message,
     format_signal_telegram_message,
     send_telegram_message,
 )
@@ -155,6 +156,125 @@ async def dispatch_active_trade_telegram(
                 asset_id=asset_id,
                 direction=direction,
             )
+
+
+def extract_signal_outcome_event(update: dict[str, Any]) -> str | None:
+    """Maps a `step_forward_test` update dict to a TP/SL/BEP notification event, or None."""
+    outcome = update.get("outcome")
+    if outcome in {"SL", "TP1_BE", "TP2_BE", "TP3"}:
+        return str(outcome)
+    if "tp2_hit_at" in update:
+        return "TP2"
+    if "tp1_hit_at" in update:
+        return "TP1"
+    return None
+
+
+async def dispatch_signal_outcome_notifications(
+    *,
+    repo: SupabaseRepo,
+    signal: dict[str, Any],
+    event: str,
+    price: float,
+    realized_r: float | None = None,
+) -> None:
+    """
+    Sends In-App Inbox + Telegram notifications when a signal hits TP1/TP2/TP3, BEP, or SL.
+    Telegram notifications are filtered strictly by each user's configured `telegram_min_score`.
+    """
+    app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
+    now_utc = datetime.now(timezone.utc)
+    prefs_list = repo.fetch_all_user_preferences()
+
+    signal_id = str(signal["id"])
+    asset_id = str(signal["asset_id"])
+    market = str(signal["market"])
+    strategy_type = str(signal["strategy_type"])
+    direction = str(signal["direction"])
+    timeframe = str(signal.get("timeframe") or "")
+    score = float(signal.get("confidence_score") or 0.0)
+    asset = signal.get("assets") or {}
+    symbol = str(asset.get("symbol") or asset.get("base_code") or asset_id[:6])
+
+    event_titles = {
+        "TP1": "TP1 Tercapai (SL → BEP)",
+        "TP2": "TP2 Tercapai",
+        "TP3": "TP3 Full Target",
+        "TP1_BE": "BEP (TP1_BE)",
+        "TP2_BE": "BEP (TP2_BE)",
+        "SL": "Stop Loss (SL)",
+    }
+    label = event_titles.get(event, event)
+    r_suffix = (
+        f" | Realized {'+' if realized_r >= 0 else ''}{realized_r:.2f}R"
+        if realized_r is not None
+        else ""
+    )
+    min_inbox_score = float(os.getenv("MIN_INBOX_SCORE", "65"))
+
+    for pref in prefs_list:
+        uid = str(pref["user_id"])
+
+        # 1. In-App Inbox notification
+        if score >= min_inbox_score:
+            repo.insert_inbox_notification(
+                user_id=uid,
+                category="NEW_SIGNAL",
+                market=market,
+                signal_id=signal_id,
+                title=f"{symbol} • {label} (Skor {round(score)}/100)",
+                body=f"{strategy_type.upper()} {direction} ({timeframe}) mencapai {label} di harga {price}{r_suffix}.",
+            )
+
+        # 2. Telegram notification (strictly filtered by user's configured min score)
+        rule = repo.fetch_user_alert_rule(uid, market, strategy_type)
+        tg_enabled = bool(pref.get("telegram_enabled")) and (
+            True if rule is None else bool(rule.get("telegram_enabled", True))
+        )
+        min_score = int(
+            rule["telegram_min_score"]
+            if rule and rule.get("telegram_min_score") is not None
+            else pref.get("telegram_min_score", 75)
+        )
+
+        allowed, _ = can_send_telegram_notification(
+            category="NEW_SIGNAL",
+            score=score,
+            min_score=min_score,
+            telegram_enabled=tg_enabled,
+            chat_id=pref.get("telegram_chat_id"),
+            now_utc=now_utc,
+            quiet_start=pref.get("quiet_hours_start"),
+            quiet_end=pref.get("quiet_hours_end"),
+            timezone_name=str(pref.get("timezone") or "Asia/Jakarta"),
+            bypass_quiet_for_active_trades=bool(pref.get("bypass_quiet_for_active_trades", True)),
+            sent_in_last_hour=0,
+            max_per_hour=999,
+            in_asset_cooldown=False,
+        )
+        if allowed:
+            text = format_signal_outcome_telegram_message(
+                market=market,
+                symbol=symbol,
+                strategy_type=strategy_type,
+                direction=direction,
+                timeframe=timeframe,
+                score=score,
+                event=event,
+                price=price,
+                signal_id=signal_id,
+                app_base_url=app_url,
+                realized_r=realized_r,
+            )
+            if await send_telegram_message(str(pref["telegram_chat_id"]), text):
+                repo.log_notification(
+                    user_id=uid,
+                    channel="telegram",
+                    category="SYSTEM",
+                    signal_id=signal_id,
+                    asset_id=asset_id,
+                    direction=direction,
+                )
 
 
 def run_idx_next_day_email_digest(

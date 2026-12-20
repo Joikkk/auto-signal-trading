@@ -140,3 +140,37 @@ def test_incremental_forward_test_matches_section_5_7() -> None:
     assert u3["outcome"] == "TP1_BE"
     assert u3["gross_r"] == pytest.approx(0.50, abs=1e-3)
     assert u3["realized_r"] == pytest.approx(u3["gross_r"] - u3["fees_r"], abs=1e-4)
+
+
+def test_forward_test_no_timeout_runs_until_sl_or_tp() -> None:
+    now = datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
+    for market in ("crypto", "idx"):
+        signal = {
+            "market": market,
+            "direction": "LONG",
+            "entry_min": 99.5,
+            "entry_max": 100.0,
+            "stop_loss": 98.0,
+            "tp1": 103.0,
+            "tp2": 105.0,
+            "tp3": 108.0,
+            "expires_at": (now + timedelta(hours=4)).isoformat(),
+        }
+        perf = {
+            "outcome": "OPEN",
+            "fill_price": 100.0,
+            "max_hold_until": (now - timedelta(days=10)).isoformat(),
+            "highest_r_reached": 0.0,
+        }
+        # Even well past max_hold_until, trade stays OPEN if neither SL nor TP hit
+        u_mid = step_forward_test(
+            signal,
+            perf,
+            candle_open=100.2,
+            candle_high=101.0,
+            candle_low=99.5,
+            candle_close=100.5,
+            now=now + timedelta(days=30),
+        )
+        assert u_mid is None or u_mid.get("outcome") is None
+

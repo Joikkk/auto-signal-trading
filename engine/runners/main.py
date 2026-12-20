@@ -26,6 +26,8 @@ from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundament
 from engine.notifications.dispatcher import (
     dispatch_active_trade_telegram,
     dispatch_new_signal_notifications,
+    dispatch_signal_outcome_notifications,
+    extract_signal_outcome_event,
     run_idx_next_day_email_digest,
 )
 
@@ -303,6 +305,15 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
         )
         if update:
             repo.update_signal_performance(str(perf["signal_id"]), update)
+            outcome_event = extract_signal_outcome_event(update)
+            if outcome_event:
+                await dispatch_signal_outcome_notifications(
+                    repo=repo,
+                    signal=sig,
+                    event=outcome_event,
+                    price=px,
+                    realized_r=update.get("realized_r"),
+                )
 
     # 3. User-Locked Active Trade Monitor
     for trade in repo.fetch_running_active_trades():

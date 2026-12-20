@@ -69,6 +69,47 @@ def format_active_trade_telegram_message(
     )
 
 
+def format_signal_outcome_telegram_message(
+    *,
+    market: str,
+    symbol: str,
+    strategy_type: str,
+    direction: str,
+    timeframe: str,
+    score: float,
+    event: str,
+    price: float,
+    signal_id: str,
+    app_base_url: str = "",
+    realized_r: float | None = None,
+) -> str:
+    """Formats Telegram alert when a published signal hits TP1/TP2/TP3, BEP, or SL."""
+    mkt_label = "KRIPTO" if market == "crypto" else "SAHAM IDX"
+    labels = {
+        "TP1": ("🎯", "TP1 TERCAPAI (SL → BEP)"),
+        "TP2": ("🎯", "TP2 TERCAPAI"),
+        "TP3": ("✅", "TP3 FULL TARGET"),
+        "TP1_BE": ("🟡", "BEP SETELAH TP1"),
+        "TP2_BE": ("🟡", "BEP SETELAH TP2"),
+        "SL": ("🛑", "STOP LOSS (SL)"),
+    }
+    icon, label = labels.get(event, ("ℹ️", event))
+    r_line = (
+        f"\n📈 Realized R: {'+' if realized_r >= 0 else ''}{realized_r:.2f}R (bersih)"
+        if realized_r is not None
+        else ""
+    )
+    link = f"{app_base_url.rstrip('/')}/signal/{signal_id}" if app_base_url else ""
+    link_line = f"\n🔗 Detail Sinyal: {link}" if link else ""
+    return (
+        f"{icon} [SINYAL • {label}]\n"
+        f"[{mkt_label} • {strategy_type.upper()} • {direction}] {symbol} ({timeframe})\n"
+        f"⭐ Skor: {round(score)}/100\n"
+        f"💰 Harga: {price}{r_line}{link_line}\n"
+        f"{DISCLAIMER}"
+    )
+
+
 async def send_telegram_message(chat_id: str, text: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or not chat_id:
