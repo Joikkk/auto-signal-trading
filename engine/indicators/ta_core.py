@@ -99,7 +99,7 @@ def add_core_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["macd_hist"] = m_hist
     out["atr_14"] = atr(out, 14)
     out["adx_14"] = adx(out, 14)
-    out["vol_ma_20"] = out["volume"].rolling(20, min_periods=1).mean()
+    out["vol_ma_20"] = out["volume"].shift(1).rolling(20, min_periods=20).mean()
     out["vol_ratio"] = out["volume"] / out["vol_ma_20"].replace(0.0, np.nan)
     out["obv"] = obv(out["close"], out["volume"])
     return out

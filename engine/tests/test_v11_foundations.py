@@ -4,6 +4,7 @@ from __future__ import annotations
 import pandas as pd
 
 from engine.indicators.sr_detector import build_sr_zones
+from engine.indicators.ta_core import add_core_indicators
 
 
 def _make_stepped_pivot_df(atr_val: float = 10.0) -> pd.DataFrame:
@@ -36,3 +37,22 @@ def test_b4_sr_clustering_mean_and_max_width_atr():
     assert len(zones) >= 2, "Stepped pivots spanning 2 ATR must split into multiple zones"
     for z in zones:
         assert (z.high - z.low) <= 1.0 * atr_val + 1e-9, f"Zone width {z.high - z.low} exceeded 1 ATR"
+
+
+def test_b6_vol_ma_20_excludes_current_candle():
+    n = 25
+    vols = [100.0] * (n - 1) + [200.0]
+    df = pd.DataFrame(
+        {
+            "ts_ms": [1_700_000_000_000 + i * 3600_000 for i in range(n)],
+            "open": [100.0] * n,
+            "high": [101.0] * n,
+            "low": [99.0] * n,
+            "close": [100.5] * n,
+            "volume": vols,
+        }
+    )
+    out = add_core_indicators(df)
+    assert pd.isna(out["vol_ma_20"].iloc[19]), "Need 20 prior candles before vol_ma_20 is valid"
+    assert abs(float(out["vol_ma_20"].iloc[-1]) - 100.0) < 1e-9
+    assert abs(float(out["vol_ratio"].iloc[-1]) - 2.0) < 1e-9

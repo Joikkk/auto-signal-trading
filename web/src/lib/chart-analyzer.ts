@@ -113,8 +113,11 @@ export function analyzeCandlesOnDemand(
   const histNow = macdHist[macdHist.length - 1];
   const histPrev = macdHist[macdHist.length - 2];
 
+  const priorVols = volumes.slice(-21, -1);
   const volMa20 =
-    volumes.slice(-20).reduce((a, b) => a + b, 0) / Math.min(20, volumes.length);
+    priorVols.length >= 20
+      ? priorVols.reduce((a, b) => a + b, 0) / priorVols.length
+      : 0;
   const volRatio = volMa20 > 0 ? (last.volume ?? 0) / volMa20 : 1;
 
   const trend: "UP" | "DOWN" | "NEUTRAL" =
