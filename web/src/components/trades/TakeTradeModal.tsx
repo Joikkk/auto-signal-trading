@@ -9,11 +9,13 @@ import { estimateLiquidationPrice } from "@/lib/validity";
 export function TakeTradeModal({
   signal,
   livePrice,
+  requireOnDemandAck = false,
   onClose,
   onSuccess,
 }: {
   signal: SignalRow;
   livePrice?: number | null;
+  requireOnDemandAck?: boolean;
   onClose: () => void;
   onSuccess?: () => void;
 }) {
@@ -24,6 +26,7 @@ export function TakeTradeModal({
   const [riskPct, setRiskPct] = useState("1");
   const [leverage, setLeverage] = useState("1");
   const [notes, setNotes] = useState("");
+  const [onDemandAck, setOnDemandAck] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -51,7 +54,7 @@ export function TakeTradeModal({
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (liqCloserThanSl) return;
+    if (liqCloserThanSl || (requireOnDemandAck && !onDemandAck)) return;
     setError(null);
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
@@ -217,11 +220,25 @@ export function TakeTradeModal({
           />
         </div>
 
+        {requireOnDemandAck && (
+          <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-[11px] text-amber-200">
+            <input
+              type="checkbox"
+              checked={onDemandAck}
+              onChange={(e) => setOnDemandAck(e.target.checked)}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-amber-400"
+            />
+            <span>
+              Saya paham ini adalah <strong>analisa cepat browser — bukan sinyal engine</strong> dan tetap ingin mengunci trade ini.
+            </span>
+          </label>
+        )}
+
         {error && <div className="text-rose-400">{error}</div>}
 
         <button
           type="submit"
-          disabled={saving || liqCloserThanSl}
+          disabled={saving || liqCloserThanSl || (requireOnDemandAck && !onDemandAck)}
           className="inline-flex min-h-[48px] w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 active:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[40px] sm:py-2 sm:text-xs"
         >
           <Lock className="h-4 w-4 sm:h-3.5 sm:w-3.5" aria-hidden="true" />

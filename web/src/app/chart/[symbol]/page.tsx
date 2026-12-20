@@ -229,6 +229,10 @@ function AssetChartContent() {
                   </span>
                 </div>
 
+                <div className="inline-flex items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] font-medium text-amber-300">
+                  Analisa cepat browser — bukan sinyal engine
+                </div>
+
                 <div>
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="text-slate-400">Skor Analisa Teknikal</span>
@@ -312,6 +316,7 @@ function AssetChartContent() {
         <TakeTradeModal
           signal={{ ...modalSignal, id: activeSignalId || (null as unknown as string) }}
           livePrice={livePrice}
+          requireOnDemandAck={!activeSignalId}
           onClose={() => setShowTradeModal(false)}
           onSuccess={() => setAlreadyTaken(true)}
         />
