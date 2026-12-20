@@ -20,6 +20,7 @@ class TradeOutcome:
     realized_r: float
     lowest_r_reached: float = 0.0
     r_plan: float = 0.0
+    tp1_hit: bool = False
 
 
 def compute_round_trip_fees_r(
@@ -165,6 +166,7 @@ def simulate_signal_outcome(
                 round(gross_r - fees_r, 4),
                 round(lowest_r, 3),
                 round(r_plan, 8),
+                tp1_hit,
             )
 
         if not tp1_hit and tp1_touched:
@@ -195,6 +197,7 @@ def simulate_signal_outcome(
                 round(gross_r - fees_r, 4),
                 round(lowest_r, 3),
                 round(r_plan, 8),
+                True,
             )
 
     # Max holding timeout: close remaining legs at last bar close (M2 + M3)
@@ -213,6 +216,7 @@ def simulate_signal_outcome(
         round(gross_r - fees_r, 4),
         round(lowest_r, 3),
         round(r_plan, 8),
+        tp1_hit,
     )
 
 

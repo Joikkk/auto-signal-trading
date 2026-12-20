@@ -592,3 +592,31 @@ class SupabaseRepo:
             "pruned_inbox": len(r1.data or []) + len(r2.data or []),
             "pruned_notif_log": len(r3.data or []),
         }
+
+    def upsert_research_baseline(
+        self,
+        *,
+        market: str,
+        strategy_type: str,
+        strategy_version: str,
+        n: int,
+        tp1_first_rate: float,
+        expectancy_r: float,
+        profit_factor: float,
+    ) -> None:
+        if not self.client:
+            return
+        self.client.table("research_baselines").upsert(
+            {
+                "market": market,
+                "strategy_type": strategy_type,
+                "strategy_version": strategy_version,
+                "n": n,
+                "tp1_first_rate": round(tp1_first_rate, 2),
+                "expectancy_r": round(expectancy_r, 4),
+                "profit_factor": round(profit_factor, 3),
+                "computed_at": datetime.now(timezone.utc).isoformat(),
+            },
+            on_conflict="market,strategy_type,strategy_version",
+        ).execute()
+
