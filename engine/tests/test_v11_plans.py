@@ -98,3 +98,37 @@ def test_i3_idx_cost_based_min_sl():
     assert plan_ok is not None
     assert plan_ok.sl_distance_pct >= 4.2
     assert meta_ok["rr_net"] >= 1.15
+
+
+def test_r4_after_tp1_management_variants():
+    from engine.evaluation.simulator import simulate_signal_outcome
+    from engine.providers.base import Candle
+
+    # Fill at 100, SL=98 (R=2), TP1=103 (+1.5R), TP2=105, TP3=108
+    # Bar 0 fills at 100 and hits TP1 (103.5)
+    # Bar 1 dips to 99.5 (below BE=100, above minus_half_r=99.0 and initial SL=98.0), then Bar 2 hits TP3=108.5
+    candles = [
+        Candle(1000, 100.0, 103.5, 99.8, 103.0, 100.0),
+        Candle(2000, 103.0, 103.0, 99.5, 101.0, 100.0),
+        Candle(3000, 101.0, 108.5, 101.0, 108.0, 100.0),
+    ]
+    res_be = simulate_signal_outcome(
+        market="crypto", direction="LONG", entry_min=99.5, entry_max=100.0,
+        stop_loss=98.0, tp1=103.0, tp2=105.0, tp3=108.0,
+        future_candles=candles, ttl_bars=3, max_hold_bars=10, apply_fees=False, after_tp1="breakeven",
+    )
+    assert res_be.outcome == "TP1_BE" and abs(res_be.gross_r - 0.5) < 1e-6
+
+    res_half = simulate_signal_outcome(
+        market="crypto", direction="LONG", entry_min=99.5, entry_max=100.0,
+        stop_loss=98.0, tp1=103.0, tp2=105.0, tp3=108.0,
+        future_candles=candles, ttl_bars=3, max_hold_bars=10, apply_fees=False, after_tp1="minus_half_r",
+    )
+    assert res_half.outcome == "TP3"
+
+    res_none = simulate_signal_outcome(
+        market="crypto", direction="LONG", entry_min=99.5, entry_max=100.0,
+        stop_loss=98.0, tp1=103.0, tp2=105.0, tp3=108.0,
+        future_candles=candles, ttl_bars=3, max_hold_bars=10, apply_fees=False, after_tp1="none",
+    )
+    assert res_none.outcome == "TP3"

@@ -49,6 +49,29 @@ def compute_round_trip_fees_r(
     return round(total_cost / r_unit, 4)
 
 
+def compute_after_tp1_sl(
+    *,
+    mode: str,
+    direction: str,
+    fill_price: float,
+    initial_sl: float,
+    r_plan: float,
+    structure_pivot: float | None = None,
+) -> float:
+    """R4: Computes active SL after TP1 is reached (breakeven | minus_half_r | structure | none)."""
+    is_long = direction == "LONG"
+    if mode == "none":
+        return initial_sl
+    if mode == "minus_half_r":
+        cand = (fill_price - 0.5 * r_plan) if is_long else (fill_price + 0.5 * r_plan)
+        return max(initial_sl, cand) if is_long else min(initial_sl, cand)
+    if mode == "structure":
+        if structure_pivot is None:
+            return initial_sl
+        return max(initial_sl, structure_pivot) if is_long else min(initial_sl, structure_pivot)
+    return fill_price
+
+
 def simulate_signal_outcome(
     *,
     market: str,
@@ -65,6 +88,7 @@ def simulate_signal_outcome(
     missed_ratio: float = 0.45,
     fees_cfg: dict[str, Any] | None = None,
     apply_fees: bool = True,
+    after_tp1: str = "breakeven",
 ) -> TradeOutcome:
     """
     Shared forward-test & backtest trade simulator implementing PRD v1.1 Section 5.7:
@@ -174,7 +198,24 @@ def simulate_signal_outcome(
             leg_r = ((tp1 - fill_price) / r_plan) if is_long else ((fill_price - tp1) / r_plan)
             realized_legs_r += leg_r / 3.0
             remaining_legs -= 1
-            active_sl = fill_price  # Move SL to break-even
+            active_sl = compute_after_tp1_sl(
+                mode=after_tp1,
+                direction=direction,
+                fill_price=fill_price,
+                initial_sl=stop_loss,
+                r_plan=r_plan,
+            )
+
+        if tp1_hit and after_tp1 == "structure" and bar_offset >= 6:
+            # Confirmed Exec pivot (N=3) at index bar_offset - 3
+            p_i = bar_offset - 3
+            window_slice = hold_slice[p_i - 3 : p_i + 4]
+            if is_long:
+                if hold_slice[p_i].low == min(x.low for x in window_slice):
+                    active_sl = max(active_sl, hold_slice[p_i].low)
+            else:
+                if hold_slice[p_i].high == max(x.high for x in window_slice):
+                    active_sl = min(active_sl, hold_slice[p_i].high)
 
         if tp1_hit and not tp2_hit and tp2_touched:
             tp2_hit = True

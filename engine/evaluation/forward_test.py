@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from engine.evaluation.simulator import compute_round_trip_fees_r
+from engine.evaluation.simulator import compute_after_tp1_sl, compute_round_trip_fees_r
 
 
 def step_forward_test(
@@ -17,6 +17,8 @@ def step_forward_test(
     now: datetime,
     fees_cfg: dict[str, Any] | None = None,
     missed_ratio: float = 0.45,
+    after_tp1: str = "breakeven",
+    structure_pivot: float | None = None,
 ) -> dict[str, Any] | None:
     """
     Advances a `signal_performance` row by one observed candle/price snapshot.
@@ -90,7 +92,18 @@ def step_forward_test(
 
     tp1_hit = bool(perf.get("tp1_hit_at"))
     tp2_hit = bool(perf.get("tp2_hit_at"))
-    active_sl = fill_price if tp1_hit else sl
+    active_sl = (
+        compute_after_tp1_sl(
+            mode=after_tp1,
+            direction=str(signal["direction"]),
+            fill_price=fill_price,
+            initial_sl=sl,
+            r_plan=r_plan,
+            structure_pivot=structure_pivot,
+        )
+        if tp1_hit
+        else sl
+    )
 
     prev_high_r = float(perf.get("highest_r_reached") or 0.0)
     prev_low_r = float(perf.get("lowest_r_reached") or 0.0)
@@ -130,10 +143,10 @@ def step_forward_test(
     # Conservative: SL before TP on same candle
     if sl_touched:
         if tp2_hit:
-            gross = _leg_r(tp1) + _leg_r(tp2) + _leg_r(fill_price)
+            gross = _leg_r(tp1) + _leg_r(tp2) + _leg_r(active_sl)
             return _finalize("TP2_BE", gross)
         if tp1_hit:
-            gross = _leg_r(tp1) + 2.0 * _leg_r(fill_price)
+            gross = _leg_r(tp1) + 2.0 * _leg_r(active_sl)
             return _finalize("TP1_BE", gross)
         return _finalize("SL", 3.0 * _leg_r(sl))
 
