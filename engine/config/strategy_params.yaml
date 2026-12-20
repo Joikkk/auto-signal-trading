@@ -191,6 +191,13 @@ scoring_weights:
     momentum: 0.20
     pattern: 0.15
     volume: 0.15
+  technical_v11:
+    trend_mtf: 0.20
+    zone_quality: 0.30
+    trigger: 0.15
+    momentum: 0.10
+    room_risk: 0.15
+    participation: 0.10
   crypto_sentiment:
     funding: 0.35
     oi_flow: 0.30

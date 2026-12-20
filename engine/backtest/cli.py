@@ -181,6 +181,20 @@ def run_backtest_on_candles(
         # M6 context rule: IDX has no historical point-in-time fundamentals; Crypto uses historical sentiment if supplied
         sent_data = sentiment_by_ts.get(candles[i].ts_ms) if (market == "crypto" and sentiment_by_ts) else None
 
+        extra_kwargs: dict[str, Any] = {}
+        if pipeline == "v1_1":
+            from engine.indicators.regime import evaluate_regime_series
+
+            if regime_full_df is not None and regime_tf:
+                reg_slice = closed_upto(regime_full_df, regime_tf, t_close_ms).tail(100)
+                reg_status = evaluate_regime_series(reg_slice, params).status if not reg_slice.empty else "NEUTRAL"
+                if market == "crypto":
+                    extra_kwargs["btc_regime"] = reg_status
+                else:
+                    extra_kwargs["ihsg_regime"] = reg_status
+            if sent_data and sent_data.get("funding_rate") is not None:
+                extra_kwargs["latest_funding"] = float(sent_data["funding_rate"])
+
         drafts = evaluator(
             market=market,
             symbol=symbol,
@@ -192,7 +206,9 @@ def run_backtest_on_candles(
             tick_size=tick_size,
             sentiment_data=sent_data,
             fundamental_data=None,
+            **extra_kwargs,
         )
+        after_tp1_mode = str(params.get("management", {}).get("after_tp1", "breakeven"))
         for draft in drafts:
             score = (
                 draft.tech_score
@@ -219,6 +235,7 @@ def run_backtest_on_candles(
                 missed_ratio=float(params["general"]["missed_progress_ratio"]),
                 fees_cfg=params.get("fees"),
                 apply_fees=True,
+                after_tp1=after_tp1_mode,
             )
             results.append((draft, outcome))
             next_allowed_bar[draft.direction] = i + cooldown_bars
@@ -292,6 +309,20 @@ def run_multi_symbol_backtest(
             if (market == "crypto" and p["sentiment_by_ts"])
             else None
         )
+        extra_kwargs: dict[str, Any] = {}
+        if pipeline == "v1_1":
+            from engine.indicators.regime import evaluate_regime_series
+
+            if regime_full_df is not None and regime_tf:
+                reg_slice = closed_upto(regime_full_df, regime_tf, t_close_ms).tail(100)
+                reg_status = evaluate_regime_series(reg_slice, params).status if not reg_slice.empty else "NEUTRAL"
+                if market == "crypto":
+                    extra_kwargs["btc_regime"] = reg_status
+                else:
+                    extra_kwargs["ihsg_regime"] = reg_status
+            if sent_data and sent_data.get("funding_rate") is not None:
+                extra_kwargs["latest_funding"] = float(sent_data["funding_rate"])
+
         drafts = evaluator(
             market=market,
             symbol=sym,
@@ -303,7 +334,12 @@ def run_multi_symbol_backtest(
             tick_size=p["tick_size"],
             sentiment_data=sent_data,
             fundamental_data=None,
+            **extra_kwargs,
         )
+        after_tp1_mode = str(params.get("management", {}).get("after_tp1", "breakeven"))
+        corr_cfg = params.get("correlation", {})
+        corr_enabled = bool(corr_cfg.get("enabled", True)) and market == "crypto"
+        corr_max = int(corr_cfg.get("max_signals_per_hour_per_direction", 3))
         for draft in drafts:
             score = (
                 draft.tech_score
@@ -314,6 +350,15 @@ def run_multi_symbol_backtest(
                 continue
             if i < next_allowed.get((sym, draft.direction), 0):
                 continue
+            if corr_enabled:
+                recent_1h = sum(
+                    1
+                    for _, prev_d, _ in results
+                    if prev_d.direction == draft.direction
+                    and 0 <= (t_close_ms - prev_d.candle_ts_ms) <= 3_600_000
+                )
+                if recent_1h >= corr_max:
+                    continue
 
             outcome = simulate_signal_outcome(
                 market=market,
@@ -330,6 +375,7 @@ def run_multi_symbol_backtest(
                 missed_ratio=float(params["general"]["missed_progress_ratio"]),
                 fees_cfg=params.get("fees"),
                 apply_fees=True,
+                after_tp1=after_tp1_mode,
             )
             results.append((sym, draft, outcome))
             next_allowed[(sym, draft.direction)] = i + cooldown_bars
