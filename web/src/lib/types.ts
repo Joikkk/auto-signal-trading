@@ -46,6 +46,8 @@ export interface SignalRow {
   tech_score: number;
   context_score: number;
   context_available?: boolean;
+  tier?: "signal" | "watchlist";
+  meta_prob?: number | null;
   signal_close_price: number;
   entry_min: number;
   entry_max: number;

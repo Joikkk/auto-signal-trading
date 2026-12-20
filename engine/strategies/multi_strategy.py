@@ -42,6 +42,7 @@ class SignalDraft:
     rule_breakdown: dict[str, Any]
     chart_overlays: dict[str, Any]
     context_available: bool = False
+    tier: str = "signal"
 
 
 def evaluate_strategy(

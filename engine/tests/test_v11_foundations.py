@@ -175,3 +175,61 @@ def test_b7_duplicate_candle_rejected_and_unique_violation_handled():
         max_hold_until=now,
     )
     assert res is None
+
+
+def test_b8_crypto_watchlist_tier_no_notifications_and_idx_skip():
+    import asyncio
+    from types import SimpleNamespace
+    from engine.notifications.dispatcher import dispatch_new_signal_notifications
+    from engine.runners.main import classify_crypto_tier, is_idx_eligible_for_eval
+    from engine.strategies.multi_strategy import SignalDraft
+    from engine.strategies.risk_manager import TradePlan
+
+    assert classify_crypto_tier(4_999_999.0, 5_000_000.0) == "watchlist"
+    assert classify_crypto_tier(5_000_000.0, 5_000_000.0) == "signal"
+    assert classify_crypto_tier(None, 5_000_000.0) == "watchlist"
+
+    # Watchlist tier must not trigger inbox or Telegram notifications
+    called = {"inbox": 0, "prefs": 0}
+
+    class _MockRepo:
+        def fetch_all_user_preferences(self):
+            called["prefs"] += 1
+            return [{"user_id": "u1", "telegram_enabled": True, "telegram_chat_id": "123"}]
+
+        def insert_inbox_notification(self, **_kw):
+            called["inbox"] += 1
+
+    wl_draft = SignalDraft(
+        market="crypto",
+        symbol="SMALLUSDT",
+        strategy_type="intraday",
+        direction="LONG",
+        timeframe="15m",
+        strategy_version="v1.1.0-dev.1",
+        is_delayed_beta=False,
+        tech_score=80.0,
+        context_score=80.0,
+        confidence_score=80.0,
+        candle_ts_ms=1_700_000_000_000,
+        plan=TradePlan(1.0, 0.99, 1.0, 0.95, 1.08, 1.13, 1.20, 1.6, 5.0, 0.05, 2.0),
+        rule_breakdown={},
+        chart_overlays={},
+        tier="watchlist",
+    )
+    asyncio.run(
+        dispatch_new_signal_notifications(
+            repo=_MockRepo(),  # type: ignore[arg-type]
+            asset_id="a1",
+            signal_id="s1",
+            draft=wl_draft,
+            cooldown_minutes=60,
+        )
+    )
+    assert called["prefs"] == 0 and called["inbox"] == 0
+
+    idx_cfg = {"exclude_fca": True, "min_price_idr": 51, "min_avg_daily_value_20d_idr": 1_000_000_000}
+    assert is_idx_eligible_for_eval(SimpleNamespace(is_fca=True, last_price=500, avg_daily_value=5e9), idx_cfg) is False
+    assert is_idx_eligible_for_eval(SimpleNamespace(is_fca=False, last_price=50, avg_daily_value=5e9), idx_cfg) is False
+    assert is_idx_eligible_for_eval(SimpleNamespace(is_fca=False, last_price=500, avg_daily_value=5e8), idx_cfg) is False
+    assert is_idx_eligible_for_eval(SimpleNamespace(is_fca=False, last_price=500, avg_daily_value=2e9), idx_cfg) is True

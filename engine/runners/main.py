@@ -104,14 +104,37 @@ async def _publish_drafts(
     return published
 
 
+def classify_crypto_tier(avg_daily_value: float | None, min_quote_volume_usd: float) -> str:
+    """B8: coins with 24h quote volume below threshold are scanned as tier='watchlist'."""
+    if avg_daily_value is not None and float(avg_daily_value) >= float(min_quote_volume_usd):
+        return "signal"
+    return "watchlist"
+
+
+def is_idx_eligible_for_eval(asset: Any, idx_cfg: dict[str, Any]) -> bool:
+    """B8: IDX assets that are FCA, below min_price_idr, or below min_avg_daily_value_20d_idr are skipped."""
+    if bool(idx_cfg.get("exclude_fca", True)) and bool(getattr(asset, "is_fca", False)):
+        return False
+    min_price = float(idx_cfg.get("min_price_idr", 51))
+    min_val = float(idx_cfg.get("min_avg_daily_value_20d_idr", 1_000_000_000))
+    last_price = getattr(asset, "last_price", None)
+    avg_val = getattr(asset, "avg_daily_value", None)
+    if last_price is None or float(last_price) < min_price:
+        return False
+    if avg_val is None or float(avg_val) < min_val:
+        return False
+    return True
+
+
 async def run_crypto_cycle(
     params: dict[str, Any],
     cache: LocalDataCache,
     repo: SupabaseRepo,
 ) -> int:
     cfg = params["stage1_filters"]["crypto"]
+    min_quote_vol = float(cfg["min_quote_volume_24h_usd"])
     provider = BinanceFuturesProvider(
-        min_quote_volume_usd=float(cfg["min_quote_volume_24h_usd"]),
+        min_quote_volume_usd=min_quote_vol,
         exclude_bases=set(cfg["exclude_bases"]),
         max_candidates=None,
         include_illiquid=True,
@@ -129,6 +152,7 @@ async def run_crypto_cycle(
         if not row:
             return 0
         asset_id = str(row["id"])
+        tier = classify_crypto_tier(asset.avg_daily_value, min_quote_vol)
         async with sem:
             try:
                 c_1h = await provider.fetch_ohlcv(asset.symbol, "1h", limit=160)
@@ -178,7 +202,14 @@ async def run_crypto_cycle(
                 )
             except Exception:
                 pass
-            enriched = [apply_context(d, snap_dict, params) for d in raw_drafts]
+            enriched = []
+            for d in raw_drafts:
+                ed = apply_context(d, snap_dict, params)
+                if tier == "watchlist":
+                    rb = dict(ed.rule_breakdown)
+                    rb["liquidity_label"] = "Likuiditas Rendah"
+                    ed = dataclasses.replace(ed, tier="watchlist", rule_breakdown=rb)
+                enriched.append(ed)
             published += await _publish_drafts(repo=repo, asset_id=asset_id, drafts=enriched, params=params)
         return published
 
@@ -230,6 +261,8 @@ async def run_idx_cycle(
         if len(candles_1d) < 40:
             continue
         cache.upsert_candles("idx", asset.symbol, "1d", candles_1d)
+        if not is_idx_eligible_for_eval(asset, cfg):
+            continue
 
         sector = row.get("sector")
         df_1d = candles_to_df(candles_1d)

@@ -19,6 +19,7 @@ export default function HomePage() {
   const [syariahOnly, setSyariahOnly] = useState(false);
   const [validityFilter, setValidityFilter] = useState<"active" | "ideal" | "all">("active");
   const [minScore, setMinScore] = useState(65);
+  const [showWatchlistTier, setShowWatchlistTier] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const [signals, setSignals] = useState<SignalRow[]>([]);
@@ -120,9 +121,10 @@ export default function HomePage() {
       ? Number(s.context_score)
       : Number(s.confidence_score);
 
-  // PRD v1.1 Sec 5.1: Dynamic Top 50, strictly 1 asset = 1 row (highest score in selected mode)
+  // PRD v1.1 Sec 5.1 + B8: Dynamic Top 50, strictly 1 asset = 1 row (highest score in selected mode)
   const top50Signals = useMemo(() => {
     const filtered = signals.filter((s) => {
+      if (!showWatchlistTier && s.tier === "watchlist") return false;
       if (scoreMode === "context" && s.context_available === false) return false;
       if (strategyFilter !== "all" && s.strategy_type !== strategyFilter) return false;
       if (market === "crypto" && directionFilter === "LONG" && s.direction !== "LONG") return false;
@@ -143,7 +145,7 @@ export default function HomePage() {
     return Array.from(bestByAsset.values())
       .sort((a, b) => scoreFor(b) - scoreFor(a))
       .slice(0, 50);
-  }, [signals, strategyFilter, directionFilter, syariahOnly, validityFilter, minScore, scoreMode, market]);
+  }, [signals, strategyFilter, directionFilter, syariahOnly, validityFilter, minScore, scoreMode, market, showWatchlistTier]);
 
   const watchlistAssets = useMemo(
     () => assets.filter((a) => watchlistIds.has(a.id)),
@@ -164,7 +166,8 @@ export default function HomePage() {
     (market === "crypto" && directionFilter !== "ALL" ? 1 : 0) +
     (market === "idx" && syariahOnly ? 1 : 0) +
     (validityFilter !== "active" ? 1 : 0) +
-    (minScore !== 65 ? 1 : 0);
+    (minScore !== 65 ? 1 : 0) +
+    (showWatchlistTier ? 1 : 0);
 
   return (
     <div className="min-h-dvh">
@@ -320,6 +323,18 @@ export default function HomePage() {
                 <option value="all">Status: Termasuk Riwayat</option>
               </select>
 
+              {market === "crypto" && (
+                <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs">
+                  <input
+                    type="checkbox"
+                    checked={showWatchlistTier}
+                    onChange={(e) => setShowWatchlistTier(e.target.checked)}
+                    className="h-4 w-4 accent-amber-400"
+                  />
+                  Tampilkan Likuiditas Rendah
+                </label>
+              )}
+
               <label className="flex min-h-[44px] items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-300 sm:col-span-2 md:ml-auto md:min-h-0 md:justify-start md:border-0 md:bg-transparent md:p-0">
                 <span>
                   Min Skor: <strong className="font-mono text-slate-100">{minScore}/100</strong>
@@ -452,6 +467,11 @@ export default function HomePage() {
                               {s.is_delayed_beta && (
                                 <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-300">
                                   Beta
+                                </span>
+                              )}
+                              {s.tier === "watchlist" && (
+                                <span className="rounded bg-slate-700/80 px-1 py-0.5 text-[10px] text-amber-300">
+                                  Likuiditas Rendah
                                 </span>
                               )}
                             </div>
@@ -630,6 +650,11 @@ export default function HomePage() {
                             {s.is_delayed_beta && (
                               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
                                 Delayed / Beta
+                              </span>
+                            )}
+                            {s.tier === "watchlist" && (
+                              <span className="mt-0.5 inline-block rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                Likuiditas Rendah
                               </span>
                             )}
                           </td>
