@@ -136,8 +136,16 @@ def evaluate_strategy(
                 continue
             is_breakout_trigger = True
 
+        pat_cfg = params.get("patterns", {})
         candle_matches = [
-            m for m in detect_candlestick_patterns(edf, at_sr_zone=at_zone) if m.direction == direction
+            m
+            for m in detect_candlestick_patterns(
+                edf,
+                at_sr_zone=at_zone,
+                marubozu_min_body_atr=float(pat_cfg.get("marubozu_min_body_atr", 0.5)),
+                engulfing_min_body_atr=float(pat_cfg.get("engulfing_min_body_atr", 0.3)),
+            )
+            if m.direction == direction
         ]
         dir_chart_matches = [m for m in chart_matches if m.direction == direction]
 

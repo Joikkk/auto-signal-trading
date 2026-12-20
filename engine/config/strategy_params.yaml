@@ -31,6 +31,10 @@ indicators:
   sr_max_zone_width_atr: 1.0
   major_sr_min_touches: 3
 
+patterns:
+  marubozu_min_body_atr: 0.5
+  engulfing_min_body_atr: 0.3
+
 stage1_filters:
   crypto:
     min_quote_volume_24h_usd: 5000000

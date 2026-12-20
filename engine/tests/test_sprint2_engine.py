@@ -189,6 +189,51 @@ def test_candlestick_patterns_engulfing_and_marubozu() -> None:
     assert "Bullish Engulfing" in names
     assert "Bullish Marubozu" in names
 
+    # B5: tiny Marubozu (body = 0.2 ATR < 0.5 ATR) and tiny Engulfing (< 0.3 ATR) must be rejected
+    tiny_df = pd.DataFrame(
+        {
+            "ts_ms": [1, 2, 3],
+            "open": [101.0, 100.2, 99.95],
+            "high": [101.5, 100.3, 100.35],
+            "low": [99.8, 99.9, 99.95],
+            "close": [100.2, 100.0, 100.35],  # body = 0.40 on ATR = 2.0 -> 0.20 ATR
+            "volume": [100, 100, 200],
+            "atr_14": [2.0, 2.0, 2.0],
+        }
+    )
+    tiny_names = {m.name for m in detect_candlestick_patterns(tiny_df)}
+    assert "Bullish Marubozu" not in tiny_names
+    assert "Bullish Engulfing" not in tiny_names
+
+    # B5: Hammer STRONG only when at_sr_zone AND after opposite (downward) move
+    hammer_after_up = pd.DataFrame(
+        {
+            "ts_ms": [1, 2, 3],
+            "open": [100.0, 101.0, 103.0],
+            "high": [101.5, 103.5, 103.2],
+            "low": [99.5, 100.8, 100.0],
+            "close": [101.0, 103.0, 103.1],
+            "volume": [100, 100, 100],
+            "atr_14": [2.0, 2.0, 2.0],
+        }
+    )
+    h_up = [m for m in detect_candlestick_patterns(hammer_after_up, at_sr_zone=True) if m.name == "Hammer / Pin Bar"]
+    assert h_up and h_up[0].strength == "WEAK"
+
+    hammer_after_down = pd.DataFrame(
+        {
+            "ts_ms": [1, 2, 3],
+            "open": [105.0, 103.0, 101.0],
+            "high": [105.5, 103.2, 101.2],
+            "low": [102.5, 100.8, 98.0],
+            "close": [103.0, 101.0, 101.1],
+            "volume": [100, 100, 100],
+            "atr_14": [2.0, 2.0, 2.0],
+        }
+    )
+    h_down = [m for m in detect_candlestick_patterns(hammer_after_down, at_sr_zone=True) if m.name == "Hammer / Pin Bar"]
+    assert h_down and h_down[0].strength == "STRONG"
+
 
 def test_scoring_rubrics_and_idx_banking_der_exemption() -> None:
     # MTF opposite bias caps at 30 unless major SR reversal
