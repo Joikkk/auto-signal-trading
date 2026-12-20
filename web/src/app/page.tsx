@@ -123,6 +123,7 @@ export default function HomePage() {
   // PRD v1.1 Sec 5.1: Dynamic Top 50, strictly 1 asset = 1 row (highest score in selected mode)
   const top50Signals = useMemo(() => {
     const filtered = signals.filter((s) => {
+      if (scoreMode === "context" && s.context_available === false) return false;
       if (strategyFilter !== "all" && s.strategy_type !== strategyFilter) return false;
       if (market === "crypto" && directionFilter === "LONG" && s.direction !== "LONG") return false;
       if (market === "idx" && syariahOnly && !s.assets?.is_syariah) return false;

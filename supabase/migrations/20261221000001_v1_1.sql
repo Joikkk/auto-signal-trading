@@ -26,3 +26,27 @@ alter table public.research_baselines enable row level security;
 drop policy if exists "research_baselines_read" on public.research_baselines;
 create policy "research_baselines_read"
   on public.research_baselines for select to authenticated using (true);
+
+-- B2: track whether real context (derivatives/fundamentals) was available for a signal
+alter table public.signals
+  add column if not exists context_available boolean not null default true;
+
+create or replace function public.prevent_signal_plan_update()
+returns trigger
+language plpgsql
+as $$
+begin
+  if (new.signal_close_price, new.entry_min, new.entry_max, new.stop_loss,
+      new.tp1, new.tp2, new.tp3, new.initial_rr, new.confidence_score,
+      new.tech_score, new.context_score, new.context_available,
+      new.candle_time, new.strategy_version)
+     is distinct from
+     (old.signal_close_price, old.entry_min, old.entry_max, old.stop_loss,
+      old.tp1, old.tp2, old.tp3, old.initial_rr, old.confidence_score,
+      old.tech_score, old.context_score, old.context_available,
+      old.candle_time, old.strategy_version) then
+    raise exception 'Trade plan sinyal bersifat immutable dan tidak boleh diubah';
+  end if;
+  return new;
+end;
+$$;

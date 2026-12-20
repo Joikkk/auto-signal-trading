@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pandas as pd
@@ -14,6 +14,7 @@ from engine.strategies.risk_manager import TradePlan, build_trade_plan
 from engine.strategies.scorer import (
     combine_scores,
     compute_technical_score,
+    is_crypto_context_available,
     score_crypto_sentiment,
     score_idx_fundamental,
     score_momentum,
@@ -40,6 +41,7 @@ class SignalDraft:
     candle_ts_ms: int
     rule_breakdown: dict[str, Any]
     chart_overlays: dict[str, Any]
+    context_available: bool = False
 
 
 def evaluate_strategy(
@@ -211,29 +213,6 @@ def evaluate_strategy(
         }
         tech_score = compute_technical_score(tech_subs, params["scoring_weights"]["technical"])
 
-        if market == "crypto":
-            sd = sentiment_data or {}
-            context_score, ctx_subs = score_crypto_sentiment(
-                direction,
-                funding_rate=sd.get("funding_rate"),
-                price_change_24h_pct=sd.get("price_change_24h_pct"),
-                oi_change_24h_pct=sd.get("oi_change_24h_pct"),
-                long_short_ratio=sd.get("long_short_ratio"),
-                fear_greed_index=sd.get("fear_greed_index"),
-                weights=params["scoring_weights"]["crypto_sentiment"],
-            )
-        else:
-            context_score, _, ctx_subs = score_idx_fundamental(
-                fundamental_data or {},
-                sector=sector,
-                weights=params["scoring_weights"]["idx_fundamental"],
-            )
-
-        combined = combine_scores(tech_score, context_score, strat_cfg, market)
-        min_score = float(gen_cfg["min_board_score"])
-        if max(tech_score, context_score, combined) < min_score:
-            continue
-
         w_tech, w_ctx = strat_cfg["combined_weights"][market]
         tw = params["scoring_weights"]["technical"]
         checks = [
@@ -269,8 +248,8 @@ def evaluate_strategy(
             },
             {
                 "group": "Sentimen" if market == "crypto" else "Fundamental",
-                "label": f"Skor konteks {context_score}/100",
-                "passed": context_score >= 60,
+                "label": "Konteks tidak tersedia (pakai teknikal)",
+                "passed": False,
                 "weight_in_combined": round(w_ctx * 100, 1),
             },
         ]
@@ -279,38 +258,131 @@ def evaluate_strategy(
         res_overlays = [z.to_overlay_dict() for z in all_zones if z.kind == "RESISTANCE"][:4]
         pattern_pts = dir_chart_matches[0].points if dir_chart_matches else []
 
-        drafts.append(
-            SignalDraft(
-                market=market,
-                symbol=symbol,
-                strategy_type=strategy_type,
-                direction=direction,
-                timeframe=exec_tf,
-                strategy_version=str(params["strategy_version"]),
-                is_delayed_beta=is_delayed_beta,
-                confidence_score=combined,
-                tech_score=tech_score,
-                context_score=context_score,
-                plan=plan,
-                candle_ts_ms=int(last["ts_ms"]),
-                rule_breakdown={
-                    "strategy_version": str(params["strategy_version"]),
-                    "method_scores": {
-                        "technical": tech_score,
-                        "context": context_score,
-                        "combined": combined,
-                    },
-                    "technical_sub_scores": tech_subs,
-                    "context_sub_scores": ctx_subs,
-                    "checks": checks,
+        base_draft = SignalDraft(
+            market=market,
+            symbol=symbol,
+            strategy_type=strategy_type,
+            direction=direction,
+            timeframe=exec_tf,
+            strategy_version=str(params["strategy_version"]),
+            is_delayed_beta=is_delayed_beta,
+            confidence_score=tech_score,
+            tech_score=tech_score,
+            context_score=50.0,
+            context_available=False,
+            plan=plan,
+            candle_ts_ms=int(last["ts_ms"]),
+            rule_breakdown={
+                "strategy_version": str(params["strategy_version"]),
+                "context_available": False,
+                "method_scores": {
+                    "technical": tech_score,
+                    "context": 50.0,
+                    "combined": tech_score,
                 },
-                chart_overlays={
-                    "support_zones": support_overlays,
-                    "resistance_zones": res_overlays,
-                    "signal_candle_ts": int(last["ts_ms"]),
-                    "pattern_points": pattern_pts,
-                },
-            )
+                "technical_sub_scores": tech_subs,
+                "context_sub_scores": {},
+                "checks": checks,
+            },
+            chart_overlays={
+                "support_zones": support_overlays,
+                "resistance_zones": res_overlays,
+                "signal_candle_ts": int(last["ts_ms"]),
+                "pattern_points": pattern_pts,
+            },
         )
 
+        ctx_data = sentiment_data if market == "crypto" else fundamental_data
+        enriched = apply_context(base_draft, ctx_data, params, sector=sector)
+
+        min_score = float(gen_cfg["min_board_score"])
+        gate_score = (
+            max(enriched.tech_score, enriched.context_score, enriched.confidence_score)
+            if enriched.context_available
+            else enriched.tech_score
+        )
+        if gate_score < min_score:
+            continue
+
+        drafts.append(enriched)
+
     return drafts
+
+
+def apply_context(
+    draft: SignalDraft,
+    data: dict[str, Any] | None,
+    params: dict[str, Any],
+    *,
+    sector: str | None = None,
+) -> SignalDraft:
+    """
+    B2: Applies sentiment (crypto) or fundamental (idx) context separately from technical evaluation.
+    - [KRIPTO]: available iff funding_rate AND (oi_change_24h_pct OR long_short_ratio) are present.
+    - [IDX]: available iff fundamental completeness_ratio >= 0.5.
+    - When unavailable: confidence_score = tech_score, context_score = 50.0, context_available = False.
+    """
+    strat_cfg = params["strategies"][draft.strategy_type]
+    if draft.market == "crypto":
+        if is_crypto_context_available(data):
+            sd = data or {}
+            ctx_score, ctx_subs = score_crypto_sentiment(
+                draft.direction,
+                funding_rate=sd.get("funding_rate"),
+                price_change_24h_pct=sd.get("price_change_24h_pct"),
+                oi_change_24h_pct=sd.get("oi_change_24h_pct"),
+                long_short_ratio=sd.get("long_short_ratio"),
+                fear_greed_index=sd.get("fear_greed_index"),
+                weights=params["scoring_weights"]["crypto_sentiment"],
+            )
+            ctx_avail = True
+            combined = combine_scores(draft.tech_score, ctx_score, strat_cfg, draft.market)
+        else:
+            ctx_score = 50.0
+            ctx_subs = {}
+            ctx_avail = False
+            combined = draft.tech_score
+    else:
+        f_score, completeness, f_subs = score_idx_fundamental(
+            data or {},
+            sector=sector,
+            weights=params["scoring_weights"]["idx_fundamental"],
+        )
+        if completeness >= 0.5:
+            ctx_score = f_score
+            ctx_subs = f_subs
+            ctx_avail = True
+            combined = combine_scores(draft.tech_score, ctx_score, strat_cfg, draft.market)
+        else:
+            ctx_score = 50.0
+            ctx_subs = f_subs
+            ctx_avail = False
+            combined = draft.tech_score
+
+    rb = dict(draft.rule_breakdown)
+    rb["context_available"] = ctx_avail
+    rb["method_scores"] = {
+        "technical": draft.tech_score,
+        "context": ctx_score,
+        "combined": combined,
+    }
+    rb["context_sub_scores"] = ctx_subs
+    checks = [dict(c) for c in rb.get("checks", [])]
+    ctx_group = "Sentimen" if draft.market == "crypto" else "Fundamental"
+    for chk in checks:
+        if chk.get("group") == ctx_group:
+            chk["label"] = (
+                f"Skor konteks {ctx_score}/100"
+                if ctx_avail
+                else "Konteks tidak tersedia (pakai teknikal)"
+            )
+            chk["passed"] = ctx_avail and ctx_score >= 60
+    rb["checks"] = checks
+
+    return replace(
+        draft,
+        confidence_score=combined,
+        context_score=ctx_score,
+        context_available=ctx_avail,
+        rule_breakdown=rb,
+    )

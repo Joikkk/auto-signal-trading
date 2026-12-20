@@ -127,6 +127,17 @@ def compute_technical_score(
     return round(total, 2)
 
 
+def is_crypto_context_available(data: dict[str, Any] | None) -> bool:
+    """B2: Crypto context requires funding_rate AND (oi_change_24h_pct OR long_short_ratio)."""
+    if not data:
+        return False
+    has_funding = data.get("funding_rate") is not None
+    has_oi_or_ls = (data.get("oi_change_24h_pct") is not None) or (
+        data.get("long_short_ratio") is not None
+    )
+    return has_funding and has_oi_or_ls
+
+
 def score_crypto_sentiment(
     direction: str,
     *,

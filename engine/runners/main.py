@@ -26,7 +26,7 @@ from engine.providers.yfinance_idx import YFinanceIdxProvider, get_idx_session_s
 from engine.runners.maintenance import run_daily_maintenance, run_weekly_pg_dump
 from engine.storage.local_ohlcv_cache import LocalDataCache
 from engine.storage.supabase_repo import SupabaseRepo
-from engine.strategies.multi_strategy import evaluate_strategy
+from engine.strategies.multi_strategy import apply_context, evaluate_strategy
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 
 from engine.notifications.dispatcher import (
@@ -134,28 +134,46 @@ async def run_crypto_cycle(
         df_1h = candles_to_df(c_1h[:-1])
         df_4h = candles_to_df(c_4h[:-1])
         df_15m = candles_to_df(c_15m[:-1])
-        snap_dict = {
-            "fear_greed_index": fng,
-            "price_change_24h_pct": asset.price_change_24h_pct,
-        }
         published = 0
+        raw_drafts: list[Any] = []
         for strat, edf, cdf, bdf in [
             ("intraday", df_15m, df_1h, df_4h),
             ("breakout", df_1h, df_4h, df_4h),
             ("swing", df_4h, df_4h, df_4h),
         ]:
-            drafts = evaluate_strategy(
-                market="crypto",
-                symbol=asset.symbol,
-                strategy_type=strat,
-                exec_df=edf,
-                confirm_df=cdf,
-                bias_df=bdf,
-                params=params,
-                tick_size=asset.tick_size,
-                sentiment_data=snap_dict,
+            raw_drafts.extend(
+                evaluate_strategy(
+                    market="crypto",
+                    symbol=asset.symbol,
+                    strategy_type=strat,
+                    exec_df=edf,
+                    confirm_df=cdf,
+                    bias_df=bdf,
+                    params=params,
+                    tick_size=asset.tick_size,
+                    sentiment_data=None,
+                )
             )
-            published += await _publish_drafts(repo=repo, asset_id=asset_id, drafts=drafts, params=params)
+        if raw_drafts:
+            snap_dict: dict[str, Any] = {
+                "fear_greed_index": fng,
+                "price_change_24h_pct": asset.price_change_24h_pct,
+            }
+            try:
+                sym_sent = await sentiment.fetch_symbol_sentiment(asset.symbol)
+                snap_dict.update(
+                    {
+                        "funding_rate": sym_sent.funding_rate,
+                        "open_interest_usd": sym_sent.open_interest_usd,
+                        "oi_change_24h_pct": sym_sent.oi_change_24h_pct,
+                        "long_short_ratio": sym_sent.long_short_ratio,
+                        "taker_buy_sell_ratio": sym_sent.taker_buy_sell_ratio,
+                    }
+                )
+            except Exception:
+                pass
+            enriched = [apply_context(d, snap_dict, params) for d in raw_drafts]
+            published += await _publish_drafts(repo=repo, asset_id=asset_id, drafts=enriched, params=params)
         return published
 
     counts = await asyncio.gather(*(_scan_one(a) for a in candidates))
@@ -207,32 +225,37 @@ async def run_idx_cycle(
             continue
         cache.upsert_candles("idx", asset.symbol, "1d", candles_1d)
 
-        override = repo.fetch_idx_fundamental_override(asset_id)
-        merged_fund: dict[str, Any] = {}
-        if override:
-            for k in ("per", "pbv", "roe_pct", "der", "npm_pct", "eps_growth_yoy_pct", "revenue_growth_yoy_pct", "dividend_yield_pct"):
-                if override.get(k) is not None:
-                    merged_fund[k] = override[k]
-
         sector = row.get("sector")
         df_1d = candles_to_df(candles_1d)
-        asset_published = 0
+        raw_drafts: list[Any] = []
         for strat in ("breakout", "swing"):
-            drafts = evaluate_strategy(
-                market="idx",
-                symbol=asset.symbol,
-                strategy_type=strat,
-                exec_df=df_1d,
-                confirm_df=df_1d,
-                bias_df=df_1d,
-                params=params,
-                fundamental_data=merged_fund,
-                sector=sector,
+            raw_drafts.extend(
+                evaluate_strategy(
+                    market="idx",
+                    symbol=asset.symbol,
+                    strategy_type=strat,
+                    exec_df=df_1d,
+                    confirm_df=df_1d,
+                    bias_df=df_1d,
+                    params=params,
+                    fundamental_data=None,
+                    sector=sector,
+                )
             )
+
+        asset_published = 0
+        if raw_drafts:
+            override = repo.fetch_idx_fundamental_override(asset_id)
+            merged_fund: dict[str, Any] = {}
+            if override:
+                for k in ("per", "pbv", "roe_pct", "der", "npm_pct", "eps_growth_yoy_pct", "revenue_growth_yoy_pct", "dividend_yield_pct"):
+                    if override.get(k) is not None:
+                        merged_fund[k] = override[k]
+            enriched = [apply_context(d, merged_fund, params, sector=sector) for d in raw_drafts]
             asset_published += await _publish_drafts(
                 repo=repo,
                 asset_id=asset_id,
-                drafts=drafts,
+                drafts=enriched,
                 params=params,
                 holiday_dates=holidays,
                 is_next_day_plan=is_eod_window,

@@ -173,6 +173,89 @@ def test_scoring_rubrics_and_idx_banking_der_exemption() -> None:
     assert combine_scores(80.0, 60.0, params["strategies"]["swing"], "idx") == 72.0
 
 
+def test_b2_context_available_and_apply_context() -> None:
+    from engine.strategies.multi_strategy import SignalDraft, apply_context
+    from engine.strategies.risk_manager import TradePlan
+    from engine.strategies.scorer import is_crypto_context_available
+
+    params = load_strategy_params()
+    dummy_plan = TradePlan(
+        signal_close_price=100.0,
+        entry_min=99.5,
+        entry_max=100.0,
+        stop_loss=97.0,
+        tp1=104.5,
+        tp2=107.5,
+        tp3=112.0,
+        risk_r=3.0,
+        initial_rr=1.5,
+        sl_distance_pct=3.0,
+        headroom_r=5.0,
+    )
+
+    crypto_draft = SignalDraft(
+        market="crypto",
+        symbol="BTCUSDT",
+        strategy_type="swing",
+        direction="LONG",
+        timeframe="4H",
+        strategy_version=params["strategy_version"],
+        is_delayed_beta=False,
+        confidence_score=78.0,
+        tech_score=78.0,
+        context_score=50.0,
+        plan=dummy_plan,
+        candle_ts_ms=1700000000000,
+        rule_breakdown={"checks": [{"group": "Sentimen", "label": "old", "passed": False}]},
+        chart_overlays={},
+        context_available=False,
+    )
+
+    # Crypto without derivatives (only Fear & Greed) -> unavailable, combined == tech
+    assert not is_crypto_context_available({"fear_greed_index": 55})
+    assert not is_crypto_context_available({"funding_rate": 0.0001})
+    no_deriv = apply_context(crypto_draft, {"fear_greed_index": 55}, params)
+    assert no_deriv.context_available is False
+    assert no_deriv.context_score == 50.0
+    assert no_deriv.confidence_score == 78.0
+
+    # Crypto with funding + long_short_ratio -> available, combined uses weighted score
+    with_deriv_data = {
+        "funding_rate": -0.0001,
+        "long_short_ratio": 0.9,
+        "fear_greed_index": 45,
+    }
+    assert is_crypto_context_available(with_deriv_data)
+    with_deriv = apply_context(crypto_draft, with_deriv_data, params)
+    assert with_deriv.context_available is True
+    assert with_deriv.confidence_score == combine_scores(
+        78.0, with_deriv.context_score, params["strategies"]["swing"], "crypto"
+    )
+
+    # IDX with completeness < 0.5 -> unavailable, combined == tech
+    idx_draft = SignalDraft(
+        market="idx",
+        symbol="BBCA.JK",
+        strategy_type="swing",
+        direction="LONG",
+        timeframe="1D",
+        strategy_version=params["strategy_version"],
+        is_delayed_beta=False,
+        confidence_score=74.0,
+        tech_score=74.0,
+        context_score=50.0,
+        plan=dummy_plan,
+        candle_ts_ms=1700000000000,
+        rule_breakdown={"checks": [{"group": "Fundamental", "label": "old", "passed": False}]},
+        chart_overlays={},
+        context_available=False,
+    )
+    sparse_idx = apply_context(idx_draft, {"per": 12.0, "pbv": 1.5}, params, sector="Consumer Cyclical")
+    assert sparse_idx.context_available is False
+    assert sparse_idx.context_score == 50.0
+    assert sparse_idx.confidence_score == 74.0
+
+
 def test_evaluation_simulator_golden_table_5_7() -> None:
     """
     Verifies exact PRD v1.1 Section 5.7 Table outcomes (fill at E_max=100, SL=98 -> R=2,

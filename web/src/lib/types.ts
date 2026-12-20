@@ -45,6 +45,7 @@ export interface SignalRow {
   confidence_score: number;
   tech_score: number;
   context_score: number;
+  context_available?: boolean;
   signal_close_price: number;
   entry_min: number;
   entry_max: number;

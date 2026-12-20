@@ -249,6 +249,7 @@ class SupabaseRepo:
                     "confidence_score": draft.confidence_score,
                     "tech_score": draft.tech_score,
                     "context_score": draft.context_score,
+                    "context_available": draft.context_available,
                     "signal_close_price": draft.plan.signal_close_price,
                     "entry_min": draft.plan.entry_min,
                     "entry_max": draft.plan.entry_max,
