@@ -52,6 +52,24 @@ class SupabaseRepo:
         if not self.client or not candidates:
             return 0
         now_iso = datetime.now(timezone.utc).isoformat()
+        # I5: Preserve existing non-null sector values when incoming candidate has sector=None
+        markets = {c.market for c in candidates}
+        existing_sectors: dict[tuple[str, str], str] = {}
+        for m in markets:
+            try:
+                resp = (
+                    self.client.table("assets")
+                    .select("symbol, sector")
+                    .eq("market", m)
+                    .not_.is_("sector", "null")
+                    .execute()
+                )
+                for r in resp.data or []:
+                    if r.get("sector"):
+                        existing_sectors[(m, str(r["symbol"]))] = str(r["sector"])
+            except Exception:
+                pass
+
         rows = [
             {
                 "market": c.market,
@@ -59,7 +77,7 @@ class SupabaseRepo:
                 "symbol": c.symbol,
                 "base_code": c.base_code,
                 "display_name": c.display_name,
-                "sector": c.sector,
+                "sector": c.sector if c.sector is not None else existing_sectors.get((c.market, c.symbol)),
                 "tick_size": c.tick_size,
                 "is_active": True,
                 "is_liquid": c.is_liquid,
@@ -77,6 +95,35 @@ class SupabaseRepo:
             rows, on_conflict="market,instrument_type,symbol"
         ).execute()
         return len(rows)
+
+    def update_asset_sector(self, asset_id: str, sector: str | None) -> None:
+        if not self.client or not sector:
+            return
+        self.client.table("assets").update(
+            {"sector": sector, "updated_at": datetime.now(timezone.utc).isoformat()}
+        ).eq("id", asset_id).execute()
+
+    def count_recent_signals_by_direction(
+        self, market: str, minutes: int = 60
+    ) -> dict[str, int]:
+        """C5: Counts signal-tier signals emitted in the last `minutes` per direction."""
+        if not self.client:
+            return {}
+        since = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+        resp = (
+            self.client.table("signals")
+            .select("direction, tier")
+            .eq("market", market)
+            .gte("created_at", since)
+            .execute()
+        )
+        counts: dict[str, int] = {}
+        for r in resp.data or []:
+            if r.get("tier", "signal") != "signal":
+                continue
+            d = str(r.get("direction") or "LONG")
+            counts[d] = counts.get(d, 0) + 1
+        return counts
 
     def fetch_assets_map(self, market: str) -> dict[str, dict[str, Any]]:
         if not self.client:

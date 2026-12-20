@@ -19,6 +19,8 @@ from engine.evaluation.candle_feed import (
 )
 from engine.evaluation.trade_monitor import evaluate_active_trade
 from engine.evaluation.validity import compute_signal_deadlines, evaluate_signal_validity
+from engine.indicators.regime import evaluate_regime_series, update_regime_with_hysteresis
+from engine.indicators.resample import drop_partial_idx_1d_bar, resample_weekly
 from engine.indicators.ta_core import candles_to_df
 from engine.providers.binance_futures_provider import BinanceFuturesProvider
 from engine.providers.sentiment_provider import CryptoSentimentProvider
@@ -26,8 +28,11 @@ from engine.providers.yfinance_idx import YFinanceIdxProvider, get_idx_session_s
 from engine.runners.maintenance import run_daily_maintenance, run_weekly_pg_dump
 from engine.storage.local_ohlcv_cache import LocalDataCache
 from engine.storage.supabase_repo import SupabaseRepo
+from engine.strategies.caps import apply_crypto_correlation_cap, apply_idx_sector_cap
 from engine.strategies.multi_strategy import apply_context, evaluate_strategy
+from engine.strategies.pipeline_v11 import evaluate_strategy_v11
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
+from engine.strategies.vetoes import check_funding_veto
 
 from engine.notifications.dispatcher import (
     dispatch_active_trade_telegram,
@@ -126,6 +131,54 @@ def is_idx_eligible_for_eval(asset: Any, idx_cfg: dict[str, Any]) -> bool:
     return True
 
 
+def _update_persisted_regime(
+    cache: LocalDataCache, key: str, df: Any, params: dict[str, Any]
+) -> str:
+    """C4/I6: Updates and persists regime state with 2-bar hysteresis in local SQLite."""
+    if df is None or len(df) < 20:
+        return "NEUTRAL"
+    snap = evaluate_regime_series(df, params)
+    prev = cache.get_state(key)
+    exit_bars = int(params.get("regime", {}).get("exit_bars", 2))
+    if isinstance(prev, dict) and int(prev.get("last_ts_ms", 0)) == snap.last_ts_ms:
+        return str(prev.get("status", snap.status))
+    if isinstance(prev, dict) and prev.get("status"):
+        status, streak = update_regime_with_hysteresis(
+            str(prev["status"]), int(prev.get("non_match_streak", 0)), snap.raw_status, exit_bars=exit_bars
+        )
+    else:
+        status, streak = snap.status, snap.non_match_streak
+    cache.set_state(key, {"status": status, "non_match_streak": streak, "last_ts_ms": snap.last_ts_ms})
+    return status
+
+
+async def _fetch_cached_htf_candles(
+    provider: BinanceFuturesProvider,
+    cache: LocalDataCache,
+    symbol: str,
+    timeframe: str,
+    limit: int,
+) -> list[Any]:
+    """C3: Cache 1d (limit 250) and 1w (limit 120) in LocalDataCache, refreshing after UTC close."""
+    now_utc = datetime.now(timezone.utc)
+    state_key = f"htf_refresh:{symbol}:{timeframe}"
+    period_tag = (
+        now_utc.strftime("%Y-%m-%d")
+        if timeframe == "1d"
+        else f"{now_utc.isocalendar().year}-W{now_utc.isocalendar().week:02d}"
+    )
+    cached = cache.get_candles("crypto", symbol, timeframe, limit=limit)
+    if cached and len(cached) >= min(60, limit // 2) and cache.get_state(state_key) == period_tag:
+        return cached
+    fresh = await provider.fetch_ohlcv(symbol, timeframe, limit=limit)
+    if fresh:
+        closed = fresh[:-1] if len(fresh) > 1 else fresh
+        cache.upsert_candles("crypto", symbol, timeframe, closed)
+        cache.set_state(state_key, period_tag)
+        return closed
+    return cached
+
+
 async def run_crypto_cycle(
     params: dict[str, Any],
     cache: LocalDataCache,
@@ -133,6 +186,7 @@ async def run_crypto_cycle(
 ) -> int:
     cfg = params["stage1_filters"]["crypto"]
     min_quote_vol = float(cfg["min_quote_volume_24h_usd"])
+    pipeline_mode = str(params.get("engine", {}).get("pipeline", "v1_0"))
     provider = BinanceFuturesProvider(
         min_quote_volume_usd=min_quote_vol,
         exclude_bases=set(cfg["exclude_bases"]),
@@ -145,80 +199,200 @@ async def run_crypto_cycle(
 
     sentiment = CryptoSentimentProvider()
     fng = await sentiment.fetch_fear_greed()
+    batch_funding = await sentiment.fetch_all_premium_index()
+
+    # C4: BTC regime brake on 4h (intraday/breakout) and 1d (swing)
+    btc_regime_4h = "NEUTRAL"
+    btc_regime_1d = "NEUTRAL"
+    try:
+        btc_4h = await provider.fetch_ohlcv("BTCUSDT", "4h", limit=120)
+        if len(btc_4h) > 20:
+            btc_regime_4h = _update_persisted_regime(cache, "regime:btc:4h", candles_to_df(btc_4h[:-1]), params)
+        btc_1d = await _fetch_cached_htf_candles(provider, cache, "BTCUSDT", "1d", limit=250)
+        if len(btc_1d) > 20:
+            btc_regime_1d = _update_persisted_regime(cache, "regime:btc:1d", candles_to_df(btc_1d), params)
+    except Exception as exc:
+        logger.warning("Failed to update BTC regime: %s", exc)
+
+    active_strategies = ("intraday", "breakout", "swing")
+    needed_tfs: set[str] = set()
+    for st in active_strategies:
+        tf_cfg = params["strategies"][st]["crypto_tf"]
+        needed_tfs.update((str(tf_cfg["exec"]), str(tf_cfg["confirm"]), str(tf_cfg["bias"])))
+
     sem = asyncio.Semaphore(8)
 
-    async def _scan_one(asset: Any) -> int:
+    async def _scan_one(asset: Any) -> list[tuple[str, Any]]:
         row = assets_map.get(asset.symbol)
         if not row:
-            return 0
+            return []
         asset_id = str(row["id"])
         tier = classify_crypto_tier(asset.avg_daily_value, min_quote_vol)
+
+        tf_dfs: dict[str, Any] = {}
         async with sem:
             try:
-                c_1h = await provider.fetch_ohlcv(asset.symbol, "1h", limit=160)
-                c_4h = await provider.fetch_ohlcv(asset.symbol, "4h", limit=120)
-                c_15m = await provider.fetch_ohlcv(asset.symbol, "15m", limit=160)
+                for tf in needed_tfs:
+                    if tf in {"1d", "1w"}:
+                        lim = 250 if tf == "1d" else 120
+                        candles = await _fetch_cached_htf_candles(provider, cache, asset.symbol, tf, limit=lim)
+                        tf_dfs[tf] = candles_to_df(candles)
+                    else:
+                        lim = 160 if tf in {"5m", "15m", "1h"} else 120
+                        candles = await provider.fetch_ohlcv(asset.symbol, tf, limit=lim)
+                        tf_dfs[tf] = candles_to_df(candles[:-1])  # C3: drop open candle
             except Exception:
-                return 0
+                return []
 
-        df_1h = candles_to_df(c_1h[:-1])
-        df_4h = candles_to_df(c_4h[:-1])
-        df_15m = candles_to_df(c_15m[:-1])
-        published = 0
         raw_drafts: list[Any] = []
-        for strat, edf, cdf, bdf in [
-            ("intraday", df_15m, df_1h, df_4h),
-            ("breakout", df_1h, df_4h, df_4h),
-            ("swing", df_4h, df_4h, df_4h),
-        ]:
-            raw_drafts.extend(
-                evaluate_strategy(
-                    market="crypto",
-                    symbol=asset.symbol,
-                    strategy_type=strat,
-                    exec_df=edf,
-                    confirm_df=cdf,
-                    bias_df=bdf,
-                    params=params,
-                    tick_size=asset.tick_size,
-                    sentiment_data=None,
-                )
-            )
-        if raw_drafts:
-            snap_dict: dict[str, Any] = {
-                "fear_greed_index": fng,
-                "price_change_24h_pct": asset.price_change_24h_pct,
-            }
-            try:
-                sym_sent = await sentiment.fetch_symbol_sentiment(asset.symbol)
-                snap_dict.update(
-                    {
-                        "funding_rate": sym_sent.funding_rate,
-                        "open_interest_usd": sym_sent.open_interest_usd,
-                        "oi_change_24h_pct": sym_sent.oi_change_24h_pct,
-                        "long_short_ratio": sym_sent.long_short_ratio,
-                        "taker_buy_sell_ratio": sym_sent.taker_buy_sell_ratio,
-                    }
-                )
-            except Exception:
-                pass
-            enriched = []
-            for d in raw_drafts:
-                ed = apply_context(d, snap_dict, params)
-                if tier == "watchlist":
-                    rb = dict(ed.rule_breakdown)
-                    rb["liquidity_label"] = "Likuiditas Rendah"
-                    ed = dataclasses.replace(ed, tier="watchlist", rule_breakdown=rb)
-                enriched.append(ed)
-            published += await _publish_drafts(repo=repo, asset_id=asset_id, drafts=enriched, params=params)
-        return published
+        for strat in active_strategies:
+            tf_cfg = params["strategies"][strat]["crypto_tf"]
+            edf = tf_dfs.get(str(tf_cfg["exec"]))
+            cdf = tf_dfs.get(str(tf_cfg["confirm"]))
+            bdf = tf_dfs.get(str(tf_cfg["bias"]))
+            if edf is None or edf.empty:
+                continue
 
-    counts = await asyncio.gather(*(_scan_one(a) for a in candidates))
-    new_signals = sum(counts)
+            # C3: Only evaluate when a NEW Exec candle has closed
+            latest_ts = int(edf["ts_ms"].iloc[-1])
+            exec_key = f"last_exec_close_ts:{asset.symbol}:{strat}"
+            if cache.get_state(exec_key) == latest_ts:
+                continue
+            cache.set_state(exec_key, latest_ts)
+
+            if pipeline_mode == "v1_1":
+                btc_reg = btc_regime_1d if strat == "swing" else btc_regime_4h
+                raw_drafts.extend(
+                    evaluate_strategy_v11(
+                        market="crypto",
+                        symbol=asset.symbol,
+                        strategy_type=strat,
+                        exec_df=edf,
+                        confirm_df=cdf,
+                        bias_df=bdf,
+                        params=params,
+                        tick_size=asset.tick_size,
+                        sentiment_data=None,
+                        btc_regime=btc_reg,
+                        latest_funding=batch_funding.get(asset.symbol),
+                    )
+                )
+            else:
+                raw_drafts.extend(
+                    evaluate_strategy(
+                        market="crypto",
+                        symbol=asset.symbol,
+                        strategy_type=strat,
+                        exec_df=edf,
+                        confirm_df=cdf,
+                        bias_df=bdf,
+                        params=params,
+                        tick_size=asset.tick_size,
+                        sentiment_data=None,
+                    )
+                )
+
+        if not raw_drafts:
+            return []
+
+        # C1: Lazy per-draft 7d funding + OI/L-S fetch
+        snap_dict: dict[str, Any] = {
+            "fear_greed_index": fng,
+            "price_change_24h_pct": asset.price_change_24h_pct,
+            "funding_rate": batch_funding.get(asset.symbol),
+        }
+        funding_7d: list[float] = []
+        try:
+            funding_7d = await sentiment.fetch_funding_history_7d(asset.symbol)
+            sym_sent = await sentiment.fetch_symbol_sentiment(
+                asset.symbol, fear_greed_index=fng, prefetched_funding=batch_funding.get(asset.symbol)
+            )
+            snap_dict.update(
+                {
+                    "funding_rate": sym_sent.funding_rate,
+                    "open_interest_usd": sym_sent.open_interest_usd,
+                    "oi_change_24h_pct": sym_sent.oi_change_24h_pct,
+                    "long_short_ratio": sym_sent.long_short_ratio,
+                    "taker_buy_sell_ratio": sym_sent.taker_buy_sell_ratio,
+                }
+            )
+        except Exception:
+            pass
+
+        enriched_pairs: list[tuple[str, Any]] = []
+        for d in raw_drafts:
+            # C2: Verify 7d funding veto with full 7d history
+            if pipeline_mode == "v1_1":
+                fv = check_funding_veto(
+                    d.direction,
+                    latest_funding=snap_dict.get("funding_rate"),
+                    funding_history_7d=funding_7d,
+                    params=params,
+                )
+                if fv.triggered:
+                    continue
+            ed = apply_context(d, snap_dict, params)
+            if tier == "watchlist":
+                rb = dict(ed.rule_breakdown)
+                rb["liquidity_label"] = "Likuiditas Rendah"
+                ed = dataclasses.replace(ed, tier="watchlist", rule_breakdown=rb)
+            enriched_pairs.append((asset_id, ed))
+        return enriched_pairs
+
+    nested = await asyncio.gather(*(_scan_one(a) for a in candidates))
+    all_pairs: list[tuple[str, Any]] = [pair for sub in nested for pair in sub]
+
+    # C5: Rolling 60-min correlation cap across all cycle drafts ranked by confidence_score
+    corr_cfg = params.get("correlation", {})
+    existing_1h = repo.count_recent_signals_by_direction("crypto", minutes=60)
+    draft_to_asset = {id(d): aid for aid, d in all_pairs}
+    accepted_drafts, skipped_drafts = apply_crypto_correlation_cap(
+        [d for _, d in all_pairs],
+        existing_counts_1h=existing_1h,
+        max_per_hour_per_direction=int(corr_cfg.get("max_signals_per_hour_per_direction", 3)),
+        enabled=bool(corr_cfg.get("enabled", True)),
+    )
+    for sk in skipped_drafts:
+        logger.info(
+            "SKIPPED_CAP [CRYPTO %s %s %s] skor=%.1f",
+            sk.symbol,
+            sk.strategy_type,
+            sk.direction,
+            sk.confidence_score,
+        )
+
+    new_signals = 0
+    for d in accepted_drafts:
+        aid = draft_to_asset[id(d)]
+        new_signals += await _publish_drafts(repo=repo, asset_id=aid, drafts=[d], params=params)
+
+    # C1: Hourly sentiment snapshot for top 100 liquid coins (research dataset E1)
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    last_snap_ts = int(cache.get_state("last_crypto_sent_snap_ts", 0) or 0)
+    if now_ts - last_snap_ts >= 3300:
+        top_liquid = sorted(
+            [a for a in candidates if a.is_liquid],
+            key=lambda a: float(a.avg_daily_value or 0.0),
+            reverse=True,
+        )[:100]
+        for a in top_liquid:
+            fr = batch_funding.get(a.symbol)
+            if fr is not None or fng is not None:
+                cache.record_sentiment_snapshot(
+                    a.symbol,
+                    {"funding_rate": fr, "fear_greed_index": fng, "price": a.last_price},
+                )
+        cache.set_state("last_crypto_sent_snap_ts", now_ts)
+
+    cache.set_state("last_crypto_skipped_cap", len(skipped_drafts))
     logger.info(
-        "Crypto FULL scan analyzed %d pairs, published %d signals (F&G=%s)",
+        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals, skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
+        pipeline_mode,
         len(candidates),
         new_signals,
+        len(skipped_drafts),
+        btc_regime_4h,
+        btc_regime_1d,
         fng,
     )
     return new_signals
@@ -230,6 +404,7 @@ async def run_idx_cycle(
     repo: SupabaseRepo,
 ) -> int:
     cfg = params["stage1_filters"]["idx"]
+    pipeline_mode = str(params.get("engine", {}).get("pipeline", "v1_0"))
     holidays = repo.fetch_idx_holidays()
     fca_codes = repo.fetch_reference_list("FCA")
     syariah_codes = repo.fetch_reference_list("ISSI")
@@ -247,10 +422,27 @@ async def run_idx_cycle(
     assets_map = repo.fetch_assets_map("idx")
 
     now_wib = datetime.now(WIB)
+    today_str = now_wib.strftime("%Y-%m-%d")
     session = get_idx_session_status(now_wib, holidays)
-    is_eod_window = session == "Closed" and now_wib.hour >= 17
+    eod_time_str = str(params.get("idx_sessions", {}).get("eod_scan_time", "17:15"))
+    eod_h, eod_m = (int(x) for x in eod_time_str.split(":"))
+    is_trading_day = now_wib.weekday() < 5 and (today_str not in holidays)
+    is_eod_window = is_trading_day and (now_wib.hour, now_wib.minute) >= (eod_h, eod_m)
+
+    # I1: Only evaluate IDX breakout/swing ONCE per trading day after eod_scan_time (17:15 WIB)
+    last_eod_date = cache.get_state("last_idx_eod_scan_date")
+    should_evaluate_eod = is_eod_window and (last_eod_date != today_str)
+
+    # I6: IHSG (^JKSE) 1D regime brake with 2-bar hysteresis
+    ihsg_regime = "NEUTRAL"
+    ihsg_candles = candles_map.get("^JKSE", [])
+    if len(ihsg_candles) >= 25:
+        df_ihsg = drop_partial_idx_1d_bar(candles_to_df(ihsg_candles), now_wib=now_wib)
+        ihsg_regime = _update_persisted_regime(cache, "regime:idx:jkse", df_ihsg, params)
+
     new_signals = 0
     uploaded_snapshots = 0
+    cycle_drafts: list[tuple[str, Any, str | None]] = []
 
     for idx_rank, asset in enumerate(candidates):
         row = assets_map.get(asset.symbol)
@@ -261,28 +453,54 @@ async def run_idx_cycle(
         if len(candles_1d) < 40:
             continue
         cache.upsert_candles("idx", asset.symbol, "1d", candles_1d)
+
+        if idx_rank < 60:
+            repo.upload_ohlcv_snapshot("idx", asset.symbol, "1d", candles_1d)
+            uploaded_snapshots += 1
+
+        if not should_evaluate_eod:
+            continue
         if not is_idx_eligible_for_eval(asset, cfg):
             continue
 
         sector = row.get("sector")
-        df_1d = candles_to_df(candles_1d)
+        df_1d = drop_partial_idx_1d_bar(candles_to_df(candles_1d), now_wib=now_wib)
+        if len(df_1d) < 40:
+            continue
+        df_1w = resample_weekly(df_1d, now_wib=now_wib)
+
         raw_drafts: list[Any] = []
         for strat in ("breakout", "swing"):
-            raw_drafts.extend(
-                evaluate_strategy(
-                    market="idx",
-                    symbol=asset.symbol,
-                    strategy_type=strat,
-                    exec_df=df_1d,
-                    confirm_df=df_1d,
-                    bias_df=df_1d,
-                    params=params,
-                    fundamental_data=None,
-                    sector=sector,
+            if pipeline_mode == "v1_1":
+                raw_drafts.extend(
+                    evaluate_strategy_v11(
+                        market="idx",
+                        symbol=asset.symbol,
+                        strategy_type=strat,
+                        exec_df=df_1d,
+                        confirm_df=df_1w if len(df_1w) >= 25 else df_1d,
+                        bias_df=df_1d,
+                        params=params,
+                        fundamental_data=None,
+                        sector=sector,
+                        ihsg_regime=ihsg_regime,
+                    )
                 )
-            )
+            else:
+                raw_drafts.extend(
+                    evaluate_strategy(
+                        market="idx",
+                        symbol=asset.symbol,
+                        strategy_type=strat,
+                        exec_df=df_1d,
+                        confirm_df=df_1w if len(df_1w) >= 25 else df_1d,
+                        bias_df=df_1d,
+                        params=params,
+                        fundamental_data=None,
+                        sector=sector,
+                    )
+                )
 
-        asset_published = 0
         if raw_drafts:
             override = repo.fetch_idx_fundamental_override(asset_id)
             merged_fund: dict[str, Any] = {}
@@ -290,30 +508,93 @@ async def run_idx_cycle(
                 for k in ("per", "pbv", "roe_pct", "der", "npm_pct", "eps_growth_yoy_pct", "revenue_growth_yoy_pct", "dividend_yield_pct"):
                     if override.get(k) is not None:
                         merged_fund[k] = override[k]
-            enriched = [apply_context(d, merged_fund, params, sector=sector) for d in raw_drafts]
-            asset_published += await _publish_drafts(
+            for d in raw_drafts:
+                cycle_drafts.append((asset_id, apply_context(d, merged_fund, params, sector=sector), sector))
+
+    # I7: Apply IDX sector cap across all EOD scan drafts
+    skipped_cap = 0
+    if should_evaluate_eod:
+        sec_cfg = params.get("idx_sector_cap", {})
+        draft_to_asset = {id(d): aid for aid, d, _ in cycle_drafts}
+        accepted_pairs, skipped_pairs = apply_idx_sector_cap(
+            [(d, sec) for _, d, sec in cycle_drafts],
+            max_per_sector=int(sec_cfg.get("max_per_sector_per_scan", 2)),
+            enabled=bool(sec_cfg.get("enabled", True)),
+        )
+        skipped_cap = len(skipped_pairs)
+        for sk_d, sk_sec in skipped_pairs:
+            logger.info(
+                "SKIPPED_CAP [IDX %s %s sector=%s] skor=%.1f",
+                sk_d.symbol,
+                sk_d.strategy_type,
+                sk_sec or "UNKNOWN",
+                sk_d.confidence_score,
+            )
+        for d, _ in accepted_pairs:
+            aid = draft_to_asset[id(d)]
+            pub = await _publish_drafts(
                 repo=repo,
-                asset_id=asset_id,
-                drafts=enriched,
+                asset_id=aid,
+                drafts=[d],
                 params=params,
                 holiday_dates=holidays,
-                is_next_day_plan=is_eod_window,
+                is_next_day_plan=True,
             )
-
-        new_signals += asset_published
-        # Upload OHLCV snapshot for Top 60 liquid stocks AND any stock that triggered a signal
-        if idx_rank < 60 or asset_published > 0:
-            repo.upload_ohlcv_snapshot("idx", asset.symbol, "1d", candles_1d)
-            uploaded_snapshots += 1
+            new_signals += pub
+            if pub > 0:
+                c1d = candles_map.get(d.symbol, [])
+                if c1d:
+                    repo.upload_ohlcv_snapshot("idx", d.symbol, "1d", c1d)
+                    uploaded_snapshots += 1
+        cache.set_state("last_idx_eod_scan_date", today_str)
 
     logger.info(
-        "IDX FULL scan analyzed %d stocks, uploaded %d chart snapshots, published %d signals (session=%s)",
+        "IDX scan (%s) stocks=%d, eod_eval=%s, published=%d, skipped_cap=%d, ihsg=%s, session=%s",
+        pipeline_mode,
         len(candidates),
-        uploaded_snapshots,
+        should_evaluate_eod,
         new_signals,
+        skipped_cap,
+        ihsg_regime,
         session,
     )
     return new_signals
+
+
+async def run_idx_sunday_fundamentals_job(
+    params: dict[str, Any],
+    cache: LocalDataCache,
+    repo: SupabaseRepo,
+) -> int:
+    """I5: Weekly Sunday job refreshing Yahoo fundamentals & non-null sectors for liquid IDX stocks."""
+    now_wib = datetime.now(WIB)
+    week_key = f"{now_wib.isocalendar().year}-W{now_wib.isocalendar().week:02d}"
+    if now_wib.weekday() != 6 or cache.get_state("last_idx_fundamental_week") == week_key:
+        return 0
+    assets_map = repo.fetch_assets_map("idx")
+    provider = YFinanceIdxProvider()
+    updated = 0
+    for sym, row in assets_map.items():
+        if not row.get("is_liquid"):
+            continue
+        asset_id = str(row["id"])
+        snap = await provider.fetch_fundamental_snapshot(sym)
+        if snap.get("sector"):
+            repo.update_asset_sector(asset_id, str(snap["sector"]))
+        score, meta = score_idx_fundamental(snap, sector=snap.get("sector") or row.get("sector"))
+        repo.upsert_idx_fundamental(
+            asset_id=asset_id,
+            metrics=snap,
+            score=score,
+            completeness_ratio=float(meta.get("completeness_ratio", 0.0)),
+            data_source="yfinance",
+        )
+        cache.record_fundamental_snapshot(sym, {**snap, "fundamental_score": score})
+        updated += 1
+        await asyncio.sleep(1.5)
+    cache.set_state("last_idx_fundamental_week", week_key)
+    logger.info("I5 Sunday IDX fundamentals job updated %d liquid stocks", updated)
+    return updated
 
 
 async def run_candle_eval_cycle(

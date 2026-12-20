@@ -157,19 +157,36 @@ class YFinanceIdxProvider(MarketDataProvider):
         for idx in range(0, len(self.seed_codes), self.chunk_size):
             chunk = self.seed_codes[idx : idx + self.chunk_size]
             tickers = [f"{code}.JK" for code in chunk]
+            include_ihsg = idx == 0
+            if include_ihsg:
+                tickers = ["^JKSE"] + tickers
             try:
                 df = await asyncio.to_thread(
                     yf.download,
                     tickers=tickers,
-                    period="1y",
+                    period="2y",
                     interval="1d",
                     group_by="ticker",
                     progress=False,
                     threads=False,
                 )
+                if include_ihsg and "^JKSE" in df:
+                    ihsg_sub = df["^JKSE"].dropna(subset=["Open", "High", "Low", "Close"])
+                    if not ihsg_sub.empty:
+                        candles_by_symbol["^JKSE"] = [
+                            Candle(
+                                ts_ms=int(pd.Timestamp(ts).timestamp() * 1000),
+                                open=float(r["Open"]),
+                                high=float(r["High"]),
+                                low=float(r["Low"]),
+                                close=float(r["Close"]),
+                                volume=float(r.get("Volume", 0) or 0),
+                            )
+                            for ts, r in ihsg_sub.tail(500).iterrows()
+                        ]
                 for code in chunk:
                     sym = f"{code}.JK"
-                    sub = df[sym] if len(chunk) > 1 and sym in df else df
+                    sub = df[sym] if len(tickers) > 1 and sym in df else df
                     if sub is None or sub.empty:
                         continue
                     sub = sub.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
@@ -197,7 +214,7 @@ class YFinanceIdxProvider(MarketDataProvider):
                             close=float(r["Close"]),
                             volume=float(r.get("Volume", 0) or 0),
                         )
-                        for ts, r in sub.tail(300).iterrows()
+                        for ts, r in sub.tail(500).iterrows()
                     ]
             except Exception as exc:
                 logger.warning("yfinance IDX chunk %d failed: %r", idx, exc)
@@ -254,20 +271,38 @@ class YFinanceIdxProvider(MarketDataProvider):
         ]
 
     async def fetch_fundamental_snapshot(self, symbol: str) -> dict[str, Any]:
-        """Auto-fetches IDX fundamental metrics from Yahoo Finance (nullable fields preserved)."""
+        """Auto-fetches IDX fundamental metrics from Yahoo Finance with I5 sanitization."""
         def _load() -> dict[str, Any]:
             info = yf.Ticker(symbol).info or {}
+            raw_pbv = info.get("priceToBook")
+            pbv = 0.0 if (raw_pbv is not None and float(raw_pbv) <= 0) else (float(raw_pbv) if raw_pbv is not None else None)
+
+            raw_der = info.get("debtToEquity")
+            if raw_der is not None:
+                der_val = float(raw_der) / 100.0
+                der: float | None = 0.0 if der_val < 0 else der_val
+            else:
+                der = None
+
+            raw_dy = info.get("dividendYield")
+            if raw_dy is not None:
+                dy_f = float(raw_dy)
+                # yfinance >=0.2.50 returns dividendYield already in percent (e.g. 4.5 for 4.5%)
+                dy_pct: float | None = dy_f if dy_f > 1.0 else dy_f * 100.0
+            else:
+                dy_pct = None
+
             return {
                 "symbol": symbol,
                 "sector": info.get("sector"),
                 "per": info.get("trailingPE"),
-                "pbv": info.get("priceToBook"),
-                "roe_pct": (info["returnOnEquity"] * 100.0) if info.get("returnOnEquity") is not None else None,
-                "der": (info["debtToEquity"] / 100.0) if info.get("debtToEquity") is not None else None,
-                "npm_pct": (info["profitMargins"] * 100.0) if info.get("profitMargins") is not None else None,
-                "eps_growth_yoy_pct": (info["earningsGrowth"] * 100.0) if info.get("earningsGrowth") is not None else None,
-                "revenue_growth_yoy_pct": (info["revenueGrowth"] * 100.0) if info.get("revenueGrowth") is not None else None,
-                "dividend_yield_pct": (info["dividendYield"] * 100.0) if info.get("dividendYield") is not None else None,
+                "pbv": pbv,
+                "roe_pct": (float(info["returnOnEquity"]) * 100.0) if info.get("returnOnEquity") is not None else None,
+                "der": der,
+                "npm_pct": (float(info["profitMargins"]) * 100.0) if info.get("profitMargins") is not None else None,
+                "eps_growth_yoy_pct": (float(info["earningsGrowth"]) * 100.0) if info.get("earningsGrowth") is not None else None,
+                "revenue_growth_yoy_pct": (float(info["revenueGrowth"]) * 100.0) if info.get("revenueGrowth") is not None else None,
+                "dividend_yield_pct": dy_pct,
                 "market_cap_idr": info.get("marketCap"),
             }
 
