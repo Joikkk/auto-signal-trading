@@ -42,6 +42,11 @@ structure:
   impulse_min_atr: 2.0
   impulse_min_vol_ratio: 1.5
 
+ob:
+  lookback_bars: 5
+  zone_mode: "full"
+  require_fresh: true
+
 stage1_filters:
   crypto:
     min_quote_volume_24h_usd: 5000000

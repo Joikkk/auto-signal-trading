@@ -136,3 +136,39 @@ def test_s3_impulse_displacement_and_confirmed_extreme():
     assert imp_conf.valid is True
     assert imp_conf.extreme_idx == 12
     assert imp_conf.extreme_confirmed is True
+
+
+def test_s4_order_block_freshness_and_mitigation():
+    from engine.indicators.order_blocks import detect_order_block
+    from engine.indicators.structure import ImpulseLeg
+
+    # idx 4 is bearish OB candle: open=104, close=101, low=100, high=105
+    # impulse origin=idx 5, extreme=idx 8 (high=130)
+    # idx 9..11 pull back without touching 105 (lows >= 110) -> fresh
+    df_fresh = pd.DataFrame(
+        {
+            "ts_ms": [1_700_000_000_000 + i * 3600_000 for i in range(12)],
+            "open":  [103, 103, 103, 103, 104, 101, 108, 115, 122, 125, 120, 115],
+            "high":  [104, 104, 104, 104, 105, 108, 116, 123, 130, 126, 121, 116],
+            "low":   [102, 102, 102, 102, 100, 100, 107, 114, 121, 118, 112, 104],  # idx 11 is current bar
+            "close": [103, 103, 103, 103, 101, 107, 115, 122, 128, 120, 115, 110],
+            "volume": [1000.0] * 12,
+        }
+    )
+    imp = ImpulseLeg("LONG", origin_idx=5, origin_price=100.0, extreme_idx=8, extreme_price=130.0, extreme_confirmed=True, range_atr=3.0, bos_body_ratio=0.8, bos_vol_ratio=2.0, valid=True)
+    ob = detect_order_block(df_fresh, imp, lookback_bars=5, zone_mode="full", require_fresh=True)
+    assert ob is not None
+    assert ob.candle_idx == 4
+    assert ob.low == 100.0 and ob.high == 105.0 and ob.is_fresh is True
+
+    # If idx 10 already touched OB (low=104 <= 105) before current bar idx 11 -> NOT fresh -> rejected when require_fresh=True
+    df_touched = df_fresh.copy()
+    df_touched.loc[10, "low"] = 104.0
+    assert detect_order_block(df_touched, imp, require_fresh=True) is None
+    ob_relaxed = detect_order_block(df_touched, imp, require_fresh=False)
+    assert ob_relaxed is not None and ob_relaxed.is_fresh is False
+
+    # If idx 10 closed below OB.low (99 < 100) -> mitigated -> always None
+    df_mitigated = df_fresh.copy()
+    df_mitigated.loc[10, "close"] = 99.0
+    assert detect_order_block(df_mitigated, imp, require_fresh=False) is None
