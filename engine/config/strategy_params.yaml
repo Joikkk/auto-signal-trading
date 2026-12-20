@@ -47,6 +47,12 @@ ob:
   zone_mode: "full"
   require_fresh: true
 
+fib:
+  golden_low: 0.5
+  golden_high: 0.618
+  invalidation: 0.786
+  require_confirmed_extreme: true
+
 stage1_filters:
   crypto:
     min_quote_volume_24h_usd: 5000000

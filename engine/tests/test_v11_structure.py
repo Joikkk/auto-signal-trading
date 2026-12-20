@@ -172,3 +172,38 @@ def test_s4_order_block_freshness_and_mitigation():
     df_mitigated = df_fresh.copy()
     df_mitigated.loc[10, "close"] = 99.0
     assert detect_order_block(df_mitigated, imp, require_fresh=False) is None
+
+
+def test_s5_fibonacci_golden_zone_and_invalidation():
+    from engine.indicators.fibonacci import compute_fib_retracement
+    from engine.indicators.structure import ImpulseLeg
+
+    df = pd.DataFrame(
+        {
+            "ts_ms": [1_700_000_000_000 + i * 3600_000 for i in range(10)],
+            "open": [100.0] * 10,
+            "high": [105.0, 120.0, 140.0, 160.0, 200.0, 180.0, 160.0, 150.0, 145.0, 142.0],
+            "low": [98.0, 110.0, 130.0, 150.0, 170.0, 155.0, 145.0, 140.0, 138.0, 138.0],
+            "close": [100.0, 118.0, 138.0, 158.0, 195.0, 175.0, 155.0, 148.0, 142.0, 141.0],
+            "volume": [1000.0] * 10,
+        }
+    )
+    # Unconfirmed extreme -> None when require_confirmed_extreme=True
+    imp_unconf = ImpulseLeg("LONG", 0, 100.0, 4, 200.0, False, 4.0, 0.8, 2.0, True)
+    assert compute_fib_retracement(df, imp_unconf, require_confirmed_extreme=True) is None
+
+    # Confirmed extreme: origin=100, extreme=200 -> golden [138.2, 150.0], inv=121.4
+    imp_conf = ImpulseLeg("LONG", 0, 100.0, 4, 200.0, True, 4.0, 0.8, 2.0, True)
+    fib = compute_fib_retracement(df, imp_conf, require_confirmed_extreme=True)
+    assert fib is not None
+    assert abs(fib.golden_low - 138.2) < 1e-6
+    assert abs(fib.golden_high - 150.0) < 1e-6
+    assert abs(fib.invalidation_level - 121.4) < 1e-6
+    assert fib.invalidated is False
+    assert abs(fib.depth(150.0) - 0.5) < 1e-6
+
+    # Close below 121.4 invalidates setup
+    df_inv = df.copy()
+    df_inv.loc[9, "close"] = 120.0
+    fib_inv = compute_fib_retracement(df_inv, imp_conf)
+    assert fib_inv is not None and fib_inv.invalidated is True
