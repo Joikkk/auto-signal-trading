@@ -284,6 +284,8 @@ def format_u3_report(report: dict[str, Any]) -> str:
 async def _main_async(args: argparse.Namespace) -> None:
     load_env()
     params = load_strategy_params()
+    regime_candles = None
+    regime_tf = "1d" if args.market == "idx" or args.strategy == "swing" else "4h"
     if args.synthetic:
         step = 86_400_000 if args.market == "idx" else 3_600_000
         sym_data = {
@@ -292,20 +294,32 @@ async def _main_async(args: argparse.Namespace) -> None:
         }
         period_label = "synthetic_smoke"
     else:
-        from engine.backtest.cli import _fetch_crypto_history, _fetch_idx_history
+        from engine.backtest.cli import _load_candles
+        from engine.indicators.resample import resample_weekly
+        from engine.indicators.ta_core import candles_to_df
 
         syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
         tf_cfg = params["strategies"][args.strategy]["crypto_tf" if args.market == "crypto" else "idx_tf"]
         sym_data = {}
         for sym in syms:
             if args.market == "crypto":
-                exec_c = await _fetch_crypto_history(sym, str(tf_cfg["exec"]), limit=args.limit)
-                conf_c = await _fetch_crypto_history(sym, str(tf_cfg["confirm"]), limit=args.limit)
-                bias_c = await _fetch_crypto_history(sym, str(tf_cfg["bias"]), limit=args.limit)
-                sym_data[sym] = {"candles": exec_c, "confirm_candles": conf_c, "bias_candles": bias_c, "tick_size": None}
+                exec_c = await _load_candles("crypto", sym, str(tf_cfg["exec"]), limit=args.limit)
+                conf_c = await _load_candles("crypto", sym, str(tf_cfg["confirm"]), limit=args.limit)
+                bias_c = await _load_candles("crypto", sym, str(tf_cfg["bias"]), limit=args.limit)
+                if exec_c:
+                    sym_data[sym] = {"candles": exec_c, "confirm_candles": conf_c, "bias_candles": bias_c, "tick_size": None}
             else:
-                exec_c = await _fetch_idx_history(sym, "1d", limit=args.limit)
-                sym_data[sym] = {"candles": exec_c, "confirm_candles": exec_c, "bias_candles": exec_c, "tick_size": None}
+                exec_c = await _load_candles("idx", sym, "1d", limit=args.limit)
+                if exec_c:
+                    df_w = resample_weekly(candles_to_df(exec_c))
+                    conf_c = [
+                        Candle(int(r["ts_ms"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"]))
+                        for _, r in df_w.iterrows()
+                    ] if len(df_w) >= 25 else exec_c
+                    sym_data[sym] = {"candles": exec_c, "confirm_candles": conf_c, "bias_candles": exec_c, "tick_size": None}
+
+        regime_sym = "BTCUSDT" if args.market == "crypto" else "^JKSE"
+        regime_candles = await _load_candles(args.market, regime_sym, regime_tf, limit=args.limit)
         period_label = f"live_limit_{args.limit}"
 
     report = run_ablation_suite(
@@ -314,6 +328,8 @@ async def _main_async(args: argparse.Namespace) -> None:
         symbol_data=sym_data,
         params=params,
         period_label=period_label,
+        regime_candles=regime_candles,
+        regime_tf=regime_tf,
     )
     print(format_u3_report(report))
 
