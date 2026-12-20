@@ -1,8 +1,19 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Download, ExternalLink, LineChart, X, XCircle } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  LineChart,
+  SlidersHorizontal,
+  X,
+  XCircle,
+} from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
@@ -18,6 +29,8 @@ interface PerfJoinRow {
   tp3_hit_at: string | null;
   exit_at: string | null;
   highest_r_reached: number | null;
+  lowest_r_reached?: number | null;
+  r_plan?: number | null;
   gross_r: number | null;
   fees_r: number | null;
   realized_r: number | null;
@@ -33,6 +46,7 @@ interface PerfJoinRow {
     tech_score: number;
     context_score: number;
     strategy_version: string;
+    tier?: "signal" | "watchlist";
     entry_min: number;
     entry_max: number;
     stop_loss: number;
@@ -57,6 +71,47 @@ interface PerfJoinRow {
   } | null;
 }
 
+interface BaselineRow {
+  market: string;
+  strategy_type: string;
+  strategy_version: string;
+  n: number;
+  tp1_first_rate: number | null;
+  expectancy_r: number | null;
+}
+
+const RESOLVED_OUTCOMES = new Set(["SL", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT"]);
+const PAGE_SIZE = 25;
+const FETCH_CHUNK = 500;
+
+type StatusCategory = "SELESAI" | "TERKUNCI" | "BERJALAN" | "PENDING" | "NO_FILL";
+
+function classifyStatus(row: PerfJoinRow): StatusCategory {
+  if (RESOLVED_OUTCOMES.has(row.outcome)) return "SELESAI";
+  if (row.outcome === "OPEN") {
+    return row.tp1_hit_at ? "TERKUNCI" : "BERJALAN";
+  }
+  if (row.outcome === "NO_FILL") return "NO_FILL";
+  return "PENDING";
+}
+
+function isTp1First(row: PerfJoinRow): boolean {
+  return (
+    row.outcome === "TP1_BE" ||
+    row.outcome === "TP2_BE" ||
+    row.outcome === "TP3" ||
+    Boolean(row.tp1_hit_at)
+  );
+}
+
+function isTp1Denominator(row: PerfJoinRow): boolean {
+  return (
+    isTp1First(row) ||
+    row.outcome === "SL" ||
+    row.outcome === "TIMEOUT"
+  );
+}
+
 function formatWibDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -70,7 +125,10 @@ function formatWibDateTime(iso: string | null | undefined): string {
   });
 }
 
-function outcomeBadgeClass(outcome: string): string {
+function outcomeBadgeClass(outcome: string, statusCat: StatusCategory): string {
+  if (statusCat === "TERKUNCI") {
+    return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+  }
   if (outcome === "TP3") return "border-emerald-500/40 bg-emerald-500/20 text-emerald-300";
   if (outcome === "TP1_BE" || outcome === "TP2_BE") {
     return "border-amber-500/40 bg-amber-500/15 text-amber-300";
@@ -82,6 +140,9 @@ function outcomeBadgeClass(outcome: string): string {
 function exitSummaryText(row: PerfJoinRow): string {
   const sig = row.signals;
   if (!sig) return row.outcome;
+  const cat = classifyStatus(row);
+  if (cat === "TERKUNCI") return `Terkunci TP1 (${sig.tp1}) • SL di BEP`;
+  if (cat === "BERJALAN") return `Berjalan (Fill ${row.fill_price ?? "—"})`;
   if (row.outcome === "SL") return `Kena SL (${sig.stop_loss})`;
   if (row.outcome === "TP1_BE") return `Hit TP1 (${sig.tp1}) → BEP (${row.fill_price ?? sig.entry_max})`;
   if (row.outcome === "TP2_BE") return `Hit TP1 & TP2 (${sig.tp2}) → BEP (${row.fill_price ?? sig.entry_max})`;
@@ -91,91 +152,235 @@ function exitSummaryText(row: PerfJoinRow): string {
 }
 
 export default function PerformancePage() {
-  const [rows, setRows] = useState<PerfJoinRow[]>([]);
+  const [versions, setVersions] = useState<string[]>([]);
+  const [versionFilter, setVersionFilter] = useState<string>("all");
   const [marketFilter, setMarketFilter] = useState<"all" | "crypto" | "idx">("all");
-  const [outcomeFilter, setOutcomeFilter] = useState<"all" | "sl" | "tp">("all");
+  const [strategyFilter, setStrategyFilter] = useState<"all" | "intraday" | "breakout" | "swing" | "scalping">("all");
+  const [directionFilter, setDirectionFilter] = useState<"all" | "LONG" | "SHORT">("all");
+  const [tierFilter, setTierFilter] = useState<"signal" | "watchlist" | "all">("signal");
+  const [minScore, setMinScore] = useState<number>(0);
+  const [statusTab, setStatusTab] = useState<"SELESAI" | "TERKUNCI" | "BERJALAN" | "SL" | "TP">("SELESAI");
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
+  const [rows, setRows] = useState<PerfJoinRow[]>([]);
+  const [baselines, setBaselines] = useState<BaselineRow[]>([]);
+  const [page, setPage] = useState(1);
   const [selectedRow, setSelectedRow] = useState<PerfJoinRow | null>(null);
   const [loading, setLoading] = useState(true);
 
+  // Discover available strategy_versions & default to latest
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) return;
-    const load = async () => {
-      setLoading(true);
-      const { data } = await supabase
-        .from("signal_performance")
-        .select(
-          "signal_id, outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, gross_r, fees_r, realized_r, resolved_at, updated_at, signals(id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price))"
-        )
-        .order("updated_at", { ascending: false })
-        .limit(500);
-      setRows((data as unknown as PerfJoinRow[]) ?? []);
-      setLoading(false);
+    const loadMeta = async () => {
+      const { data: verData } = await supabase
+        .from("signals")
+        .select("strategy_version, created_at")
+        .order("created_at", { ascending: false })
+        .limit(200);
+      const seen: string[] = [];
+      for (const r of (verData ?? []) as Array<{ strategy_version?: string }>) {
+        if (r.strategy_version && !seen.includes(r.strategy_version)) {
+          seen.push(r.strategy_version);
+        }
+      }
+      setVersions(seen);
+      if (seen.length > 0) {
+        setVersionFilter(seen[0]);
+      }
+
+      // Optional M5 research_baselines table (gracefully ignored if not migrated yet)
+      try {
+        const { data: bData, error: bErr } = await supabase
+          .from("research_baselines")
+          .select("market, strategy_type, strategy_version, n, tp1_first_rate, expectancy_r");
+        if (!bErr && bData) {
+          setBaselines(bData as BaselineRow[]);
+        }
+      } catch {
+        // table not yet created
+      }
     };
-    void load();
+    void loadMeta();
   }, []);
 
+  // Server-side filtered & paginated fetch across all pages for selected filters
+  const fetchAllFiltered = useCallback(async () => {
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+
+    const buildQuery = (withTierAndV11Cols: boolean, fromIdx: number, toIdx: number) => {
+      const perfCols = withTierAndV11Cols
+        ? "signal_id, outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, lowest_r_reached, r_plan, gross_r, fees_r, realized_r, resolved_at, updated_at"
+        : "signal_id, outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, gross_r, fees_r, realized_r, resolved_at, updated_at";
+      const sigCols = withTierAndV11Cols
+        ? "id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)"
+        : "id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)";
+
+      let q = supabase
+        .from("signal_performance")
+        .select(`${perfCols}, signals!inner(${sigCols})`)
+        .order("updated_at", { ascending: false })
+        .range(fromIdx, toIdx);
+
+      if (versionFilter !== "all") q = q.eq("signals.strategy_version", versionFilter);
+      if (marketFilter !== "all") q = q.eq("signals.market", marketFilter);
+      if (strategyFilter !== "all") q = q.eq("signals.strategy_type", strategyFilter);
+      if (directionFilter !== "all") q = q.eq("signals.direction", directionFilter);
+      if (minScore > 0) q = q.gte("signals.confidence_score", minScore);
+      if (withTierAndV11Cols && tierFilter !== "all") q = q.eq("signals.tier", tierFilter);
+      return q;
+    };
+
+    const collected: PerfJoinRow[] = [];
+    let useV11Cols = true;
+    let offset = 0;
+
+    while (offset < 5000) {
+      let resp = await buildQuery(useV11Cols, offset, offset + FETCH_CHUNK - 1);
+      if (resp.error && useV11Cols) {
+        // Fallback when v1.1 migration columns (tier, r_plan, lowest_r_reached) are not applied yet
+        useV11Cols = false;
+        resp = await buildQuery(false, offset, offset + FETCH_CHUNK - 1);
+      }
+      if (resp.error || !resp.data) break;
+      const batch = resp.data as unknown as PerfJoinRow[];
+      collected.push(...batch);
+      if (batch.length < FETCH_CHUNK) break;
+      offset += FETCH_CHUNK;
+    }
+
+    setRows(collected);
+    setPage(1);
+    setLoading(false);
+  }, [versionFilter, marketFilter, strategyFilter, directionFilter, tierFilter, minScore]);
+
+  useEffect(() => {
+    void fetchAllFiltered();
+  }, [fetchAllFiltered]);
+
   const stats = useMemo(() => {
-    const filtered = rows.filter(
-      (r) =>
-        (marketFilter === "all" || r.signals?.market === marketFilter) &&
-        Number(r.signals?.confidence_score ?? 0) >= 75
-    );
-    const resolved = filtered.filter(
-      (r) => !["PENDING", "OPEN", "NO_FILL"].includes(r.outcome) && r.realized_r != null
-    );
-    const total = filtered.length;
-    const filled = resolved.length;
-    const wins = resolved.filter((r) => Number(r.realized_r) > 0);
-    const losses = resolved.filter((r) => Number(r.realized_r) <= 0);
+    const selesai = rows.filter((r) => classifyStatus(r) === "SELESAI" && r.realized_r != null);
+    const terkunci = rows.filter((r) => classifyStatus(r) === "TERKUNCI");
+    const berjalan = rows.filter((r) => classifyStatus(r) === "BERJALAN");
+    const pending = rows.filter((r) => classifyStatus(r) === "PENDING");
+    const noFill = rows.filter((r) => classifyStatus(r) === "NO_FILL");
+
+    const nSelesai = selesai.length;
+    const wins = selesai.filter((r) => Number(r.realized_r) > 0);
+    const losses = selesai.filter((r) => Number(r.realized_r) <= 0);
     const grossWin = wins.reduce((acc, r) => acc + Number(r.realized_r), 0);
     const grossLoss = Math.abs(losses.reduce((acc, r) => acc + Number(r.realized_r), 0));
-    const totalR = resolved.reduce((acc, r) => acc + Number(r.realized_r), 0);
+    const totalR = selesai.reduce((acc, r) => acc + Number(r.realized_r), 0);
+    const expectancy = nSelesai > 0 ? totalR / nSelesai : 0;
     const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
 
-    // Score bucket calibration for >= 75 signals only (matches KPI cards 1:1)
-    const buckets = [
-      { label: "75 – 84", min: 75, max: 84.99 },
-      { label: "85+", min: 85, max: 100 },
+    // TP1-first rate (TERKUNCI ikut dihitung, PLAN_V1.1.md §1 & M4)
+    const tp1DenomRows = rows.filter(isTp1Denominator);
+    const tp1NumRows = tp1DenomRows.filter(isTp1First);
+    const tp1FirstRate = tp1DenomRows.length > 0 ? (tp1NumRows.length / tp1DenomRows.length) * 100 : 0;
+
+    // Matching random baseline (M5) if available
+    const matchingBaselines = baselines.filter(
+      (b) =>
+        (marketFilter === "all" || b.market === marketFilter) &&
+        (strategyFilter === "all" || b.strategy_type === strategyFilter) &&
+        (versionFilter === "all" || b.strategy_version === versionFilter)
+    );
+    const baselineTp1Rate =
+      matchingBaselines.length > 0
+        ? matchingBaselines.reduce((a, b) => a + Number(b.tp1_first_rate ?? 0), 0) / matchingBaselines.length
+        : null;
+
+    // Histogram highest_r_reached for SL trades (<0.25 / 0.25-0.5 / 0.5-1.0 / 1.0-1.5 / >=1.5)
+    const slRows = selesai.filter((r) => r.outcome === "SL");
+    const slHistogram = [
+      { label: "< 0.25R", min: -Infinity, max: 0.25 },
+      { label: "0.25 – 0.50R", min: 0.25, max: 0.5 },
+      { label: "0.50 – 1.00R", min: 0.5, max: 1.0 },
+      { label: "1.00 – 1.50R", min: 1.0, max: 1.5 },
     ].map((b) => {
-      const sub = resolved.filter((r) => {
+      const count = slRows.filter((r) => {
+        const h = Number(r.highest_r_reached ?? 0);
+        return h >= b.min && h < b.max;
+      }).length;
+      return {
+        label: b.label,
+        count,
+        pct: slRows.length > 0 ? (count / slRows.length) * 100 : 0,
+      };
+    });
+
+    // Score buckets (M4: 60-69 / 70-79 / 80-89 / 90+)
+    const buckets = [
+      { label: "60 – 69", min: 60, max: 69.99 },
+      { label: "70 – 79", min: 70, max: 79.99 },
+      { label: "80 – 89", min: 80, max: 89.99 },
+      { label: "90+", min: 90, max: 100 },
+    ].map((b) => {
+      const subSelesai = selesai.filter((r) => {
         const sc = Number(r.signals?.confidence_score ?? 0);
         return sc >= b.min && sc <= b.max;
       });
-      const w = sub.filter((r) => Number(r.realized_r) > 0).length;
+      const subDenom = tp1DenomRows.filter((r) => {
+        const sc = Number(r.signals?.confidence_score ?? 0);
+        return sc >= b.min && sc <= b.max;
+      });
+      const subTp1 = subDenom.filter(isTp1First).length;
       return {
         label: b.label,
-        count: sub.length,
-        winRate: sub.length > 0 ? (w / sub.length) * 100 : 0,
-        avgR: sub.length > 0 ? sub.reduce((a, r) => a + Number(r.realized_r), 0) / sub.length : 0,
+        count: subSelesai.length,
+        tp1Denom: subDenom.length,
+        tp1FirstRate: subDenom.length > 0 ? (subTp1 / subDenom.length) * 100 : 0,
+        expectancy:
+          subSelesai.length > 0
+            ? subSelesai.reduce((a, r) => a + Number(r.realized_r), 0) / subSelesai.length
+            : 0,
       };
     });
 
     return {
-      total,
-      filled,
-      resolved,
-      slCount: resolved.filter((r) => r.outcome === "SL").length,
-      tpCount: resolved.filter((r) => ["TP1_BE", "TP2_BE", "TP3"].includes(r.outcome)).length,
-      fillRate: total > 0 ? (filled / total) * 100 : 0,
-      winRate: filled > 0 ? (wins.length / filled) * 100 : 0,
+      total: rows.length,
+      selesai,
+      terkunci,
+      berjalan,
+      pendingCount: pending.length,
+      noFillCount: noFill.length,
+      slRows,
+      tpRows: selesai.filter((r) => ["TP1_BE", "TP2_BE", "TP3"].includes(r.outcome)),
+      nSelesai,
+      expectancy,
+      tp1FirstRate,
+      tp1DenomCount: tp1DenomRows.length,
+      baselineTp1Rate,
+      winRate: nSelesai > 0 ? (wins.length / nSelesai) * 100 : 0,
       profitFactor: pf,
-      avgR: filled > 0 ? totalR / filled : 0,
       totalR,
+      slHistogram,
       buckets,
     };
-  }, [rows, marketFilter]);
+  }, [rows, baselines, marketFilter, strategyFilter, versionFilter]);
 
-  const visibleResolved = useMemo(() => {
-    return stats.resolved.filter((r) => {
-      if (outcomeFilter === "sl") return r.outcome === "SL";
-      if (outcomeFilter === "tp") return ["TP1_BE", "TP2_BE", "TP3"].includes(r.outcome);
-      return true;
-    });
-  }, [stats.resolved, outcomeFilter]);
+  const tabRows = useMemo(() => {
+    if (statusTab === "TERKUNCI") return stats.terkunci;
+    if (statusTab === "BERJALAN") return stats.berjalan;
+    if (statusTab === "SL") return stats.slRows;
+    if (statusTab === "TP") return stats.tpRows;
+    return stats.selesai;
+  }, [statusTab, stats]);
+
+  const totalPages = Math.max(1, Math.ceil(tabRows.length / PAGE_SIZE));
+  const pagedRows = useMemo(
+    () => tabRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [tabRows, page]
+  );
 
   const handleExportCsv = () => {
-    if (visibleResolved.length === 0) return;
+    if (tabRows.length === 0) return;
     const esc = (v: unknown): string => {
       if (v === null || v === undefined) return "";
       const str = String(v);
@@ -199,8 +404,11 @@ export default function PerformancePage() {
       "tp3",
       "initial_rr",
       "outcome",
+      "status_category",
       "fill_price",
+      "r_plan",
       "highest_r_reached",
+      "lowest_r_reached",
       "gross_r",
       "fees_r",
       "realized_r",
@@ -209,7 +417,7 @@ export default function PerformancePage() {
       "created_at",
     ];
     const lines = [headers.join(",")];
-    for (const r of visibleResolved) {
+    for (const r of tabRows) {
       const s = r.signals;
       if (!s) continue;
       lines.push(
@@ -231,8 +439,11 @@ export default function PerformancePage() {
           s.tp3,
           s.initial_rr,
           r.outcome,
+          classifyStatus(r),
           r.fill_price,
+          r.r_plan ?? "",
           r.highest_r_reached,
+          r.lowest_r_reached ?? "",
           r.gross_r,
           r.fees_r,
           r.realized_r,
@@ -249,7 +460,7 @@ export default function PerformancePage() {
     const a = document.createElement("a");
     const dateTag = new Date().toISOString().slice(0, 10);
     a.href = url;
-    a.download = `auto-signal-performance-${marketFilter}-${outcomeFilter}-${dateTag}.csv`;
+    a.download = `auto-signal-performance-${versionFilter}-${marketFilter}-${statusTab.toLowerCase()}-${dateTag}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -260,36 +471,138 @@ export default function PerformancePage() {
     <div className="min-h-dvh">
       <TopBar />
       <main className="mx-auto max-w-7xl space-y-4 px-3 py-3 text-xs md:space-y-5 md:px-4 md:py-6">
-        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h1 className="text-base font-semibold text-slate-100 md:text-lg">Auto Forward-Test Analytics</h1>
+            <h1 className="text-base font-semibold text-slate-100 md:text-lg">
+              Auto Forward-Test Analytics
+            </h1>
             <p className="text-slate-400">
-              Hanya menghitung sinyal dengan <strong>Skor Gabungan ≥ 75/100</strong> (sinyal ≥ 65 tetap tampil di papan sinyal; trade aktif tidak dihapus). Exit bertahap 1/3 + BE setelah TP1, bersih setelah biaya.
+              Evaluasi seluruh sinyal terbit per versi (tanpa filter skor keras). Expectancy &amp; TP1-first rate adalah metrik utama; exit bertahap 1/3 + BEP setelah TP1, bersih setelah biaya.
             </p>
           </div>
-          <div
-            className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 sm:inline-flex"
-            role="tablist"
-            aria-label="Filter Pasar Performa"
-          >
-            {(["all", "crypto", "idx"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                role="tab"
-                aria-selected={marketFilter === m}
-                onClick={() => setMarketFilter(m)}
-                className={`min-h-[44px] rounded-md px-3 py-1.5 uppercase transition md:min-h-0 md:py-1 ${
-                  marketFilter === m
-                    ? "bg-emerald-500/20 text-emerald-300"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {m === "all" ? "Semua" : m}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-300">
+            <span className="rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1">
+              Selesai: <strong className="text-slate-100">{stats.nSelesai}</strong>
+            </span>
+            <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-sky-300">
+              Terkunci: <strong>{stats.terkunci.length}</strong>
+            </span>
+            <span className="rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1">
+              Berjalan: <strong className="text-slate-100">{stats.berjalan.length}</strong>
+            </span>
+            <span className="rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-slate-400">
+              Pending: {stats.pendingCount} • No-Fill: {stats.noFillCount}
+            </span>
           </div>
         </div>
+
+        {/* Server-side Filter Bar (collapsible on mobile) */}
+        <section className="rounded-xl border border-slate-800 bg-[#121826] p-2.5 md:p-3.5">
+          <div className="flex items-center justify-between gap-2 md:hidden">
+            <button
+              type="button"
+              onClick={() => setFiltersOpen((p) => !p)}
+              aria-expanded={filtersOpen}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
+            >
+              <SlidersHorizontal className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+              <span>Filter Server</span>
+            </button>
+            <div className="flex items-center gap-1.5 font-mono text-[11px] text-slate-400">
+              <span className="rounded border border-slate-800 bg-slate-900/70 px-2 py-1">
+                {versionFilter === "all" ? "Semua Versi" : versionFilter}
+              </span>
+              <span className="rounded border border-slate-800 bg-slate-900/70 px-2 py-1 uppercase">
+                {marketFilter}
+              </span>
+            </div>
+          </div>
+
+          <div
+            className={`${
+              filtersOpen ? "mt-3 grid" : "hidden"
+            } grid-cols-1 gap-2 sm:grid-cols-2 md:mt-0 md:flex md:flex-wrap md:items-center md:gap-2.5`}
+          >
+            <select
+              value={versionFilter}
+              onChange={(e) => setVersionFilter(e.target.value)}
+              aria-label="Filter Versi Strategi"
+              className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
+            >
+              <option value="all">Versi: Semua</option>
+              {versions.map((v) => (
+                <option key={v} value={v}>
+                  Versi: {v}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={marketFilter}
+              onChange={(e) => setMarketFilter(e.target.value as "all" | "crypto" | "idx")}
+              aria-label="Filter Pasar"
+              className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
+            >
+              <option value="all">Pasar: Semua</option>
+              <option value="crypto">Pasar: Kripto</option>
+              <option value="idx">Pasar: IDX</option>
+            </select>
+
+            <select
+              value={strategyFilter}
+              onChange={(e) =>
+                setStrategyFilter(
+                  e.target.value as "all" | "intraday" | "breakout" | "swing" | "scalping"
+                )
+              }
+              aria-label="Filter Strategi"
+              className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
+            >
+              <option value="all">Strategi: Semua</option>
+              <option value="intraday">Intraday</option>
+              <option value="breakout">Breakout</option>
+              <option value="swing">Swing</option>
+              <option value="scalping">Scalping</option>
+            </select>
+
+            <select
+              value={directionFilter}
+              onChange={(e) => setDirectionFilter(e.target.value as "all" | "LONG" | "SHORT")}
+              aria-label="Filter Arah"
+              className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
+            >
+              <option value="all">Arah: Semua</option>
+              <option value="LONG">LONG</option>
+              <option value="SHORT">SHORT</option>
+            </select>
+
+            <select
+              value={tierFilter}
+              onChange={(e) => setTierFilter(e.target.value as "signal" | "watchlist" | "all")}
+              aria-label="Filter Tier"
+              className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
+            >
+              <option value="signal">Tier: Signal (Default)</option>
+              <option value="watchlist">Tier: Watchlist</option>
+              <option value="all">Tier: Semua</option>
+            </select>
+
+            <label className="flex min-h-[44px] items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-slate-300 md:ml-auto md:min-h-0 md:border-0 md:bg-transparent md:p-0">
+              <span>
+                Min Skor: <strong className="font-mono text-slate-100">{minScore}</strong>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={90}
+                step={5}
+                value={minScore}
+                onChange={(e) => setMinScore(Number(e.target.value))}
+                className="w-28 accent-emerald-500 md:w-24"
+              />
+            </label>
+          </div>
+        </section>
 
         {loading ? (
           <div className="rounded-xl border border-slate-800 bg-[#121826] p-8 text-center text-slate-400">
@@ -297,87 +610,170 @@ export default function PerformancePage() {
           </div>
         ) : (
           <>
+            {/* Primary KPIs: Expectancy (with n < 50 warning), TP1-first rate vs baseline, then secondary metrics */}
             <div className="grid grid-cols-2 gap-2.5 md:gap-3 lg:grid-cols-5">
-              {[
-                { label: "Total / Terisi", val: `${stats.total} / ${stats.filled}` },
-                { label: "Win Rate", val: `${stats.winRate.toFixed(1)}%` },
-                { label: "Profit Factor", val: stats.profitFactor.toFixed(2) },
-                { label: "Rata-rata R (Bersih)", val: `${stats.avgR >= 0 ? "+" : ""}${stats.avgR.toFixed(3)}R` },
-                { label: "Total Kumulatif R", val: `${stats.totalR >= 0 ? "+" : ""}${stats.totalR.toFixed(2)}R` },
-              ].map((card, i) => (
+              <div className="col-span-2 rounded-xl border border-emerald-500/30 bg-[#121826] p-3.5 md:p-4 lg:col-span-1">
+                <div className="text-[11px] text-slate-400">Expectancy (Metrik Utama)</div>
                 <div
-                  key={card.label}
-                  className={`rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4 ${
-                    i === 4 ? "col-span-2 lg:col-span-1" : ""
+                  className={`mt-1 font-mono text-lg font-bold ${
+                    stats.expectancy >= 0 ? "text-emerald-400" : "text-rose-400"
                   }`}
                 >
-                  <div className="text-[11px] text-slate-400">{card.label}</div>
-                  <div className="mt-1 font-mono text-base font-semibold text-slate-100 md:text-lg">
-                    {card.val}
-                  </div>
+                  {stats.expectancy >= 0 ? "+" : ""}
+                  {stats.expectancy.toFixed(3)}R
                 </div>
-              ))}
-            </div>
-
-            <section className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
-              <h2 className="mb-3 text-sm font-semibold text-slate-100">Kalibrasi Skor vs Win Rate Nyata</h2>
-
-              {/* Mobile Compact List */}
-              <div className="space-y-2 md:hidden">
-                {stats.buckets.map((b) => (
-                  <div
-                    key={b.label}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 p-3 font-mono"
-                  >
-                    <div>
-                      <div className="text-xs font-semibold text-slate-200">Skor {b.label}</div>
-                      <div className="text-[11px] text-slate-400">{b.count} sampel terisi</div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-xs font-semibold text-emerald-300">
-                        WR {b.winRate.toFixed(1)}%
-                      </div>
-                      <div className="text-[11px] text-slate-300">
-                        {b.avgR >= 0 ? "+" : ""}
-                        {b.avgR.toFixed(3)}R
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                <div className="mt-1 flex items-center gap-1 text-[10px] text-slate-400">
+                  <span>n = {stats.nSelesai} selesai</span>
+                  {stats.nSelesai < 50 && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+                      <AlertTriangle className="h-3 w-3" aria-hidden="true" /> n &lt; 50
+                    </span>
+                  )}
+                </div>
               </div>
 
-              {/* Desktop Table */}
-              <table className="hidden w-full text-left md:table">
-                <thead className="border-b border-slate-800 text-slate-400">
-                  <tr>
-                    <th className="py-2">Rentang Skor</th>
-                    <th className="py-2">Sampel Terisi</th>
-                    <th className="py-2">Win Rate</th>
-                    <th className="py-2 text-right">Rata-rata R</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70 font-mono">
-                  {stats.buckets.map((b) => (
-                    <tr key={b.label}>
-                      <td className="py-2.5 text-slate-200">Skor {b.label}</td>
-                      <td className="py-2.5 text-slate-300">{b.count}</td>
-                      <td className="py-2.5 text-emerald-300">{b.winRate.toFixed(1)}%</td>
-                      <td className="py-2.5 text-right text-slate-200">
-                        {b.avgR >= 0 ? "+" : ""}
-                        {b.avgR.toFixed(3)}R
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </section>
+              <div className="rounded-xl border border-sky-500/30 bg-[#121826] p-3.5 md:p-4">
+                <div className="text-[11px] text-slate-400">TP1-First Rate</div>
+                <div className="mt-1 font-mono text-base font-semibold text-sky-300 md:text-lg">
+                  {stats.tp1FirstRate.toFixed(1)}%
+                </div>
+                <div className="mt-1 text-[10px] text-slate-400">
+                  n = {stats.tp1DenomCount} (termasuk Terkunci)
+                  {stats.baselineTp1Rate !== null && (
+                    <> • Acak: {stats.baselineTp1Rate.toFixed(1)}%</>
+                  )}
+                </div>
+              </div>
 
-            {/* Resolved Signals Evaluation List */}
+              <div className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
+                <div className="text-[11px] text-slate-400">Win Rate (Sekunder)</div>
+                <div className="mt-1 font-mono text-base font-semibold text-slate-100 md:text-lg">
+                  {stats.winRate.toFixed(1)}%
+                </div>
+                <div className="mt-1 text-[10px] text-slate-500">realized_r &gt; 0</div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
+                <div className="text-[11px] text-slate-400">Profit Factor</div>
+                <div className="mt-1 font-mono text-base font-semibold text-slate-100 md:text-lg">
+                  {stats.profitFactor.toFixed(2)}
+                </div>
+                <div className="mt-1 text-[10px] text-slate-500">Gross Win / Loss</div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
+                <div className="text-[11px] text-slate-400">Total Kumulatif R</div>
+                <div
+                  className={`mt-1 font-mono text-base font-semibold md:text-lg ${
+                    stats.totalR >= 0 ? "text-emerald-400" : "text-rose-400"
+                  }`}
+                >
+                  {stats.totalR >= 0 ? "+" : ""}
+                  {stats.totalR.toFixed(2)}R
+                </div>
+                <div className="mt-1 text-[10px] text-slate-500">Total {stats.total} sinyal</div>
+              </div>
+            </div>
+
+            {/* Calibration Buckets + SL Peak-R Histogram */}
+            <div className="grid gap-4 lg:grid-cols-2">
+              <section className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
+                <h2 className="mb-3 text-sm font-semibold text-slate-100">
+                  Kalibrasi Bucket Skor (60–90+)
+                </h2>
+
+                <div className="space-y-2 md:hidden">
+                  {stats.buckets.map((b) => (
+                    <div
+                      key={b.label}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 p-3 font-mono"
+                    >
+                      <div>
+                        <div className="text-xs font-semibold text-slate-200">Skor {b.label}</div>
+                        <div className="text-[11px] text-slate-400">n = {b.count} selesai</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-xs font-semibold text-sky-300">
+                          TP1-1st {b.tp1FirstRate.toFixed(1)}%
+                        </div>
+                        <div
+                          className={`text-[11px] ${
+                            b.expectancy >= 0 ? "text-emerald-300" : "text-rose-400"
+                          }`}
+                        >
+                          Exp {b.expectancy >= 0 ? "+" : ""}
+                          {b.expectancy.toFixed(3)}R
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <table className="hidden w-full text-left md:table">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-2">Bucket Skor</th>
+                      <th className="py-2">n (Selesai)</th>
+                      <th className="py-2">TP1-First Rate</th>
+                      <th className="py-2 text-right">Expectancy</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 font-mono">
+                    {stats.buckets.map((b) => (
+                      <tr key={b.label}>
+                        <td className="py-2.5 text-slate-200">Skor {b.label}</td>
+                        <td className="py-2.5 text-slate-300">{b.count}</td>
+                        <td className="py-2.5 text-sky-300">{b.tp1FirstRate.toFixed(1)}%</td>
+                        <td
+                          className={`py-2.5 text-right ${
+                            b.expectancy >= 0 ? "text-emerald-400" : "text-rose-400"
+                          }`}
+                        >
+                          {b.expectancy >= 0 ? "+" : ""}
+                          {b.expectancy.toFixed(3)}R
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </section>
+
+              <section className="rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Histogram Peak R (MFE) untuk Trade SL
+                  </h2>
+                  <span className="font-mono text-[11px] text-slate-400">
+                    n = {stats.slRows.length} SL
+                  </span>
+                </div>
+                <div className="space-y-2.5">
+                  {stats.slHistogram.map((bar) => (
+                    <div key={bar.label} className="space-y-1">
+                      <div className="flex items-center justify-between font-mono text-[11px]">
+                        <span className="text-slate-300">{bar.label}</span>
+                        <span className="text-slate-400">
+                          {bar.count} ({bar.pct.toFixed(1)}%)
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-rose-400/80"
+                          style={{ width: `${Math.min(100, bar.pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+
+            {/* Evaluation List by Status Category with Pagination & CSV Export */}
             <section className="space-y-3 rounded-xl border border-slate-800 bg-[#121826] p-3.5 md:p-4">
               <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-100">
-                    Riwayat Evaluasi Sinyal Selesai ({visibleResolved.length})
+                    Riwayat Evaluasi Sinyal ({tabRows.length})
                   </h2>
                   <p className="text-[11px] text-slate-400">
                     Klik <strong>Evaluasi Chart</strong> untuk melihat Live Chart lengkap dengan garis Entry / SL / TP &amp; analisa awal.
@@ -386,23 +782,28 @@ export default function PerformancePage() {
 
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <div
-                    className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 sm:inline-flex"
+                    className="no-scrollbar flex flex-nowrap gap-1 overflow-x-auto rounded-lg border border-slate-800 bg-slate-900 p-0.5"
                     role="tablist"
-                    aria-label="Filter Hasil Sinyal"
+                    aria-label="Kategori Status Sinyal"
                   >
                     {[
-                      { id: "all", label: `Semua (${stats.filled})` },
-                      { id: "sl", label: `SL (${stats.slCount})` },
-                      { id: "tp", label: `TP/BEP (${stats.tpCount})` },
+                      { id: "SELESAI", label: `Selesai (${stats.nSelesai})` },
+                      { id: "TERKUNCI", label: `Terkunci (${stats.terkunci.length})` },
+                      { id: "BERJALAN", label: `Berjalan (${stats.berjalan.length})` },
+                      { id: "SL", label: `SL (${stats.slRows.length})` },
+                      { id: "TP", label: `TP/BEP (${stats.tpRows.length})` },
                     ].map((tab) => (
                       <button
                         key={tab.id}
                         type="button"
                         role="tab"
-                        aria-selected={outcomeFilter === tab.id}
-                        onClick={() => setOutcomeFilter(tab.id as "all" | "sl" | "tp")}
-                        className={`min-h-[44px] rounded-md px-2.5 py-1.5 text-[11px] font-medium transition md:min-h-0 md:py-1 ${
-                          outcomeFilter === tab.id
+                        aria-selected={statusTab === tab.id}
+                        onClick={() => {
+                          setStatusTab(tab.id as typeof statusTab);
+                          setPage(1);
+                        }}
+                        className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1.5 text-[11px] font-medium transition md:min-h-0 md:py-1 ${
+                          statusTab === tab.id
                             ? "bg-emerald-500/20 text-emerald-300"
                             : "text-slate-400 hover:text-slate-200"
                         }`}
@@ -414,7 +815,7 @@ export default function PerformancePage() {
                   <button
                     type="button"
                     onClick={handleExportCsv}
-                    disabled={visibleResolved.length === 0}
+                    disabled={tabRows.length === 0}
                     className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-emerald-500/40 hover:text-emerald-300 active:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 md:min-h-0"
                   >
                     <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
@@ -422,18 +823,19 @@ export default function PerformancePage() {
                 </div>
               </div>
 
-              {visibleResolved.length === 0 ? (
+              {pagedRows.length === 0 ? (
                 <div className="rounded-lg border border-slate-800/80 bg-slate-900/50 p-6 text-center text-slate-400">
-                  Belum ada sinyal selesai di kategori ini.
+                  Belum ada sinyal di kategori ini.
                 </div>
               ) : (
                 <>
                   {/* Mobile Card Stack */}
                   <div className="space-y-2.5 md:hidden">
-                    {visibleResolved.map((r) => {
+                    {pagedRows.map((r) => {
                       const s = r.signals;
                       if (!s) return null;
-                      const realized = Number(r.realized_r ?? 0);
+                      const cat = classifyStatus(r);
+                      const realized = r.realized_r != null ? Number(r.realized_r) : null;
                       return (
                         <article
                           key={r.signal_id}
@@ -454,8 +856,8 @@ export default function PerformancePage() {
                                 >
                                   {s.direction}
                                 </span>
-                                <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${outcomeBadgeClass(r.outcome)}`}>
-                                  {r.outcome}
+                                <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${outcomeBadgeClass(r.outcome, cat)}`}>
+                                  {cat === "TERKUNCI" ? "TERKUNCI (TP1)" : r.outcome}
                                 </span>
                               </div>
                               <div className="mt-0.5 text-[11px] text-slate-400">
@@ -464,13 +866,23 @@ export default function PerformancePage() {
                               </div>
                             </div>
                             <div className="shrink-0 text-right font-mono">
-                              <div className={`text-sm font-bold ${realized >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                                {realized >= 0 ? "+" : ""}
-                                {realized.toFixed(2)}R
+                              <div
+                                className={`text-sm font-bold ${
+                                  realized == null
+                                    ? "text-sky-300"
+                                    : realized >= 0
+                                    ? "text-emerald-400"
+                                    : "text-rose-400"
+                                }`}
+                              >
+                                {realized == null
+                                  ? cat
+                                  : `${realized >= 0 ? "+" : ""}${realized.toFixed(2)}R`}
                               </div>
                               {r.highest_r_reached != null && (
                                 <div className="text-[10px] text-slate-500">
-                                  Peak +{Number(r.highest_r_reached).toFixed(2)}R
+                                  MFE +{Number(r.highest_r_reached).toFixed(2)}R
+                                  {r.lowest_r_reached != null ? ` • MAE ${Number(r.lowest_r_reached).toFixed(2)}R` : ""}
                                 </div>
                               )}
                             </div>
@@ -495,7 +907,7 @@ export default function PerformancePage() {
 
                           <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400">
                             <span>{exitSummaryText(r)}</span>
-                            <span>{formatWibDateTime(r.exit_at ?? r.resolved_at)}</span>
+                            <span>{formatWibDateTime(r.exit_at ?? r.resolved_at ?? r.filled_at)}</span>
                           </div>
 
                           <button
@@ -514,7 +926,7 @@ export default function PerformancePage() {
                   <div
                     tabIndex={0}
                     role="region"
-                    aria-label="Tabel Riwayat Evaluasi Sinyal Selesai"
+                    aria-label="Tabel Riwayat Evaluasi Sinyal"
                     className="hidden overflow-x-auto md:block"
                   >
                     <table className="w-full text-left text-xs">
@@ -524,16 +936,17 @@ export default function PerformancePage() {
                           <th className="px-3 py-2.5">Skor</th>
                           <th className="px-3 py-2.5">Plan Awal (Entry / SL / TP1)</th>
                           <th className="px-3 py-2.5">Masuk &amp; Exit</th>
-                          <th className="px-3 py-2.5">Hasil</th>
+                          <th className="px-3 py-2.5">Status / MFE / MAE</th>
                           <th className="px-3 py-2.5 text-right">Realized R</th>
                           <th className="px-3 py-2.5 text-right">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/70">
-                        {visibleResolved.map((r) => {
+                        {pagedRows.map((r) => {
                           const s = r.signals;
                           if (!s) return null;
-                          const realized = Number(r.realized_r ?? 0);
+                          const cat = classifyStatus(r);
+                          const realized = r.realized_r != null ? Number(r.realized_r) : null;
                           return (
                             <tr key={r.signal_id} className="hover:bg-slate-800/40">
                               <td className="px-3 py-2.5">
@@ -573,22 +986,26 @@ export default function PerformancePage() {
                                 </div>
                               </td>
                               <td className="px-3 py-2.5">
-                                <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadgeClass(r.outcome)}`}>
-                                  {r.outcome}
+                                <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-semibold ${outcomeBadgeClass(r.outcome, cat)}`}>
+                                  {cat === "TERKUNCI" ? "TERKUNCI (TP1)" : r.outcome}
                                 </span>
-                                {r.highest_r_reached != null && (
-                                  <div className="mt-0.5 font-mono text-[10px] text-slate-500">
-                                    Peak +{Number(r.highest_r_reached).toFixed(2)}R
-                                  </div>
-                                )}
+                                <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                                  MFE {r.highest_r_reached != null ? `+${Number(r.highest_r_reached).toFixed(2)}R` : "—"}
+                                  {r.lowest_r_reached != null ? ` • MAE ${Number(r.lowest_r_reached).toFixed(2)}R` : ""}
+                                </div>
                               </td>
                               <td
                                 className={`px-3 py-2.5 text-right font-mono font-semibold ${
-                                  realized >= 0 ? "text-emerald-400" : "text-rose-400"
+                                  realized == null
+                                    ? "text-sky-300"
+                                    : realized >= 0
+                                    ? "text-emerald-400"
+                                    : "text-rose-400"
                                 }`}
                               >
-                                {realized >= 0 ? "+" : ""}
-                                {realized.toFixed(2)}R
+                                {realized == null
+                                  ? cat
+                                  : `${realized >= 0 ? "+" : ""}${realized.toFixed(2)}R`}
                               </td>
                               <td className="px-3 py-2.5 text-right">
                                 <button
@@ -605,6 +1022,33 @@ export default function PerformancePage() {
                       </tbody>
                     </table>
                   </div>
+
+                  {/* Pagination Controls */}
+                  {totalPages > 1 && (
+                    <div className="flex items-center justify-between border-t border-slate-800 pt-3">
+                      <span className="font-mono text-[11px] text-slate-400">
+                        Halaman {page} / {totalPages}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={page <= 1}
+                          onClick={() => setPage((p) => Math.max(1, p - 1))}
+                          className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs text-slate-200 disabled:opacity-40 md:min-h-0 md:py-1.5"
+                        >
+                          <ChevronLeft className="h-4 w-4" aria-hidden="true" /> Sebelumnya
+                        </button>
+                        <button
+                          type="button"
+                          disabled={page >= totalPages}
+                          onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                          className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs text-slate-200 disabled:opacity-40 md:min-h-0 md:py-1.5"
+                        >
+                          Berikutnya <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </section>
@@ -621,7 +1065,6 @@ export default function PerformancePage() {
           aria-label="Evaluasi Live Chart Sinyal"
         >
           <div className="safe-bottom flex max-h-[94dvh] w-full max-w-5xl flex-col overflow-hidden rounded-t-2xl border border-slate-800 bg-[#0f1522] sm:rounded-xl">
-            {/* Modal Header */}
             <div className="flex items-start justify-between gap-2 border-b border-slate-800 px-3.5 py-3 md:px-5">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -638,12 +1081,17 @@ export default function PerformancePage() {
                   >
                     {selectedRow.signals.direction}
                   </span>
-                  <span className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${outcomeBadgeClass(selectedRow.outcome)}`}>
-                    {selectedRow.outcome}
+                  <span
+                    className={`rounded border px-2 py-0.5 text-[10px] font-semibold ${outcomeBadgeClass(
+                      selectedRow.outcome,
+                      classifyStatus(selectedRow)
+                    )}`}
+                  >
+                    {classifyStatus(selectedRow) === "TERKUNCI" ? "TERKUNCI (TP1)" : selectedRow.outcome}
                   </span>
                 </div>
                 <p className="mt-0.5 text-[11px] text-slate-400">
-                  Skor {Math.round(selectedRow.signals.confidence_score)}/100 (Tech {Math.round(selectedRow.signals.tech_score)} • {selectedRow.signals.market === "crypto" ? "Sent" : "Fund"} {Math.round(selectedRow.signals.context_score)}) • Terbit {formatWibDateTime(selectedRow.signals.created_at)}
+                  Skor {Math.round(selectedRow.signals.confidence_score)}/100 (Tech {Math.round(selectedRow.signals.tech_score)} • {selectedRow.signals.market === "crypto" ? "Sent" : "Fund"} {Math.round(selectedRow.signals.context_score)}) • Versi {selectedRow.signals.strategy_version}
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -665,9 +1113,7 @@ export default function PerformancePage() {
               </div>
             </div>
 
-            {/* Modal Scrollable Body */}
             <div className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-3.5 md:p-5">
-              {/* Chart Overlay Legend */}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-[11px] text-slate-300">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-sky-400" /> Entry ({selectedRow.signals.entry_min}–{selectedRow.signals.entry_max})
@@ -680,7 +1126,6 @@ export default function PerformancePage() {
                 </span>
               </div>
 
-              {/* Live Chart with Entry / SL / TP & S&R Marks */}
               <TradingChart
                 key={`${selectedRow.signal_id}-${selectedRow.signals.timeframe}`}
                 market={selectedRow.signals.market}
@@ -698,7 +1143,6 @@ export default function PerformancePage() {
                 }}
               />
 
-              {/* Execution & Rule Breakdown Grid */}
               <div className="grid gap-3 md:grid-cols-2">
                 <section className="space-y-2 rounded-xl border border-slate-800 bg-[#121826] p-3.5 text-xs">
                   <h3 className="font-semibold text-slate-100">Ringkasan Masuk &amp; Exit</h3>
@@ -718,16 +1162,17 @@ export default function PerformancePage() {
                       <div className={Number(selectedRow.realized_r ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>
                         {selectedRow.realized_r != null
                           ? `${Number(selectedRow.realized_r) >= 0 ? "+" : ""}${Number(selectedRow.realized_r).toFixed(3)}R`
-                          : "—"}
+                          : "Berjalan"}
                       </div>
                       <div className="text-[10px] text-slate-500">
                         Gross {selectedRow.gross_r != null ? `${Number(selectedRow.gross_r).toFixed(2)}R` : "—"} • Fee {selectedRow.fees_r != null ? `${Number(selectedRow.fees_r).toFixed(3)}R` : "—"}
                       </div>
                     </div>
                     <div className="rounded bg-slate-900/70 p-2">
-                      <div className="text-slate-500">Peak R Tercapai</div>
+                      <div className="text-slate-500">MFE / MAE</div>
                       <div className="text-emerald-300">
                         {selectedRow.highest_r_reached != null ? `+${Number(selectedRow.highest_r_reached).toFixed(2)}R` : "—"}
+                        {selectedRow.lowest_r_reached != null ? ` / ${Number(selectedRow.lowest_r_reached).toFixed(2)}R` : ""}
                       </div>
                       <div className="text-[10px] text-slate-500">
                         {selectedRow.tp1_hit_at ? "TP1 ✓ " : ""}
