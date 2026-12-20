@@ -197,10 +197,31 @@ def run_ablation_suite(
         trials_path=trials_path,
     )
 
-    # U2: Run ablation matrix
-    selected = [r for r in ABLATION_RUNS if run_ids is None or r[0] in run_ids]
+    # U2: Run ablation matrix (skip market/strategy-irrelevant runs to save time)
+    import time
+
+    def _is_relevant(rid: str) -> bool:
+        if market == "crypto" and rid in {"j_v6", "j_v7"}:
+            return False
+        if market == "idx" and rid in {"j_v4", "j_v5", "k"}:
+            return False
+        if strategy_type != "breakout" and rid in {"i", "j_v8"}:
+            return False
+        return True
+
+    selected = [
+        r for r in ABLATION_RUNS
+        if (run_ids is not None and r[0] in run_ids) or (run_ids is None and _is_relevant(r[0]))
+    ]
+    total_runs = len(selected)
+    print(
+        f"[U1] baseline selesai: n={baseline_summary['n_signals']} fill={baseline_summary['n_filled']} "
+        f"TP1={baseline_summary['tp1_first_rate']:.2f}% Exp={baseline_summary['expectancy_r']:+.4f}R",
+        flush=True,
+    )
     run_summaries: dict[str, dict[str, Any]] = {}
-    for run_id, pipe, flags in selected:
+    for idx, (run_id, pipe, flags) in enumerate(selected, start=1):
+        t0 = time.monotonic()
         run_params = apply_flag_overrides(params, flags) if flags else params
         _, summary = run_multi_symbol_backtest(
             market=market,
@@ -212,7 +233,14 @@ def run_ablation_suite(
             regime_candles=regime_candles,
             regime_tf=regime_tf or ("1d" if market == "idx" or strategy_type == "swing" else "4h"),
         )
+        dt = time.monotonic() - t0
         run_summaries[run_id] = summary
+        print(
+            f"[U2 {idx}/{total_runs}] {run_id:<10} n={int(summary.get('n_signals', 0)):>3} "
+            f"fill={int(summary.get('n_filled', 0)):>3} TP1={float(summary.get('tp1_first_rate', 0.0)):>5.1f}% "
+            f"Exp={float(summary.get('expectancy_r', 0.0)):>+7.4f}R ({dt:.1f}s)",
+            flush=True,
+        )
         log_trial_row(
             run_kind="ablation_u2",
             run_id=run_id,

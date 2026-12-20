@@ -9,11 +9,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from engine.config_loader import get_data_dir, load_env, load_strategy_params
 from engine.evaluation.simulator import TradeOutcome, simulate_signal_outcome, summarize_outcomes
-from engine.indicators.ta_core import candles_to_df
+from engine.indicators.ta_core import add_core_indicators, candles_to_df
 from engine.providers.base import Candle
 from engine.providers.binance_futures_provider import BinanceFuturesProvider
 from engine.providers.yfinance_idx import YFinanceIdxProvider
@@ -273,8 +274,24 @@ def run_multi_symbol_backtest(
     ttl_bars, hold_bars, cooldown_bars = _bars_for_strategy(strategy_type, market, exec_tf, strat_cfg)
     min_score = float(params["general"]["min_board_score"])
     exec_dur_ms = tf_duration_ms(exec_tf)
-    regime_full_df = candles_to_df(regime_candles) if regime_candles else None
+    confirm_dur_ms = tf_duration_ms(confirm_tf)
+    bias_dur_ms = tf_duration_ms(bias_tf)
+    regime_dur_ms = tf_duration_ms(regime_tf) if regime_tf else 0
+
+    regime_full_df = add_core_indicators(candles_to_df(regime_candles)) if regime_candles else None
+    regime_close_ts = (
+        (regime_full_df["ts_ms"].to_numpy() + regime_dur_ms) if regime_full_df is not None else None
+    )
+    regime_cache: dict[int, str] = {}
     evaluator = _resolve_evaluator(pipeline)
+    is_v11 = pipeline == "v1_1"
+    after_tp1_mode = str(params.get("management", {}).get("after_tp1", "breakeven"))
+    corr_cfg = params.get("correlation", {})
+    corr_enabled = bool(corr_cfg.get("enabled", True)) and market == "crypto"
+    corr_max = int(corr_cfg.get("max_signals_per_hour_per_direction", 3))
+
+    if is_v11:
+        from engine.indicators.regime import evaluate_regime_series
 
     prepared: dict[str, dict[str, Any]] = {}
     timeline: list[tuple[int, str, int]] = []
@@ -282,11 +299,26 @@ def run_multi_symbol_backtest(
         candles: list[Candle] = cfg.get("exec_candles") or cfg.get("candles") or []
         if len(candles) < max(60, start_bar + 3):
             continue
+        exec_df_full = candles_to_df(candles)
+        if is_v11:
+            exec_df_full = add_core_indicators(exec_df_full)
+        c_full = (
+            add_core_indicators(candles_to_df(cfg["confirm_candles"]))
+            if (is_v11 and cfg.get("confirm_candles"))
+            else (candles_to_df(cfg["confirm_candles"]) if cfg.get("confirm_candles") else None)
+        )
+        b_full = (
+            add_core_indicators(candles_to_df(cfg["bias_candles"]))
+            if (is_v11 and cfg.get("bias_candles"))
+            else (candles_to_df(cfg["bias_candles"]) if cfg.get("bias_candles") else None)
+        )
         prepared[sym] = {
             "candles": candles,
-            "full_df": candles_to_df(candles),
-            "confirm_df": candles_to_df(cfg["confirm_candles"]) if cfg.get("confirm_candles") else None,
-            "bias_df": candles_to_df(cfg["bias_candles"]) if cfg.get("bias_candles") else None,
+            "full_df": exec_df_full,
+            "confirm_df": c_full,
+            "confirm_close_ts": (c_full["ts_ms"].to_numpy() + confirm_dur_ms) if c_full is not None else None,
+            "bias_df": b_full,
+            "bias_close_ts": (b_full["ts_ms"].to_numpy() + bias_dur_ms) if b_full is not None else None,
             "tick_size": cfg.get("tick_size"),
             "sentiment_by_ts": cfg.get("sentiment_by_ts"),
         }
@@ -301,12 +333,18 @@ def run_multi_symbol_backtest(
         p = prepared[sym]
         candles = p["candles"]
         window_df = p["full_df"].iloc[max(0, i - 299) : i + 1]
-        c_df = closed_upto(p["confirm_df"], confirm_tf, t_close_ms).tail(300) if p["confirm_df"] is not None else None
-        b_df = closed_upto(p["bias_df"], bias_tf, t_close_ms).tail(300) if p["bias_df"] is not None else None
-        if c_df is not None and c_df.empty:
-            c_df = None
-        if b_df is not None and b_df.empty:
-            b_df = None
+
+        c_df = None
+        if p["confirm_df"] is not None:
+            c_end = int(np.searchsorted(p["confirm_close_ts"], t_close_ms, side="right"))
+            if c_end > 0:
+                c_df = p["confirm_df"].iloc[max(0, c_end - 300) : c_end]
+
+        b_df = None
+        if p["bias_df"] is not None:
+            b_end = int(np.searchsorted(p["bias_close_ts"], t_close_ms, side="right"))
+            if b_end > 0:
+                b_df = p["bias_df"].iloc[max(0, b_end - 300) : b_end]
 
         sent_data = (
             p["sentiment_by_ts"].get(candles[i].ts_ms)
@@ -314,12 +352,17 @@ def run_multi_symbol_backtest(
             else None
         )
         extra_kwargs: dict[str, Any] = {}
-        if pipeline == "v1_1":
-            from engine.indicators.regime import evaluate_regime_series
-
-            if regime_full_df is not None and regime_tf:
-                reg_slice = closed_upto(regime_full_df, regime_tf, t_close_ms).tail(100)
-                reg_status = evaluate_regime_series(reg_slice, params).status if not reg_slice.empty else "NEUTRAL"
+        if is_v11:
+            if regime_full_df is not None and regime_close_ts is not None:
+                r_end = int(np.searchsorted(regime_close_ts, t_close_ms, side="right"))
+                if r_end in regime_cache:
+                    reg_status = regime_cache[r_end]
+                elif r_end > 0:
+                    reg_slice = regime_full_df.iloc[max(0, r_end - 100) : r_end]
+                    reg_status = evaluate_regime_series(reg_slice, params).status
+                    regime_cache[r_end] = reg_status
+                else:
+                    reg_status = "NEUTRAL"
                 if market == "crypto":
                     extra_kwargs["btc_regime"] = reg_status
                 else:
@@ -340,10 +383,6 @@ def run_multi_symbol_backtest(
             fundamental_data=None,
             **extra_kwargs,
         )
-        after_tp1_mode = str(params.get("management", {}).get("after_tp1", "breakeven"))
-        corr_cfg = params.get("correlation", {})
-        corr_enabled = bool(corr_cfg.get("enabled", True)) and market == "crypto"
-        corr_max = int(corr_cfg.get("max_signals_per_hour_per_direction", 3))
         for draft in drafts:
             score = (
                 draft.tech_score
