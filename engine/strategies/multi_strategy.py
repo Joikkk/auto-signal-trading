@@ -90,10 +90,15 @@ def evaluate_strategy(
 
     win_n = int(ind_cfg["pivot_window_n"])
     merge_mult = float(ind_cfg["sr_merge_atr_mult"])
+    max_width_atr = float(ind_cfg.get("sr_max_zone_width_atr", 1.0))
     major_touches = int(ind_cfg["major_sr_min_touches"])
 
-    exec_zones = build_sr_zones(edf.tail(300), win_n, merge_mult, major_touches, is_higher_tf=False)
-    higher_zones = build_sr_zones(cdf.tail(300), win_n, merge_mult, major_touches, is_higher_tf=True)
+    exec_zones = build_sr_zones(
+        edf.tail(300), win_n, merge_mult, major_touches, is_higher_tf=False, max_zone_width_atr=max_width_atr
+    )
+    higher_zones = build_sr_zones(
+        cdf.tail(300), win_n, merge_mult, major_touches, is_higher_tf=True, max_zone_width_atr=max_width_atr
+    )
     all_zones = higher_zones + exec_zones
     major_zones = [z for z in higher_zones if z.is_major]
 

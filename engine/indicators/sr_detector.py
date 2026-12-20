@@ -69,8 +69,10 @@ def build_sr_zones(
     merge_atr_mult: float = 0.5,
     major_min_touches: int = 3,
     is_higher_tf: bool = False,
+    max_zone_width_atr: float = 1.0,
 ) -> list[SRZone]:
-    """Clusters confirmed swing pivots within `merge_atr_mult * ATR(14)` into S&R zones."""
+    """Clusters confirmed swing pivots within `merge_atr_mult * ATR(14)` of the cluster mean
+    while keeping each zone width <= `max_zone_width_atr * ATR(14)`."""
     if df.empty or "atr_14" not in df.columns:
         return []
     last_atr = float(df["atr_14"].iloc[-1])
@@ -78,27 +80,35 @@ def build_sr_zones(
         return []
 
     radius = merge_atr_mult * last_atr
+    max_width = max_zone_width_atr * last_atr
     pivots = detect_confirmed_pivots(df, window_n=window_n)
     if not pivots:
         return []
 
-    # Sort by price so nearby levels cluster deterministically
+    # Sort by price so nearby levels cluster deterministically without chaining drift
     sorted_pivots = sorted(pivots, key=lambda p: p.price)
     clusters: list[list[PivotPoint]] = []
     for p in sorted_pivots:
-        if not clusters or (p.price - clusters[-1][-1].price) > radius:
+        if not clusters:
             clusters.append([p])
+            continue
+        cur = clusters[-1]
+        cluster_mean = sum(x.price for x in cur) / len(cur)
+        within_radius = abs(p.price - cluster_mean) <= radius
+        within_width = (p.price - cur[0].price) <= max_width + 1e-12
+        if within_radius and within_width:
+            cur.append(p)
         else:
-            clusters[-1].append(p)
+            clusters.append([p])
 
     last_close = float(df["close"].iloc[-1])
     zones: list[SRZone] = []
     for cluster in clusters:
         z_low = min(p.price for p in cluster)
         z_high = max(p.price for p in cluster)
-        # Ensure non-zero thickness for clean overlay & touch checks
+        # Ensure non-zero thickness for clean overlay & touch checks without exceeding max_width
         if z_high == z_low:
-            pad = radius * 0.25
+            pad = min(radius * 0.25, max_width * 0.5)
             z_low -= pad
             z_high += pad
         mid = (z_low + z_high) / 2.0
