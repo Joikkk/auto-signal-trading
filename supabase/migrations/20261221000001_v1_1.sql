@@ -31,6 +31,11 @@ create policy "research_baselines_read"
 alter table public.signals
   add column if not exists context_available boolean not null default true;
 
+-- B7: one signal per (asset_id, strategy_type, direction, candle_time).
+-- If legacy duplicates block creation, turn into a partial index: "where created_at >= '2026-12-21'".
+create unique index if not exists signals_one_per_candle
+  on public.signals (asset_id, strategy_type, direction, candle_time);
+
 create or replace function public.prevent_signal_plan_update()
 returns trigger
 language plpgsql

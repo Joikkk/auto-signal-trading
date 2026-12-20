@@ -58,7 +58,13 @@ async def _publish_drafts(
     for draft in drafts:
         strat_cfg = params["strategies"][draft.strategy_type]
         cd_min = int(strat_cfg.get("cooldown_minutes", 120))
-        if repo.has_active_or_cooldown_signal(asset_id, draft.strategy_type, draft.direction, cd_min):
+        if repo.has_active_or_cooldown_signal(
+            asset_id,
+            draft.strategy_type,
+            draft.direction,
+            cd_min,
+            candle_ts_ms=draft.candle_ts_ms,
+        ):
             continue
         candle_dt = datetime.fromtimestamp(draft.candle_ts_ms / 1000.0, tz=timezone.utc)
         delay_sec = max(0, int((now - candle_dt).total_seconds()))

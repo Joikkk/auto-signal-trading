@@ -191,11 +191,31 @@ class SupabaseRepo:
         ).execute()
 
     def has_active_or_cooldown_signal(
-        self, asset_id: str, strategy_type: str, direction: str, cooldown_minutes: int
+        self,
+        asset_id: str,
+        strategy_type: str,
+        direction: str,
+        cooldown_minutes: int,
+        candle_ts_ms: int | None = None,
     ) -> bool:
-        """PRD v1.1 Sec 5.6: block new signal if IDEAL/LATE exists or within strategy cooldown."""
+        """PRD v1.1 Sec 5.6 + B7: block new signal if IDEAL/LATE exists, same candle_time exists, or within cooldown."""
         if not self.client:
             return False
+        if candle_ts_ms is not None:
+            candle_iso = datetime.fromtimestamp(candle_ts_ms / 1000.0, tz=timezone.utc).isoformat()
+            same_candle_resp = (
+                self.client.table("signals")
+                .select("id")
+                .eq("asset_id", asset_id)
+                .eq("strategy_type", strategy_type)
+                .eq("direction", direction)
+                .eq("candle_time", candle_iso)
+                .limit(1)
+                .execute()
+            )
+            if same_candle_resp.data:
+                return True
+
         active_resp = (
             self.client.table("signals")
             .select("id")
@@ -235,42 +255,55 @@ class SupabaseRepo:
         if not self.client:
             return None
         candle_iso = datetime.fromtimestamp(draft.candle_ts_ms / 1000.0, tz=timezone.utc).isoformat()
-        sig_resp = (
-            self.client.table("signals")
-            .insert(
-                {
-                    "asset_id": asset_id,
-                    "market": draft.market,
-                    "strategy_type": draft.strategy_type,
-                    "direction": draft.direction,
-                    "timeframe": draft.timeframe,
-                    "strategy_version": draft.strategy_version,
-                    "is_delayed_beta": draft.is_delayed_beta,
-                    "confidence_score": draft.confidence_score,
-                    "tech_score": draft.tech_score,
-                    "context_score": draft.context_score,
-                    "context_available": draft.context_available,
-                    "signal_close_price": draft.plan.signal_close_price,
-                    "entry_min": draft.plan.entry_min,
-                    "entry_max": draft.plan.entry_max,
-                    "stop_loss": draft.plan.stop_loss,
-                    "tp1": draft.plan.tp1,
-                    "tp2": draft.plan.tp2,
-                    "tp3": draft.plan.tp3,
-                    "initial_rr": draft.plan.initial_rr,
-                    "validity_status": "IDEAL",
-                    "live_rr": draft.plan.initial_rr,
-                    "price_deviation_pct": 0.0,
-                    "candle_time": candle_iso,
-                    "data_delay_seconds": max(0, data_delay_seconds),
-                    "expires_at": expires_at.isoformat(),
-                    "rule_breakdown": draft.rule_breakdown,
-                    "chart_overlays": draft.chart_overlays,
-                    "is_next_day_plan": is_next_day_plan,
-                }
+        try:
+            sig_resp = (
+                self.client.table("signals")
+                .insert(
+                    {
+                        "asset_id": asset_id,
+                        "market": draft.market,
+                        "strategy_type": draft.strategy_type,
+                        "direction": draft.direction,
+                        "timeframe": draft.timeframe,
+                        "strategy_version": draft.strategy_version,
+                        "is_delayed_beta": draft.is_delayed_beta,
+                        "confidence_score": draft.confidence_score,
+                        "tech_score": draft.tech_score,
+                        "context_score": draft.context_score,
+                        "context_available": draft.context_available,
+                        "signal_close_price": draft.plan.signal_close_price,
+                        "entry_min": draft.plan.entry_min,
+                        "entry_max": draft.plan.entry_max,
+                        "stop_loss": draft.plan.stop_loss,
+                        "tp1": draft.plan.tp1,
+                        "tp2": draft.plan.tp2,
+                        "tp3": draft.plan.tp3,
+                        "initial_rr": draft.plan.initial_rr,
+                        "validity_status": "IDEAL",
+                        "live_rr": draft.plan.initial_rr,
+                        "price_deviation_pct": 0.0,
+                        "candle_time": candle_iso,
+                        "data_delay_seconds": max(0, data_delay_seconds),
+                        "expires_at": expires_at.isoformat(),
+                        "rule_breakdown": draft.rule_breakdown,
+                        "chart_overlays": draft.chart_overlays,
+                        "is_next_day_plan": is_next_day_plan,
+                    }
+                )
+                .execute()
             )
-            .execute()
-        )
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "23505" in msg or "duplicate key" in msg or "signals_one_per_candle" in msg:
+                logger.info(
+                    "Duplicate signal skipped by signals_one_per_candle (%s %s %s %s)",
+                    asset_id[:8],
+                    draft.strategy_type,
+                    draft.direction,
+                    candle_iso,
+                )
+                return None
+            raise
         if not sig_resp.data:
             return None
         signal_id = str(sig_resp.data[0]["id"])
