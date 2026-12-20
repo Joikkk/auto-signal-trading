@@ -15,7 +15,7 @@ WIB = ZoneInfo("Asia/Jakarta")
 
 def test_strategy_params_v1_loaded() -> None:
     params = load_strategy_params()
-    assert params["strategy_version"] == "v1.0.0"
+    assert params["strategy_version"].startswith("v1.1.0")
     assert params["general"]["min_board_score"] == 65
     assert params["general"]["min_rr_tp1"] == 1.5
     assert params["strategies"]["breakout"]["min_volume_ratio"] == 1.8

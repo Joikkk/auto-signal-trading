@@ -130,7 +130,9 @@ def build_trade_plan(
         tp2 = round_market_price(raw_tp2, market, "down", tick_size)
         tp3 = round_market_price(raw_tp3, market, "down", tick_size)
         initial_rr = (tp1 - e_max) / r_unit
-        if initial_rr < min_rr_tp1 - 1e-9 or not (tp1 < tp2 < tp3):
+        tp1_tick = get_idx_tick_size(tp1) if market == "idx" else (tick_size or 0.0)
+        rr_tol = (tp1_tick / r_unit) if tp1_tick > 0 else 0.0
+        if initial_rr < min_rr_tp1 - rr_tol - 1e-9 or not (tp1 < tp2 < tp3):
             return None
 
     else:  # SHORT
@@ -181,7 +183,9 @@ def build_trade_plan(
         tp2 = round_market_price(raw_tp2, market, "up", tick_size)
         tp3 = round_market_price(raw_tp3, market, "up", tick_size)
         initial_rr = (e_min - tp1) / r_unit
-        if initial_rr < min_rr_tp1 - 1e-9 or not (tp3 < tp2 < tp1):
+        tp1_tick = tick_size or 0.0
+        rr_tol = (tp1_tick / r_unit) if tp1_tick > 0 else 0.0
+        if initial_rr < min_rr_tp1 - rr_tol - 1e-9 or not (tp3 < tp2 < tp1):
             return None
 
     return TradePlan(

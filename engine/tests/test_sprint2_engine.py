@@ -86,6 +86,21 @@ def test_risk_manager_worst_entry_rr_and_rejections() -> None:
     )
     assert rejected_sr is None
 
+    # B1: IDX close 1000, swing low 955, ATR 20 -> SL 945, R=55, raw TP1 1082.5 -> 1080 (R:R ~1.455) accepted
+    idx_plan = build_trade_plan(
+        market="idx",
+        direction="LONG",
+        close_price=1000.0,
+        atr_value=20.0,
+        swing_level=955.0,
+        strategy_cfg=params["strategies"]["swing"],
+        general_cfg=gen,
+        major_zones=[],
+    )
+    assert idx_plan is not None
+    assert idx_plan.tp1 == 1080.0
+    assert idx_plan.initial_rr == pytest.approx(1.455, abs=0.01)
+
 
 def test_anti_lookahead_pivot_confirmation() -> None:
     # Construct a clear V-bottom at index 10 with window_n = 5
