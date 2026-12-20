@@ -6,8 +6,9 @@ import { LineChart, Lock, SlidersHorizontal, Star } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
+import { findCalibrationBucket, isWatchZoneLimit } from "@/lib/calibration";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase";
-import type { AssetRow, Market, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
+import type { AssetRow, Market, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
 export default function HomePage() {
@@ -26,6 +27,7 @@ export default function HomePage() {
   const [assets, setAssets] = useState<AssetRow[]>([]);
   const [watchlistIds, setWatchlistIds] = useState<Set<string>>(new Set());
   const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
+  const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -73,11 +75,25 @@ export default function HomePage() {
         fetchRunningAssetIds(supabase),
       ]);
 
+      let calData: ScoreCalibrationRow[] = [];
+      try {
+        const calResp = await supabase
+          .from("score_calibration")
+          .select("market, strategy_type, strategy_version, score_low, score_high, n, tp1_first_rate, expectancy_r, computed_at")
+          .eq("market", market);
+        if (!calResp.error && Array.isArray(calResp.data)) {
+          calData = calResp.data as ScoreCalibrationRow[];
+        }
+      } catch {
+        calData = [];
+      }
+
       if (!cancelled) {
         setSignals((sigResp.data as SignalRow[]) ?? []);
         setAssets((assetResp.data as AssetRow[]) ?? []);
         setWatchlistIds(new Set((wlResp.data ?? []).map((r: { asset_id: string }) => r.asset_id)));
         setActiveTradeAssetIds(runningIds);
+        setCalibrationRows(calData);
         setLoading(false);
       }
     };
@@ -405,6 +421,8 @@ export default function HomePage() {
                     currentPrice: Number(curPrice),
                     expiresAt: s.expires_at,
                   });
+                  const calBucket = findCalibrationBucket(calibrationRows, s);
+                  const isLimitWatch = isWatchZoneLimit(s);
                   const badgeClass =
                     live.status === "IDEAL"
                       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
@@ -474,6 +492,11 @@ export default function HomePage() {
                                   Likuiditas Rendah
                                 </span>
                               )}
+                              {isLimitWatch && (
+                                <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                                  Tunggu di limit order
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -483,12 +506,21 @@ export default function HomePage() {
                             {score}
                             <span className="text-[10px] font-normal text-slate-500">/100</span>
                           </div>
-                          <div className="mt-1 h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
+                          <div className="mt-1 ml-auto h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
                             <div
                               className="h-full bg-emerald-400"
                               style={{ width: `${Math.min(100, score)}%` }}
                             />
                           </div>
+                          {calBucket && calBucket.tp1_first_rate != null && (
+                            <div className="mt-1 text-[10px] text-slate-400">
+                              Peluang TP1 historis:{" "}
+                              <strong className="font-mono text-slate-200">
+                                {Number(calBucket.tp1_first_rate).toFixed(1)}%
+                              </strong>{" "}
+                              (n={calBucket.n})
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -591,6 +623,8 @@ export default function HomePage() {
                         currentPrice: Number(curPrice),
                         expiresAt: s.expires_at,
                       });
+                      const calBucket = findCalibrationBucket(calibrationRows, s);
+                      const isLimitWatch = isWatchZoneLimit(s);
                       const badgeClass =
                         live.status === "IDEAL"
                           ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
@@ -657,6 +691,11 @@ export default function HomePage() {
                                 Likuiditas Rendah
                               </span>
                             )}
+                            {isLimitWatch && (
+                              <span className="mt-0.5 inline-block rounded border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                                Tunggu di limit order
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-3">
                             <span className={`inline-block rounded border px-2 py-0.5 text-[11px] font-medium ${badgeClass}`}>
@@ -679,6 +718,15 @@ export default function HomePage() {
                                 style={{ width: `${Math.min(100, score)}%` }}
                               />
                             </div>
+                            {calBucket && calBucket.tp1_first_rate != null && (
+                              <div className="mt-1 text-[10px] text-slate-400">
+                                Peluang TP1 historis:{" "}
+                                <strong className="font-mono text-slate-200">
+                                  {Number(calBucket.tp1_first_rate).toFixed(1)}%
+                                </strong>{" "}
+                                (n={calBucket.n})
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 py-3 font-mono text-[11px]">
                             <div className="text-sky-300">

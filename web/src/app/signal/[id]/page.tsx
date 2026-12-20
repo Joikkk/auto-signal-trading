@@ -8,8 +8,9 @@ import { TopBar } from "@/components/TopBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
+import { findCalibrationBucket, isWatchZoneLimit } from "@/lib/calibration";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
-import type { IdxFundamentalRow, SignalRow } from "@/lib/types";
+import type { IdxFundamentalRow, ScoreCalibrationRow, SignalRow } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
 interface SignalPerfDetail {
@@ -30,6 +31,7 @@ export default function SignalDetailPage() {
   const [signal, setSignal] = useState<SignalRow | null>(null);
   const [perf, setPerf] = useState<SignalPerfDetail | null>(null);
   const [fundamental, setFundamental] = useState<IdxFundamentalRow | null>(null);
+  const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [showTradeModal, setShowTradeModal] = useState(false);
   const [alreadyTaken, setAlreadyTaken] = useState(false);
@@ -61,6 +63,21 @@ export default function SignalDetailPage() {
       setPerf((perfData as SignalPerfDetail) ?? null);
       if (row) setAlreadyTaken(runningIds.has(row.asset_id));
       if (row?.assets?.last_price) setLivePrice(Number(row.assets.last_price));
+
+      if (row) {
+        try {
+          const calResp = await supabase
+            .from("score_calibration")
+            .select("market, strategy_type, strategy_version, score_low, score_high, n, tp1_first_rate, expectancy_r, computed_at")
+            .eq("market", row.market)
+            .eq("strategy_type", row.strategy_type);
+          if (!calResp.error && Array.isArray(calResp.data)) {
+            setCalibrationRows(calResp.data as ScoreCalibrationRow[]);
+          }
+        } catch {
+          setCalibrationRows([]);
+        }
+      }
 
       if (row && row.market === "idx") {
         const { data: fData } = await supabase
@@ -105,6 +122,8 @@ export default function SignalDetailPage() {
     currentPrice: currentPx,
     expiresAt: signal.expires_at,
   });
+  const calBucket = findCalibrationBucket(calibrationRows, signal);
+  const isLimitWatch = isWatchZoneLimit(signal);
 
   return (
     <div className="min-h-dvh">
@@ -124,6 +143,11 @@ export default function SignalDetailPage() {
                   {signal.assets?.display_name ?? signal.assets?.symbol} —{" "}
                   <span className="capitalize">{signal.strategy_type}</span> ({signal.timeframe})
                 </h1>
+                {isLimitWatch && (
+                  <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
+                    Tunggu di limit order
+                  </span>
+                )}
                 {alreadyTaken && (
                   <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
                     Sedang Di-Trade
@@ -231,6 +255,22 @@ export default function SignalDetailPage() {
                 <span>Tech: {Math.round(signal.tech_score)}</span>
                 <span>{signal.market === "crypto" ? "Sent" : "Fund"}: {Math.round(signal.context_score)}</span>
               </div>
+
+              {calBucket && calBucket.tp1_first_rate != null && (
+                <div className="rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300">
+                  Peluang TP1 historis:{" "}
+                  <strong className="font-mono text-emerald-300">
+                    {Number(calBucket.tp1_first_rate).toFixed(1)}%
+                  </strong>{" "}
+                  <span className="text-slate-400">(n={calBucket.n})</span>
+                  {calBucket.expectancy_r != null && (
+                    <span className="ml-2 font-mono text-[10px] text-slate-400">
+                      Exp: {Number(calBucket.expectancy_r) >= 0 ? "+" : ""}
+                      {Number(calBucket.expectancy_r).toFixed(2)}R
+                    </span>
+                  )}
+                </div>
+              )}
             </section>
 
             {/* Forward-Test Outcome Card */}
