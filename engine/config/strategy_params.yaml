@@ -4,7 +4,10 @@ strategy_version: "v1.1.0-dev.1"
 
 general:
   min_board_score: 65
+  min_tech_score_to_save: 60
   min_rr_tp1: 1.5
+  min_rr_tp1_net: 1.15
+  idx_min_sl_cost_multiple: 3.0
   tp_multipliers:
     tp1: 1.5
     tp2: 2.5
@@ -72,6 +75,25 @@ anti_chase:
   max_close_above_zone_atr: 0.5
   rsi_max_long: 70
   rsi_min_short: 30
+
+entry:
+  mode: "close_band"
+  band_atr: 0.5
+
+sl:
+  include_fib_invalidation: false
+
+tp:
+  dynamic_enabled: true
+  front_run_atr: 0.25
+  tp1_max_r: 2.0
+  min_gap_r: 0.5
+  tp2_fallback_r: 2.5
+  tp3_fallback_r: 4.0
+  tp3_cap_r: 5.0
+
+management:
+  after_tp1: "breakeven"
 
 stage1_filters:
   crypto:
