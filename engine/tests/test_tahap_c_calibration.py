@@ -216,3 +216,57 @@ def test_spearman_ic_edge_cases() -> None:
     assert spearman_ic([1, 2, 3], [1, 2, 3]) == 0.0  # < 5 samples
     assert spearman_ic([5, 5, 5, 5, 5], [1, 2, 3, 4, 5]) == 0.0  # constant
     assert abs(spearman_ic([1, 2, 3, 4, 5, 6], [10, 20, 30, 40, 50, 60]) - 1.0) < 1e-9
+
+
+def test_e1_ohlcv_cache_and_worker_parity(tmp_path: Path) -> None:
+    from engine.research.build_dataset import (
+        _eval_symbol_worker,
+        _resolve_workers,
+        load_candles_cache,
+        ohlcv_cache_path,
+        save_candles_cache,
+    )
+
+    candles = generate_synthetic_candles(120, 3_600_000, seed=13)
+    cpath = ohlcv_cache_path("idx", "^JKSE", "1d", 5.0, cache_dir=tmp_path)
+    assert "^" not in cpath.name
+    assert load_candles_cache(cpath) is None
+
+    save_candles_cache(cpath, candles)
+    loaded = load_candles_cache(cpath)
+    assert loaded == candles
+
+    assert 1 <= _resolve_workers(0) <= 4
+    assert _resolve_workers(3) == 3
+
+    params = load_strategy_params()
+    direct = build_dataset_rows_for_symbol(
+        market="crypto",
+        symbol="SYNUSDT",
+        strategy_type="breakout",
+        exec_candles=candles,
+        confirm_candles=candles,
+        bias_candles=candles,
+        params=params,
+        regime_candles=candles,
+        regime_tf="4h",
+        fng_by_day={},
+    )
+    sym, n_bars, _sec, worker_rows = _eval_symbol_worker(
+        {
+            "market": "crypto",
+            "symbol": "SYNUSDT",
+            "strategy_type": "breakout",
+            "exec_candles": candles,
+            "confirm_candles": candles,
+            "bias_candles": candles,
+            "params": params,
+            "regime_candles": candles,
+            "regime_tf": "4h",
+            "fng_by_day": {},
+            "progress_every": 0,
+        }
+    )
+    assert sym == "SYNUSDT"
+    assert n_bars == len(candles)
+    assert worker_rows == direct

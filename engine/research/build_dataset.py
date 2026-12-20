@@ -19,6 +19,7 @@ import csv
 import logging
 import os
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ from engine.strategies.pipeline_v11 import evaluate_strategy_v11
 
 logger = logging.getLogger(__name__)
 DEFAULT_DATASET_DIR = Path(__file__).resolve().parents[1] / "data" / "research"
+DEFAULT_CACHE_DIR = DEFAULT_DATASET_DIR / "cache"
 
 DATASET_COLUMNS = [
     "market",
@@ -208,6 +210,71 @@ async def fetch_idx_5y_candles(symbol: str, years: int = 5) -> list[Candle]:
     ]
 
 
+def ohlcv_cache_path(
+    market: str,
+    symbol: str,
+    timeframe: str,
+    years: float,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    safe_sym = symbol.replace("/", "_").replace("^", "IDX_")
+    years_tag = f"{years:g}y"
+    base = cache_dir or DEFAULT_CACHE_DIR
+    return base / f"{market}_{safe_sym}_{timeframe}_{years_tag}.csv"
+
+
+def load_candles_cache(path: Path) -> list[Candle] | None:
+    """Loads cached OHLCV candles from CSV if present and non-empty."""
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    out: list[Candle] = []
+    try:
+        with path.open("r", newline="", encoding="utf-8") as fh:
+            reader = csv.reader(fh)
+            next(reader, None)  # header
+            for row in reader:
+                if len(row) < 6:
+                    continue
+                out.append(
+                    Candle(
+                        ts_ms=int(row[0]),
+                        open=float(row[1]),
+                        high=float(row[2]),
+                        low=float(row[3]),
+                        close=float(row[4]),
+                        volume=float(row[5]),
+                    )
+                )
+    except Exception as exc:
+        logger.warning("Failed reading OHLCV cache %s: %s", path, exc)
+        return None
+    return out or None
+
+
+def save_candles_cache(path: Path, candles: list[Candle]) -> Path:
+    """Atomically writes OHLCV candles to a local CSV cache file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".csv.tmp")
+    with tmp_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["ts_ms", "open", "high", "low", "close", "volume"])
+        for c in candles:
+            writer.writerow([c.ts_ms, c.open, c.high, c.low, c.close, c.volume])
+    tmp_path.replace(path)
+    return path
+
+
+def _fetch_or_load_candles_log(
+    path: Path,
+    *,
+    use_cache: bool,
+) -> list[Candle] | None:
+    if not use_cache:
+        return None
+    return load_candles_cache(path)
+
+
 def build_dataset_rows_for_symbol(
     *,
     market: str,
@@ -222,6 +289,7 @@ def build_dataset_rows_for_symbol(
     fng_by_day: dict[str, int] | None = None,
     tick_size: float | None = None,
     start_bar: int = 45,
+    progress_every: int = 0,
 ) -> list[dict[str, Any]]:
     """
     Evaluates v1.1 in `research_mode=True` across all closed bars of a single symbol,
@@ -258,8 +326,21 @@ def build_dataset_rows_for_symbol(
     emitted_sets: set[str] = set()
     next_allowed: dict[str, int] = {}
     rows: list[dict[str, Any]] = []
+    total_bars = len(exec_candles) - 2
+    t_sym_start = time.monotonic()
 
-    for i in range(start_bar, len(exec_candles) - 2):
+    for i in range(start_bar, total_bars):
+        if progress_every > 0 and (i - start_bar) > 0 and (i - start_bar) % progress_every == 0:
+            done = i - start_bar
+            span = max(1, total_bars - start_bar)
+            elapsed = time.monotonic() - t_sym_start
+            pct = (done / span) * 100.0
+            eta = (elapsed / done) * (span - done)
+            print(
+                f"    [{symbol}] {done}/{span} bars ({pct:4.1f}%) candidates={len(rows)} "
+                f"elapsed={elapsed:.1f}s eta~{eta:.0f}s",
+                flush=True,
+            )
         t_close = exec_candles[i].ts_ms + exec_dur
         edf = edf_all.iloc[max(0, i - 299) : i + 1]
 
@@ -409,12 +490,64 @@ def _load_idx_seed_symbols(top_n: int) -> list[str]:
     return [f"{c}.JK" if not c.endswith(".JK") else c for c in codes[:top_n]]
 
 
+def _eval_symbol_worker(payload: dict[str, Any]) -> tuple[str, int, float, list[dict[str, Any]]]:
+    """Top-level picklable worker for ProcessPoolExecutor (1 symbol per task)."""
+    t0 = time.monotonic()
+    sym = str(payload["symbol"])
+    exec_c: list[Candle] = payload["exec_candles"]
+    sym_rows = build_dataset_rows_for_symbol(
+        market=payload["market"],
+        symbol=sym,
+        strategy_type=payload["strategy_type"],
+        exec_candles=exec_c,
+        confirm_candles=payload["confirm_candles"],
+        bias_candles=payload["bias_candles"],
+        params=payload["params"],
+        regime_candles=payload["regime_candles"],
+        regime_tf=payload["regime_tf"],
+        fng_by_day=payload["fng_by_day"],
+        progress_every=int(payload.get("progress_every", 0)),
+    )
+    return sym, len(exec_c), time.monotonic() - t0, sym_rows
+
+
+async def _fetch_or_download_candles(
+    *,
+    market: str,
+    symbol: str,
+    timeframe: str,
+    years: float,
+    cache_dir: Path,
+    use_cache: bool,
+) -> tuple[list[Candle], str]:
+    cpath = ohlcv_cache_path(market, symbol, timeframe, years, cache_dir=cache_dir)
+    cached = _fetch_or_load_candles_log(cpath, use_cache=use_cache)
+    if cached is not None:
+        return cached, "CACHE"
+    if market == "crypto":
+        candles = await fetch_binance_klines_paginated(symbol, timeframe, years=years)
+    else:
+        candles = await fetch_idx_5y_candles(symbol, years=int(years))
+    if use_cache and candles:
+        save_candles_cache(cpath, candles)
+    return candles, "DL"
+
+
+def _resolve_workers(requested: int) -> int:
+    if requested > 0:
+        return requested
+    return max(1, min(4, (os.cpu_count() or 2) - 1))
+
+
 async def _main_async(args: argparse.Namespace) -> None:
     load_env()
     params = load_strategy_params()
     market = args.market
     strategy = args.strategy
     out_path = Path(args.out) if args.out else (DEFAULT_DATASET_DIR / f"dataset_{market}_{strategy}.csv")
+    cache_dir = Path(args.cache_dir) if args.cache_dir else DEFAULT_CACHE_DIR
+    use_cache = not bool(args.no_cache)
+    workers = _resolve_workers(int(args.workers))
     all_rows: list[dict[str, Any]] = []
     t0 = time.monotonic()
 
@@ -453,21 +586,58 @@ async def _main_async(args: argparse.Namespace) -> None:
         else:
             symbols = _load_idx_seed_symbols(args.top_n)
 
+        print(
+            f"[E1] Membangun dataset {market.upper()} {strategy} untuk {len(symbols)} simbol "
+            f"({args.years}y) | workers={workers} | cache={'ON' if use_cache else 'OFF'}",
+            flush=True,
+        )
+
         fng_map = await fetch_historical_fng_map() if market == "crypto" else {}
         if market == "crypto":
-            regime_candles = await fetch_binance_klines_paginated("BTCUSDT", regime_tf, years=args.years)
+            regime_candles, reg_src = await _fetch_or_download_candles(
+                market="crypto",
+                symbol="BTCUSDT",
+                timeframe=regime_tf,
+                years=args.years,
+                cache_dir=cache_dir,
+                use_cache=use_cache,
+            )
+            print(f"[E1] Regime BTCUSDT {regime_tf}: {len(regime_candles)} bars [{reg_src}]", flush=True)
         else:
-            regime_candles = await fetch_idx_5y_candles("^JKSE", years=int(args.years))
+            regime_candles, reg_src = await _fetch_or_download_candles(
+                market="idx",
+                symbol="^JKSE",
+                timeframe="1d",
+                years=args.years,
+                cache_dir=cache_dir,
+                use_cache=use_cache,
+            )
+            print(f"[E1] Regime ^JKSE 1d: {len(regime_candles)} bars [{reg_src}]", flush=True)
 
-        print(f"[E1] Membangun dataset {market.upper()} {strategy} untuk {len(symbols)} simbol ({args.years}y)...", flush=True)
+        # Stage 1: Fetch & cache OHLCV sequentially per symbol (safe against rate limits)
+        payloads: list[dict[str, Any]] = []
+        t_fetch = time.monotonic()
         for idx, sym in enumerate(symbols, start=1):
             ts_sym = time.monotonic()
             if market == "crypto":
-                exec_c = await fetch_binance_klines_paginated(sym, str(tf_cfg["exec"]), years=args.years)
-                conf_c = await fetch_binance_klines_paginated(sym, str(tf_cfg["confirm"]), years=args.years)
-                bias_c = await fetch_binance_klines_paginated(sym, str(tf_cfg["bias"]), years=args.years)
+                exec_c, e_src = await _fetch_or_download_candles(
+                    market="crypto", symbol=sym, timeframe=str(tf_cfg["exec"]),
+                    years=args.years, cache_dir=cache_dir, use_cache=use_cache,
+                )
+                conf_c, c_src = await _fetch_or_download_candles(
+                    market="crypto", symbol=sym, timeframe=str(tf_cfg["confirm"]),
+                    years=args.years, cache_dir=cache_dir, use_cache=use_cache,
+                )
+                bias_c, b_src = await _fetch_or_download_candles(
+                    market="crypto", symbol=sym, timeframe=str(tf_cfg["bias"]),
+                    years=args.years, cache_dir=cache_dir, use_cache=use_cache,
+                )
+                src_tag = f"{e_src}/{c_src}/{b_src}"
             else:
-                exec_c = await fetch_idx_5y_candles(sym, years=int(args.years))
+                exec_c, e_src = await _fetch_or_download_candles(
+                    market="idx", symbol=sym, timeframe="1d",
+                    years=args.years, cache_dir=cache_dir, use_cache=use_cache,
+                )
                 df_w = resample_weekly(candles_to_df(exec_c)) if exec_c else None
                 conf_c = (
                     [Candle(int(r["ts_ms"]), float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"])) for _, r in df_w.iterrows()]
@@ -475,29 +645,65 @@ async def _main_async(args: argparse.Namespace) -> None:
                     else exec_c
                 )
                 bias_c = exec_c
+                src_tag = e_src
 
-            sym_rows = build_dataset_rows_for_symbol(
-                market=market,
-                symbol=sym,
-                strategy_type=strategy,
-                exec_candles=exec_c,
-                confirm_candles=conf_c,
-                bias_candles=bias_c,
-                params=params,
-                regime_candles=regime_candles,
-                regime_tf=regime_tf,
-                fng_by_day=fng_map,
-            )
-            all_rows.extend(sym_rows)
             print(
-                f"  [{idx}/{len(symbols)}] {sym:<12} bars={len(exec_c):>5} candidates={len(sym_rows):>4} "
-                f"(total={len(all_rows)}, {time.monotonic() - ts_sym:.1f}s)",
+                f"  [fetch {idx}/{len(symbols)}] {sym:<12} exec={len(exec_c):>5} "
+                f"conf={len(conf_c):>5} bias={len(bias_c):>5} [{src_tag}] ({time.monotonic() - ts_sym:.1f}s)",
                 flush=True,
             )
+            payloads.append(
+                {
+                    "market": market,
+                    "symbol": sym,
+                    "strategy_type": strategy,
+                    "exec_candles": exec_c,
+                    "confirm_candles": conf_c,
+                    "bias_candles": bias_c,
+                    "params": params,
+                    "regime_candles": regime_candles,
+                    "regime_tf": regime_tf,
+                    "fng_by_day": fng_map,
+                    "progress_every": 5000 if workers == 1 else 0,
+                }
+            )
+
+        print(f"[E1] Stage 1 fetch selesai dalam {time.monotonic() - t_fetch:.1f}s. Mulai evaluasi...", flush=True)
+
+        # Stage 2: Multi-core CPU evaluation per symbol
+        t_eval = time.monotonic()
+        done_count = 0
+        total_syms = len(payloads)
+        if workers <= 1 or total_syms <= 1:
+            for p in payloads:
+                sym, n_bars, sym_sec, sym_rows = _eval_symbol_worker(p)
+                done_count += 1
+                all_rows.extend(sym_rows)
+                elapsed_eval = time.monotonic() - t_eval
+                eta = (elapsed_eval / done_count) * (total_syms - done_count)
+                print(
+                    f"  [eval {done_count}/{total_syms}] {sym:<12} bars={n_bars:>5} "
+                    f"candidates={len(sym_rows):>4} (total={len(all_rows)}, {sym_sec:.1f}s, eta~{eta:.0f}s)",
+                    flush=True,
+                )
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_eval_symbol_worker, p) for p in payloads]
+                for fut in as_completed(futures):
+                    sym, n_bars, sym_sec, sym_rows = fut.result()
+                    done_count += 1
+                    all_rows.extend(sym_rows)
+                    elapsed_eval = time.monotonic() - t_eval
+                    eta = (elapsed_eval / done_count) * (total_syms - done_count)
+                    print(
+                        f"  [eval {done_count}/{total_syms}] {sym:<12} bars={n_bars:>5} "
+                        f"candidates={len(sym_rows):>4} (total={len(all_rows)}, {sym_sec:.1f}s, eta~{eta:.0f}s)",
+                        flush=True,
+                    )
 
     all_rows.sort(key=lambda r: (int(r["candle_ts_ms"]), str(r["symbol"])))
     write_dataset_csv(out_path, all_rows)
-    print(f"[E1] Selesai: {len(all_rows)} baris tersimpan di {out_path} ({time.monotonic() - t0:.1f}s)")
+    print(f"[E1] Selesai: {len(all_rows)} baris tersimpan di {out_path} ({time.monotonic() - t0:.1f}s)", flush=True)
 
 
 def main() -> None:
@@ -507,6 +713,9 @@ def main() -> None:
     p.add_argument("--symbols", default="", help="Optional comma-separated symbols (overrides --top-n)")
     p.add_argument("--top-n", type=int, default=20, help="Number of liquid symbols to include")
     p.add_argument("--years", type=float, default=2.0, help="History window in years (crypto 2-3y, idx 5y)")
+    p.add_argument("--workers", type=int, default=0, help="Worker processes (0 = auto, capped at 4)")
+    p.add_argument("--cache-dir", default="", help="Optional OHLCV local cache directory")
+    p.add_argument("--no-cache", action="store_true", help="Disable local OHLCV cache")
     p.add_argument("--out", default="", help="Optional output CSV path")
     p.add_argument("--synthetic", action="store_true", help="Offline synthetic smoke mode")
     args = p.parse_args()
