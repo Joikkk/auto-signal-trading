@@ -64,9 +64,15 @@ export interface SignalRow {
   expires_at: string;
   rule_breakdown: {
     strategy_version?: string;
+    pipeline?: string;
     method_scores?: { technical: number; context: number; combined: number };
     technical_sub_scores?: Record<string, number>;
     context_sub_scores?: Record<string, number | string | null>;
+    plan?: {
+      entry_style?: string;
+      headroom_r?: number | null;
+      rr_net?: number | null;
+    };
     checks?: RuleCheck[];
   };
   chart_overlays: {
@@ -78,6 +84,18 @@ export interface SignalRow {
   is_next_day_plan: boolean;
   created_at: string;
   assets?: AssetRow | null;
+}
+
+export interface ScoreCalibrationRow {
+  market: Market;
+  strategy_type: StrategyType;
+  strategy_version: string;
+  score_low: number;
+  score_high: number;
+  n: number;
+  tp1_first_rate: number | null;
+  expectancy_r: number | null;
+  computed_at: string;
 }
 
 export interface ActiveTradeRow {

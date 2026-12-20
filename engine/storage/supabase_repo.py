@@ -740,3 +740,28 @@ class SupabaseRepo:
             on_conflict="market,strategy_type,strategy_version",
         ).execute()
 
+    def upsert_score_calibration(self, rows: list[dict[str, Any]]) -> int:
+        """E4: Upsert empirical score_calibration bucket rows."""
+        if not self.client or not rows:
+            return 0
+        payload = [
+            {
+                "market": str(r["market"]),
+                "strategy_type": str(r["strategy_type"]),
+                "strategy_version": str(r["strategy_version"]),
+                "score_low": float(r["score_low"]),
+                "score_high": float(r["score_high"]),
+                "n": int(r["n"]),
+                "tp1_first_rate": round(float(r["tp1_first_rate"]), 2) if r.get("tp1_first_rate") is not None else None,
+                "expectancy_r": round(float(r["expectancy_r"]), 4) if r.get("expectancy_r") is not None else None,
+                "computed_at": str(r.get("computed_at") or datetime.now(timezone.utc).isoformat()),
+            }
+            for r in rows
+        ]
+        self.client.table("score_calibration").upsert(
+            payload,
+            on_conflict="market,strategy_type,strategy_version,score_low",
+        ).execute()
+        return len(payload)
+
+

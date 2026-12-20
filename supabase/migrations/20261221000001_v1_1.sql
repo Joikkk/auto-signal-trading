@@ -84,3 +84,23 @@ create policy "strategy_controls_admin_write"
   on public.strategy_controls for all to authenticated
   using (public.is_admin())
   with check (public.is_admin());
+
+-- E4: empirical score-to-probability calibration table (read authenticated, write engine/service_role only)
+create table if not exists public.score_calibration (
+  market text not null,
+  strategy_type text not null,
+  strategy_version text not null,
+  score_low numeric not null,
+  score_high numeric not null,
+  n int not null,
+  tp1_first_rate numeric,
+  expectancy_r numeric,
+  computed_at timestamptz not null default now(),
+  primary key (market, strategy_type, strategy_version, score_low)
+);
+
+alter table public.score_calibration enable row level security;
+drop policy if exists "score_calibration_read" on public.score_calibration;
+create policy "score_calibration_read"
+  on public.score_calibration for select to authenticated using (true);
+
