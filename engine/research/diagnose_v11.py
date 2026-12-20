@@ -23,7 +23,7 @@ from engine.indicators.structure import (
     get_role_pivots,
 )
 from engine.indicators.ta_core import add_core_indicators, candles_to_df
-from engine.indicators.zones import build_confluence_zone
+from engine.indicators.zones import build_confluence_zones
 from engine.providers.base import Candle
 from engine.strategies.targets import build_trade_plan_v11
 from engine.strategies.triggers import detect_breakout_setup, evaluate_trigger_t1_t3
@@ -167,16 +167,32 @@ async def _run(args: argparse.Namespace) -> None:
                     else:
                         rejects["fib:extreme_unconfirmed"] += 1
 
-                    cz = build_confluence_zone(direction=direction, atr_setup=atr_setup, impulse_extreme=imp.extreme_price, order_block=ob, fib=fib_obj, setup_sr_zones=setup_sr, overlap_tol_atr=float(zone_cfg.get("overlap_tol_atr", 0.1)), min_confluence=int(zone_cfg.get("min_confluence", 2)), max_width_atr=float(zone_cfg.get("max_width_atr", 1.0)))
-                    if cz is None:
+                    cz_list = build_confluence_zones(direction=direction, atr_setup=atr_setup, impulse_extreme=imp.extreme_price, order_block=ob, fib=fib_obj, setup_sr_zones=setup_sr, overlap_tol_atr=float(zone_cfg.get("overlap_tol_atr", 0.1)), min_confluence=int(zone_cfg.get("min_confluence", 2)), max_width_atr=float(zone_cfg.get("max_width_atr", 1.0)))
+                    if not cz_list:
                         continue
                     counts["6_confluence_ok"] += 1
+                    cz = cz_list[0]
                     zl, zh = cz.low, cz.high
                     anchor = None
 
-                trig = evaluate_trigger_t1_t3(edf, direction=direction, zone_low=zl, zone_high=zh, params=params, fib=fib_obj, require_retrace_depth=(fib_obj is not None))
-                if not trig.passed:
-                    rejects[f"trig:{trig.reject_reason}"] += 1
+                if strategy == "breakout":
+                    trig = evaluate_trigger_t1_t3(edf, direction=direction, zone_low=zl, zone_high=zh, params=params, fib=None, require_retrace_depth=False)
+                else:
+                    trig = None
+                    first_reject = None
+                    for cand_cz in cz_list:
+                        cand_trig = evaluate_trigger_t1_t3(edf, direction=direction, zone_low=cand_cz.low, zone_high=cand_cz.high, params=params, fib=fib_obj, require_retrace_depth=(fib_obj is not None))
+                        if cand_trig.passed:
+                            cz = cand_cz
+                            zl, zh = cand_cz.low, cand_cz.high
+                            trig = cand_trig
+                            break
+                        if first_reject is None:
+                            first_reject = cand_trig
+                    if trig is None:
+                        trig = first_reject
+                if not trig or not trig.passed:
+                    rejects[f"trig:{trig.reject_reason if trig else 'none'}"] += 1
                     continue
                 counts["7_trigger_ok"] += 1
 

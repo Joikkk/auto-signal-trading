@@ -48,7 +48,7 @@ def _overlaps(a: _ZoneComp, b: _ZoneComp, tol: float) -> bool:
     return max(a.low, b.low) <= min(a.high, b.high) + tol + 1e-12
 
 
-def build_confluence_zone(
+def build_confluence_zones(
     *,
     direction: str,
     atr_setup: float,
@@ -59,16 +59,15 @@ def build_confluence_zone(
     overlap_tol_atr: float = 0.1,
     min_confluence: int = 2,
     max_width_atr: float = 1.0,
-) -> ConfluenceZone | None:
+) -> list[ConfluenceZone]:
     """
-    S7: Combines fresh OB (S4), Fib golden zone (S5), and Setup TF S&R (S6) into a
-    deterministic active confluence zone. Rejects if confluence_count < min_confluence
-    or resulting zone width > max_width_atr * atr_setup.
+    S7: Combines fresh OB (S4), Fib golden zone (S5), and Setup TF S&R (S6) into all
+    valid deterministic confluence zones meeting `min_confluence` and `max_width_atr`.
     """
     if atr_setup <= 0:
-        return None
+        return []
     if fib is not None and fib.invalidated:
-        return None
+        return []
 
     tol = overlap_tol_atr * atr_setup
     ob_comps: list[_ZoneComp] = []
@@ -124,7 +123,7 @@ def build_confluence_zone(
                     candidates.append([o, f, s])
 
     if not candidates:
-        return None
+        return []
 
     def _compute_bounds(grp: list[_ZoneComp]) -> tuple[float, float]:
         if len(grp) == 1:
@@ -168,11 +167,17 @@ def build_confluence_zone(
         )
 
     if not valid_zones:
-        return None
+        return []
 
     # Prefer highest confluence_count, then fresh OB, then highest S&R touches, then tighter zone
     valid_zones.sort(
         key=lambda z: (z.confluence_count, int(z.has_fresh_ob), z.sr_touches, -z.width_atr),
         reverse=True,
     )
-    return valid_zones[0]
+    return valid_zones
+
+
+def build_confluence_zone(**kwargs) -> ConfluenceZone | None:
+    """Returns the single highest-ranked valid confluence zone, or None."""
+    zones = build_confluence_zones(**kwargs)
+    return zones[0] if zones else None

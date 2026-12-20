@@ -18,7 +18,7 @@ from engine.indicators.structure import (
     get_role_pivots,
 )
 from engine.indicators.ta_core import add_core_indicators, linear_slope
-from engine.indicators.zones import build_confluence_zone
+from engine.indicators.zones import build_confluence_zones
 from engine.strategies.multi_strategy import SignalDraft, apply_context
 from engine.strategies.scorer_v11 import (
     compute_technical_score_v11,
@@ -252,7 +252,7 @@ def evaluate_strategy_v11(
             if fib_obj is not None and fib_obj.invalidated:
                 continue
 
-            cz = build_confluence_zone(
+            cz_list = build_confluence_zones(
                 direction=direction,
                 atr_setup=atr_setup,
                 impulse_extreme=imp.extreme_price,
@@ -263,7 +263,27 @@ def evaluate_strategy_v11(
                 min_confluence=int(zone_cfg.get("min_confluence", 2)),
                 max_width_atr=float(zone_cfg.get("max_width_atr", 1.0)),
             )
-            if cz is None:
+            if not cz_list:
+                continue
+
+            # --- Lapis 3 (T1–T3): Pick highest-ranked valid confluence zone that triggers ---
+            cz = None
+            trig = None
+            for cand_cz in cz_list:
+                cand_trig = evaluate_trigger_t1_t3(
+                    edf,
+                    direction=direction,
+                    zone_low=cand_cz.low,
+                    zone_high=cand_cz.high,
+                    params=params,
+                    fib=fib_obj,
+                    require_retrace_depth=(fib_obj is not None),
+                )
+                if cand_trig.passed:
+                    cz = cand_cz
+                    trig = cand_trig
+                    break
+            if cz is None or trig is None:
                 continue
 
             zone_low, zone_high = cz.low, cz.high
@@ -292,19 +312,6 @@ def evaluate_strategy_v11(
                 overlays["order_block"] = ob.to_overlay_dict()
             if fib_obj:
                 overlays["fib_levels"] = fib_obj.to_overlay_dict()
-
-            # --- Lapis 3 (T1–T3): Exec Trigger & Anti-Chase ---
-            trig = evaluate_trigger_t1_t3(
-                edf,
-                direction=direction,
-                zone_low=zone_low,
-                zone_high=zone_high,
-                params=params,
-                fib=fib_obj,
-                require_retrace_depth=(fib_obj is not None),
-            )
-            if not trig.passed:
-                continue
 
         # --- T4: Setup set ID freshness dedupe ---
         set_id = make_setup_set_id(symbol, strategy_type, direction, event_ts_ms, zone_low, zone_high)
