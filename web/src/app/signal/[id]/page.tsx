@@ -12,9 +12,23 @@ import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { IdxFundamentalRow, SignalRow } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
+interface SignalPerfDetail {
+  outcome: string;
+  fill_price: number | null;
+  filled_at: string | null;
+  tp1_hit_at: string | null;
+  tp2_hit_at: string | null;
+  tp3_hit_at: string | null;
+  exit_at: string | null;
+  highest_r_reached: number | null;
+  realized_r: number | null;
+  resolved_at: string | null;
+}
+
 export default function SignalDetailPage() {
   const params = useParams<{ id: string }>();
   const [signal, setSignal] = useState<SignalRow | null>(null);
+  const [perf, setPerf] = useState<SignalPerfDetail | null>(null);
   const [fundamental, setFundamental] = useState<IdxFundamentalRow | null>(null);
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [showTradeModal, setShowTradeModal] = useState(false);
@@ -29,16 +43,22 @@ export default function SignalDetailPage() {
 
     const load = async () => {
       setLoading(true);
-      const [{ data }, runningIds] = await Promise.all([
+      const [{ data }, { data: perfData }, runningIds] = await Promise.all([
         supabase
           .from("signals")
           .select("*, assets(*)")
           .eq("id", params.id)
           .single(),
+        supabase
+          .from("signal_performance")
+          .select("outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, realized_r, resolved_at")
+          .eq("signal_id", params.id)
+          .maybeSingle(),
         fetchRunningAssetIds(supabase),
       ]);
       const row = (data as SignalRow) ?? null;
       setSignal(row);
+      setPerf((perfData as SignalPerfDetail) ?? null);
       if (row) setAlreadyTaken(runningIds.has(row.asset_id));
       if (row?.assets?.last_price) setLivePrice(Number(row.assets.last_price));
 
@@ -212,6 +232,60 @@ export default function SignalDetailPage() {
                 <span>{signal.market === "crypto" ? "Sent" : "Fund"}: {Math.round(signal.context_score)}</span>
               </div>
             </section>
+
+            {/* Forward-Test Outcome Card */}
+            {perf && perf.outcome !== "PENDING" && (
+              <section className="space-y-2 rounded-xl border border-slate-800 bg-[#121826] p-4">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-100">Hasil Forward-Test</span>
+                  <span
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                      perf.outcome === "TP3"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : perf.outcome === "TP1_BE" || perf.outcome === "TP2_BE"
+                        ? "bg-amber-500/20 text-amber-300"
+                        : perf.outcome === "SL"
+                        ? "bg-rose-500/20 text-rose-300"
+                        : "bg-slate-800 text-slate-300"
+                    }`}
+                  >
+                    {perf.outcome}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div className="rounded bg-slate-900/70 p-2">
+                    <div className="text-slate-500">Fill Masuk</div>
+                    <div className="text-sky-300">{perf.fill_price ?? "—"}</div>
+                  </div>
+                  <div className="rounded bg-slate-900/70 p-2">
+                    <div className="text-slate-500">Realized R</div>
+                    <div className={Number(perf.realized_r ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                      {perf.realized_r != null
+                        ? `${Number(perf.realized_r) >= 0 ? "+" : ""}${Number(perf.realized_r).toFixed(2)}R`
+                        : "Berjalan"}
+                    </div>
+                  </div>
+                  <div className="rounded bg-slate-900/70 p-2">
+                    <div className="text-slate-500">Peak R</div>
+                    <div className="text-emerald-300">
+                      {perf.highest_r_reached != null ? `+${Number(perf.highest_r_reached).toFixed(2)}R` : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded bg-slate-900/70 p-2">
+                    <div className="text-slate-500">Milestone</div>
+                    <div className="text-slate-200">
+                      {perf.tp3_hit_at
+                        ? "TP1 • TP2 • TP3"
+                        : perf.tp2_hit_at
+                        ? "TP1 • TP2"
+                        : perf.tp1_hit_at
+                        ? "TP1 (BEP)"
+                        : "Belum TP1"}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
 
             {/* Transparent Rule Breakdown */}
             <section className="rounded-xl border border-slate-800 bg-[#121826] p-4">
