@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, ExternalLink, LineChart, X, XCircle } from "lucide-react";
+import { CheckCircle2, Download, ExternalLink, LineChart, X, XCircle } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
@@ -174,6 +174,88 @@ export default function PerformancePage() {
     });
   }, [stats.resolved, outcomeFilter]);
 
+  const handleExportCsv = () => {
+    if (visibleResolved.length === 0) return;
+    const esc = (v: unknown): string => {
+      if (v === null || v === undefined) return "";
+      const str = String(v);
+      return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+    const headers = [
+      "symbol",
+      "market",
+      "strategy_type",
+      "direction",
+      "timeframe",
+      "strategy_version",
+      "confidence_score",
+      "tech_score",
+      "context_score",
+      "entry_min",
+      "entry_max",
+      "stop_loss",
+      "tp1",
+      "tp2",
+      "tp3",
+      "initial_rr",
+      "outcome",
+      "fill_price",
+      "highest_r_reached",
+      "gross_r",
+      "fees_r",
+      "realized_r",
+      "filled_at",
+      "exit_at",
+      "created_at",
+    ];
+    const lines = [headers.join(",")];
+    for (const r of visibleResolved) {
+      const s = r.signals;
+      if (!s) continue;
+      lines.push(
+        [
+          s.assets?.symbol ?? s.assets?.base_code ?? "",
+          s.market,
+          s.strategy_type,
+          s.direction,
+          s.timeframe,
+          s.strategy_version,
+          s.confidence_score,
+          s.tech_score,
+          s.context_score,
+          s.entry_min,
+          s.entry_max,
+          s.stop_loss,
+          s.tp1,
+          s.tp2,
+          s.tp3,
+          s.initial_rr,
+          r.outcome,
+          r.fill_price,
+          r.highest_r_reached,
+          r.gross_r,
+          r.fees_r,
+          r.realized_r,
+          r.filled_at,
+          r.exit_at ?? r.resolved_at,
+          s.created_at,
+        ]
+          .map(esc)
+          .join(",")
+      );
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const dateTag = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `auto-signal-performance-${marketFilter}-${outcomeFilter}-${dateTag}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="min-h-dvh">
       <TopBar />
@@ -302,31 +384,41 @@ export default function PerformancePage() {
                   </p>
                 </div>
 
-                <div
-                  className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 sm:inline-flex"
-                  role="tablist"
-                  aria-label="Filter Hasil Sinyal"
-                >
-                  {[
-                    { id: "all", label: `Semua (${stats.filled})` },
-                    { id: "sl", label: `SL (${stats.slCount})` },
-                    { id: "tp", label: `TP/BEP (${stats.tpCount})` },
-                  ].map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={outcomeFilter === tab.id}
-                      onClick={() => setOutcomeFilter(tab.id as "all" | "sl" | "tp")}
-                      className={`min-h-[44px] rounded-md px-2.5 py-1.5 text-[11px] font-medium transition md:min-h-0 md:py-1 ${
-                        outcomeFilter === tab.id
-                          ? "bg-emerald-500/20 text-emerald-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <div
+                    className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 sm:inline-flex"
+                    role="tablist"
+                    aria-label="Filter Hasil Sinyal"
+                  >
+                    {[
+                      { id: "all", label: `Semua (${stats.filled})` },
+                      { id: "sl", label: `SL (${stats.slCount})` },
+                      { id: "tp", label: `TP/BEP (${stats.tpCount})` },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={outcomeFilter === tab.id}
+                        onClick={() => setOutcomeFilter(tab.id as "all" | "sl" | "tp")}
+                        className={`min-h-[44px] rounded-md px-2.5 py-1.5 text-[11px] font-medium transition md:min-h-0 md:py-1 ${
+                          outcomeFilter === tab.id
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    disabled={visibleResolved.length === 0}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-emerald-500/40 hover:text-emerald-300 active:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 md:min-h-0"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+                  </button>
                 </div>
               </div>
 
