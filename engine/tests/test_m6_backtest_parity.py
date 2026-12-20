@@ -66,7 +66,7 @@ def test_m6_apply_flag_overrides_does_not_mutate_original() -> None:
     assert overridden["ob"]["require_fresh"] is False
     assert overridden["trigger"]["type"] == "engulfing"
     assert overridden["tp"]["front_run_atr"] == 0.3
-    assert "zone" not in params  # original untouched
+    assert params["zone"]["min_confluence"] == 2  # original untouched
 
 
 def test_m6_backtester_draft_parity_with_live_runner() -> None:

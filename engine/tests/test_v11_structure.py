@@ -207,3 +207,55 @@ def test_s5_fibonacci_golden_zone_and_invalidation():
     df_inv.loc[9, "close"] = 120.0
     fib_inv = compute_fib_retracement(df_inv, imp_conf)
     assert fib_inv is not None and fib_inv.invalidated is True
+
+
+def test_s7_confluence_zone_gate_and_width():
+    from engine.indicators.fibonacci import FibRetracement
+    from engine.indicators.order_blocks import OrderBlock
+    from engine.indicators.sr_detector import SRZone
+    from engine.indicators.zones import build_confluence_zone
+
+    fib = FibRetracement("LONG", origin=100.0, extreme=200.0, golden_low=138.2, golden_high=150.0, invalidation_level=121.4, invalidated=False)
+    ob_far = OrderBlock("LONG", 2, 1000, low=102.0, high=108.0, is_fresh=True, is_mitigated=False)
+    sr_near = SRZone(low=140.0, high=148.0, kind="SUPPORT", touches=3, last_touch_idx=5, is_major=True)
+
+    # Only Fib (no overlap with ob_far, no SR) -> confluence=1 rejected when min_confluence=2
+    assert build_confluence_zone(
+        direction="LONG",
+        atr_setup=12.0,
+        impulse_extreme=200.0,
+        order_block=ob_far,
+        fib=fib,
+        setup_sr_zones=[],
+        min_confluence=2,
+    ) is None
+
+    # Same with min_confluence=1 -> accepted (width 11.8 / 12.0 <= 1.0 ATR)
+    z1 = build_confluence_zone(
+        direction="LONG",
+        atr_setup=12.0,
+        impulse_extreme=200.0,
+        order_block=ob_far,
+        fib=fib,
+        setup_sr_zones=[],
+        min_confluence=1,
+    )
+    assert z1 is not None and z1.confluence_count == 1
+
+    # Fib + overlapping OB + overlapping SR -> confluence=3, intersection <= 1 ATR
+    ob_overlap = OrderBlock("LONG", 2, 1000, low=139.0, high=146.0, is_fresh=True, is_mitigated=False)
+    z3 = build_confluence_zone(
+        direction="LONG",
+        atr_setup=10.0,
+        impulse_extreme=200.0,
+        order_block=ob_overlap,
+        fib=fib,
+        setup_sr_zones=[sr_near],
+        min_confluence=2,
+        max_width_atr=1.0,
+    )
+    assert z3 is not None
+    assert z3.confluence_count == 3
+    assert set(z3.components) == {"ob", "fib", "sr"}
+    assert z3.low == 140.0 and z3.high == 146.0
+    assert z3.width_atr <= 1.0
