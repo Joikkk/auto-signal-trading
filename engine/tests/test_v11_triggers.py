@@ -98,3 +98,39 @@ def test_t2_anti_chase_rejects_shallow_fib_01():
     id2 = make_setup_set_id("BTCUSDT", "intraday", "LONG", 1700000000000, 140.0, 148.0)
     id3 = make_setup_set_id("BTCUSDT", "intraday", "SHORT", 1700000000000, 140.0, 148.0)
     assert id1 == id2 and id1 != id3
+
+
+def test_t5_breakout_retest_expiry_and_invalidation():
+    from engine.strategies.triggers import detect_breakout_setup
+
+    params = {
+        "strategies": {
+            "breakout": {
+                "entry_mode": "retest",
+                "retest_max_setup_bars": 5,
+                "min_body_range_ratio": 0.60,
+                "min_volume_ratio": 1.8,
+            }
+        }
+    }
+    # 21 flat bars (high=100), bar 21 breaks out strongly (open=99, close=108, high=109, low=99, vol=2.5)
+    base_rows = [(1000 + i * 3600_000, 96.0, 100.0, 95.0, 97.0, 1000.0, 4.0, 1.0) for i in range(21)]
+    break_bar = (1000 + 21 * 3600_000, 99.0, 109.0, 99.0, 108.0, 2500.0, 4.0, 2.5)
+
+    # 3 bars after breakout holding above 100 -> valid retest setup (age=3 <= 5)
+    hold_3 = [(1000 + (22 + i) * 3600_000, 106.0, 107.0, 100.5, 103.0, 900.0, 4.0, 0.9) for i in range(3)]
+    df_ok = pd.DataFrame(base_rows + [break_bar] + hold_3, columns=["ts_ms", "open", "high", "low", "close", "volume", "atr_14", "vol_ratio"])
+    setup = detect_breakout_setup(df_ok, direction="LONG", setup_sr_zones=[], params=params)
+    assert setup is not None
+    assert setup.broken_level == 100.0
+    assert abs(setup.zone_low - 99.0) < 1e-6 and abs(setup.zone_high - 101.0) < 1e-6
+
+    # 6 bars after breakout -> expired (age=6 > 5) -> rejected
+    hold_6 = [(1000 + (22 + i) * 3600_000, 106.0, 107.0, 100.5, 103.0, 900.0, 4.0, 0.9) for i in range(6)]
+    df_exp = pd.DataFrame(base_rows + [break_bar] + hold_6, columns=["ts_ms", "open", "high", "low", "close", "volume", "atr_14", "vol_ratio"])
+    assert detect_breakout_setup(df_exp, direction="LONG", setup_sr_zones=[], params=params) is None
+
+    # Close back below broken_level - 0.25*ATR (99.0) -> invalidated
+    df_inv = df_ok.copy()
+    df_inv.loc[23, "close"] = 98.0
+    assert detect_breakout_setup(df_inv, direction="LONG", setup_sr_zones=[], params=params) is None

@@ -190,3 +190,115 @@ def evaluate_trigger_t1_t3(
         retrace_depth=round(r_depth, 4) if r_depth is not None else None,
         reject_reason=None,
     )
+
+
+def detect_breakout_setup(
+    setup_df: pd.DataFrame,
+    *,
+    direction: str,
+    setup_sr_zones: list[SRZone],
+    params: dict[str, Any],
+) -> BreakoutSetup | None:
+    """
+    T5: Detects a valid Setup-TF breakout (breaking an S&R zone with touches >= 2 OR 20-bar high/low
+    with strong body/range and volume).
+    - In `entry_mode == 'retest'` (default): looks back up to `retest_max_setup_bars` bars, builds
+      the retest zone [broken_level ± 0.25 * ATR_setup], and invalidates if any subsequent Setup
+      close falls back beyond the retest zone.
+    - In `entry_mode == 'close'`: requires the breakout on the latest Setup bar.
+    """
+    n = len(setup_df)
+    if n < 22 or "atr_14" not in setup_df.columns:
+        return None
+
+    b_cfg = params.get("strategies", {}).get("breakout", {})
+    entry_mode = str(b_cfg.get("entry_mode", "retest"))
+    max_bars = int(b_cfg.get("retest_max_setup_bars", 5))
+    min_body_ratio = float(b_cfg.get("min_body_range_ratio", 0.60))
+    min_vol_ratio = float(b_cfg.get("min_volume_ratio", 1.8))
+
+    opens = setup_df["open"].to_numpy()
+    highs = setup_df["high"].to_numpy()
+    lows = setup_df["low"].to_numpy()
+    closes = setup_df["close"].to_numpy()
+    ts = setup_df["ts_ms"].to_numpy()
+    atrs = setup_df["atr_14"].to_numpy()
+    vols = setup_df["vol_ratio"].to_numpy() if "vol_ratio" in setup_df.columns else None
+
+    # Candidate break bars: latest bar only for 'close', or [n - 1 - max_bars .. n - 1] for 'retest'
+    # Note: age = (n - 1) - b; valid if age <= max_bars (for retest, b <= n - 1)
+    start_b = (n - 1) if entry_mode == "close" else max(20, n - 1 - max_bars)
+    opp_kind = "RESISTANCE" if direction == "LONG" else "SUPPORT"
+    qualifying_zones = [z for z in setup_sr_zones if z.kind == opp_kind and z.touches >= 2]
+
+    for b in range(n - 1, start_b - 1, -1):
+        atr_b = float(atrs[b]) if pd.notna(atrs[b]) else 0.0
+        if atr_b <= 0:
+            continue
+        body = abs(float(closes[b]) - float(opens[b]))
+        rng = max(float(highs[b]) - float(lows[b]), 1e-12)
+        body_ratio = body / rng
+        vol_ratio = float(vols[b]) if vols is not None and pd.notna(vols[b]) else 0.0
+        if body_ratio < min_body_ratio or vol_ratio < min_vol_ratio:
+            continue
+
+        c_b = float(closes[b])
+        c_prev = float(closes[b - 1])
+        prior_20_high = float(highs[b - 20 : b].max())
+        prior_20_low = float(lows[b - 20 : b].min())
+
+        broken_level: float | None = None
+        sr_touches = 0
+
+        if direction == "LONG":
+            # Prefer S&R zone break with touches >= 2; fallback to 20-bar high break
+            for z in qualifying_zones:
+                if c_b > z.high and c_prev <= z.high:
+                    broken_level = z.high
+                    sr_touches = z.touches
+                    break
+            if broken_level is None and c_b > prior_20_high and c_prev <= prior_20_high:
+                broken_level = prior_20_high
+                sr_touches = 1
+        else:
+            for z in qualifying_zones:
+                if c_b < z.low and c_prev >= z.low:
+                    broken_level = z.low
+                    sr_touches = z.touches
+                    break
+            if broken_level is None and c_b < prior_20_low and c_prev >= prior_20_low:
+                broken_level = prior_20_low
+                sr_touches = 1
+
+        if broken_level is None:
+            continue
+
+        zone_low = broken_level - 0.25 * atr_b
+        zone_high = broken_level + 0.25 * atr_b
+
+        # Invalidation check for subsequent Setup bars closing back inside broken range
+        invalidated = False
+        for j in range(b + 1, n):
+            if direction == "LONG" and float(closes[j]) < zone_low:
+                invalidated = True
+                break
+            if direction == "SHORT" and float(closes[j]) > zone_high:
+                invalidated = True
+                break
+        if invalidated:
+            continue
+
+        return BreakoutSetup(
+            direction=direction,
+            break_idx=b,
+            break_ts_ms=int(ts[b]),
+            broken_level=broken_level,
+            zone_low=zone_low,
+            zone_high=zone_high,
+            sr_touches=sr_touches,
+            bos_body_ratio=round(body_ratio, 4),
+            bos_vol_ratio=round(vol_ratio, 4),
+            entry_mode=entry_mode,
+        )
+
+    return None

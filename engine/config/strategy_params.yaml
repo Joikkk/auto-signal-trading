@@ -131,6 +131,8 @@ strategies:
     combined_weights: { crypto: [0.80, 0.20], idx: [0.80, 0.20] }
 
   breakout:
+    entry_mode: "retest"
+    retest_max_setup_bars: 5
     crypto_tf: { exec: "1h", confirm: "4h", bias: "1d" }
     idx_tf: { exec: "1d", confirm: "1w", bias: "1d_ema50_200", delayed_beta: false }
     sl_pct_min: 1.0
