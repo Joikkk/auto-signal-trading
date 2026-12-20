@@ -3,11 +3,13 @@
 -- Safe & idempotent: adds new columns/tables without modifying legacy migrations.
 -- ============================================================================
 
--- M1 & M3: candle-based forward test tracking, R_plan, and MAE
+-- M1, M3, D1: candle-based forward test tracking, R_plan, MAE, and benchmark alpha
 alter table public.signal_performance
   add column if not exists last_eval_candle_ts timestamptz,
   add column if not exists r_plan numeric,
-  add column if not exists lowest_r_reached numeric default 0;
+  add column if not exists lowest_r_reached numeric default 0,
+  add column if not exists benchmark_return_pct numeric,
+  add column if not exists alpha_pct numeric;
 
 -- M5: random entry baseline metrics (read authenticated, write engine/service_role only)
 create table if not exists public.research_baselines (
@@ -60,3 +62,25 @@ begin
   return new;
 end;
 $$;
+
+-- D2: per-(market, strategy_type, direction) kill switch controlled by engine + admin unpause
+create table if not exists public.strategy_controls (
+  market text not null check (market in ('crypto', 'idx')),
+  strategy_type text not null check (strategy_type in ('scalping', 'intraday', 'breakout', 'swing')),
+  direction text not null check (direction in ('LONG', 'SHORT')),
+  is_paused boolean not null default false,
+  paused_reason text,
+  paused_at timestamptz,
+  updated_at timestamptz not null default now(),
+  primary key (market, strategy_type, direction)
+);
+
+alter table public.strategy_controls enable row level security;
+drop policy if exists "strategy_controls_read" on public.strategy_controls;
+create policy "strategy_controls_read"
+  on public.strategy_controls for select to authenticated using (true);
+drop policy if exists "strategy_controls_admin_write" on public.strategy_controls;
+create policy "strategy_controls_admin_write"
+  on public.strategy_controls for all to authenticated
+  using (public.is_admin())
+  with check (public.is_admin());

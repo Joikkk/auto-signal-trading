@@ -60,7 +60,11 @@ async def _publish_drafts(
 ) -> int:
     published = 0
     now = datetime.now(timezone.utc)
+    ks_enabled = bool(params.get("kill_switch", {}).get("enabled", True))
     for draft in drafts:
+        if ks_enabled and repo.is_strategy_paused(draft.market, draft.strategy_type, draft.direction):
+            logger.info("Kill switch paused [%s %s %s] — signal skipped", draft.market, draft.strategy_type, draft.direction)
+            continue
         strat_cfg = params["strategies"][draft.strategy_type]
         cd_min = int(strat_cfg.get("cooldown_minutes", 120))
         if repo.has_active_or_cooldown_signal(

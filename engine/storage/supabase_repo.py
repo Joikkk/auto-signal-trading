@@ -125,6 +125,44 @@ class SupabaseRepo:
             counts[d] = counts.get(d, 0) + 1
         return counts
 
+    def is_strategy_paused(self, market: str, strategy_type: str, direction: str) -> bool:
+        """D2: Checks strategy_controls kill-switch state before publishing a signal."""
+        if not self.client:
+            return False
+        try:
+            resp = (
+                self.client.table("strategy_controls")
+                .select("is_paused")
+                .eq("market", market)
+                .eq("strategy_type", strategy_type)
+                .eq("direction", direction)
+                .limit(1)
+                .execute()
+            )
+            return bool(resp.data and resp.data[0].get("is_paused"))
+        except Exception:
+            return False
+
+    def set_strategy_paused(
+        self, market: str, strategy_type: str, direction: str, is_paused: bool, reason: str | None = None
+    ) -> None:
+        """D2: Updates strategy_controls kill-switch row."""
+        if not self.client:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.client.table("strategy_controls").upsert(
+            {
+                "market": market,
+                "strategy_type": strategy_type,
+                "direction": direction,
+                "is_paused": is_paused,
+                "paused_reason": reason if is_paused else None,
+                "paused_at": now_iso if is_paused else None,
+                "updated_at": now_iso,
+            },
+            on_conflict="market,strategy_type,direction",
+        ).execute()
+
     def fetch_assets_map(self, market: str) -> dict[str, dict[str, Any]]:
         if not self.client:
             return {}
