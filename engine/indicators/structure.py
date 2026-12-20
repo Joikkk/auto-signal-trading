@@ -86,3 +86,71 @@ def bias_gate_passes(direction: str, bias_trend: str) -> bool:
     if direction == "SHORT" and bias_trend == "UP":
         return False
     return True
+
+
+def detect_bos_choch(
+    df: pd.DataFrame,
+    direction: str,
+    window_n: int = 5,
+    max_event_age_bars: int = 30,
+    allow_choch: bool = True,
+) -> StructureEvent | None:
+    """
+    S2: Detects the most recent close-only BOS or ChoCH on Setup TF within the last
+    `max_event_age_bars` bars, using strictly confirmed pivots (index + window_n <= bar_idx).
+    """
+    n = len(df)
+    if n < 2 * window_n + 2:
+        return None
+
+    all_pivots = detect_confirmed_pivots(df, window_n=window_n)
+    if not all_pivots:
+        return None
+
+    closes = df["close"].to_numpy()
+    ts = df["ts_ms"].to_numpy()
+    start_b = max(1, n - max_event_age_bars)
+    latest_event: StructureEvent | None = None
+
+    for b in range(start_b, n):
+        confirmed = [p for p in all_pivots if p.index + window_n <= b]
+        if not confirmed:
+            continue
+        trend_at_b = structural_trend_from_pivots(confirmed)
+
+        if direction == "LONG":
+            highs = [p for p in confirmed if p.kind == "HIGH"]
+            if not highs:
+                continue
+            target = highs[-1]
+            if float(closes[b]) > target.price and float(closes[b - 1]) <= target.price:
+                etype = "CHOCH" if trend_at_b == "DOWN" else "BOS"
+                if etype == "CHOCH" and not allow_choch:
+                    continue
+                latest_event = StructureEvent(
+                    event_type=etype,
+                    direction="LONG",
+                    break_idx=b,
+                    break_ts_ms=int(ts[b]),
+                    broken_level=target.price,
+                    broken_pivot_idx=target.index,
+                )
+        else:
+            lows = [p for p in confirmed if p.kind == "LOW"]
+            if not lows:
+                continue
+            target = lows[-1]
+            if float(closes[b]) < target.price and float(closes[b - 1]) >= target.price:
+                etype = "CHOCH" if trend_at_b == "UP" else "BOS"
+                if etype == "CHOCH" and not allow_choch:
+                    continue
+                latest_event = StructureEvent(
+                    event_type=etype,
+                    direction="SHORT",
+                    break_idx=b,
+                    break_ts_ms=int(ts[b]),
+                    broken_level=target.price,
+                    broken_pivot_idx=target.index,
+                )
+
+    return latest_event
