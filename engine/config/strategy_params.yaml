@@ -66,16 +66,16 @@ zone:
 
 trigger:
   type: "either"
-  touch_window_bars: 3
+  touch_window_bars: 5
   min_body_atr: 0.3
   max_body_atr: 1.5
   close_location_min: 0.6
-  min_vol_ratio: 1.0
+  min_vol_ratio: 0.8
 
 anti_chase:
   enabled: true
   min_retrace: 0.236
-  max_close_above_zone_atr: 0.5
+  max_close_above_zone_atr: 1.0
   rsi_max_long: 70
   rsi_min_short: 30
 
