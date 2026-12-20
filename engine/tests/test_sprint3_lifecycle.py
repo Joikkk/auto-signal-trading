@@ -142,8 +142,12 @@ def test_incremental_forward_test_matches_section_5_7() -> None:
     assert u3["realized_r"] == pytest.approx(u3["gross_r"] - u3["fees_r"], abs=1e-4)
 
 
-def test_forward_test_no_timeout_runs_until_sl_or_tp() -> None:
+def test_forward_test_timeout_closes_at_max_hold() -> None:
+    from engine.evaluation.simulator import simulate_signal_outcome
+    from engine.providers.base import Candle
+
     now = datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
+    max_hold = now + timedelta(hours=24)
     for market in ("crypto", "idx"):
         signal = {
             "market": market,
@@ -159,18 +163,56 @@ def test_forward_test_no_timeout_runs_until_sl_or_tp() -> None:
         perf = {
             "outcome": "OPEN",
             "fill_price": 100.0,
-            "max_hold_until": (now - timedelta(days=10)).isoformat(),
+            "max_hold_until": max_hold.isoformat(),
             "highest_r_reached": 0.0,
         }
-        # Even well past max_hold_until, trade stays OPEN if neither SL nor TP hit
-        u_mid = step_forward_test(
+        # Before max_hold_until -> stays OPEN
+        u_before = step_forward_test(
             signal,
             perf,
             candle_open=100.2,
             candle_high=101.0,
             candle_low=99.5,
             candle_close=100.5,
-            now=now + timedelta(days=30),
+            now=max_hold - timedelta(minutes=5),
         )
-        assert u_mid is None or u_mid.get("outcome") is None
+        assert u_before is None or u_before.get("outcome") is None
+
+        # At/after max_hold_until -> closes as TIMEOUT at candle_close (101.0 = +0.5R gross)
+        u_timeout = step_forward_test(
+            signal,
+            perf,
+            candle_open=100.5,
+            candle_high=101.2,
+            candle_low=100.0,
+            candle_close=101.0,
+            now=max_hold,
+        )
+        assert u_timeout is not None
+        assert u_timeout["outcome"] == "TIMEOUT"
+        assert u_timeout["gross_r"] == pytest.approx(0.50, abs=1e-3)
+        assert u_timeout["realized_r"] == pytest.approx(u_timeout["gross_r"] - u_timeout["fees_r"], abs=1e-4)
+
+    # Simulator TIMEOUT after max_hold_bars
+    sim_out = simulate_signal_outcome(
+        market="crypto",
+        direction="LONG",
+        entry_min=99.5,
+        entry_max=100.0,
+        stop_loss=98.0,
+        tp1=103.0,
+        tp2=105.0,
+        tp3=108.0,
+        future_candles=[
+            Candle(1, 100.0, 101.0, 99.6, 100.5, 100),
+            Candle(2, 100.5, 101.2, 99.8, 101.0, 100),
+            Candle(3, 101.0, 109.0, 100.5, 108.5, 100),  # beyond max_hold_bars=2
+        ],
+        ttl_bars=2,
+        max_hold_bars=2,
+        apply_fees=False,
+    )
+    assert sim_out.outcome == "TIMEOUT"
+    assert sim_out.gross_r == pytest.approx(0.50, abs=1e-3)
+
 

@@ -143,6 +143,18 @@ def step_forward_test(
         res["tp3_hit_at"] = now_iso
         return res
 
+    # Max holding timeout check (M2)
+    max_hold_raw = perf.get("max_hold_until")
+    if max_hold_raw:
+        max_hold_dt = datetime.fromisoformat(str(max_hold_raw).replace("Z", "+00:00"))
+        if now >= max_hold_dt:
+            realized_legs = (_leg_r(tp1) if tp1_hit else 0.0) + (_leg_r(tp2) if tp2_hit else 0.0)
+            rem_count = 3 - (1 if tp1_hit else 0) - (1 if tp2_hit else 0)
+            gross = realized_legs + rem_count * _leg_r(candle_close)
+            res = _finalize("TIMEOUT", gross)
+            res.update(updates)
+            return res
+
     if updates or highest_r > prev_high_r:
         updates["highest_r_reached"] = highest_r
         updates["updated_at"] = now_iso

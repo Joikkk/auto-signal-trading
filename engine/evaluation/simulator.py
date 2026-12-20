@@ -170,13 +170,17 @@ def simulate_signal_outcome(
             fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_unit, fees_cfg=fees_cfg) if apply_fees else 0.0
             return TradeOutcome("TP3", fill_price, filled_ts_ms, exit_ts, round(highest_r, 3), round(gross_r, 4), fees_r, round(gross_r - fees_r, 4))
 
-    # Still running at the end of available candles (no timeout force-close)
-    return TradeOutcome("OPEN", fill_price, filled_ts_ms, None, round(highest_r, 3), 0.0, 0.0, 0.0)
+    # Max holding timeout: close remaining legs at last bar close (M2)
+    last_close = hold_slice[-1].close
+    rem_r = ((last_close - fill_price) / r_unit) if is_long else ((fill_price - last_close) / r_unit)
+    gross_r = realized_legs_r + (remaining_legs / 3.0) * rem_r
+    fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_unit, fees_cfg=fees_cfg) if apply_fees else 0.0
+    return TradeOutcome("TIMEOUT", fill_price, filled_ts_ms, exit_ts, round(highest_r, 3), round(gross_r, 4), fees_r, round(gross_r - fees_r, 4))
 
 
 def summarize_outcomes(outcomes: list[TradeOutcome]) -> dict[str, float | int]:
     total = len(outcomes)
-    filled = [o for o in outcomes if o.outcome not in {"NO_FILL", "OPEN"}]
+    filled = [o for o in outcomes if o.outcome != "NO_FILL"]
     n_filled = len(filled)
     if n_filled == 0:
         return {
