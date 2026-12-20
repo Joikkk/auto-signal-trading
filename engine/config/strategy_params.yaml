@@ -2,6 +2,9 @@
 # Bump `strategy_version` whenever any parameter changes so forward-test metrics stay comparable.
 strategy_version: "v1.1.0-dev.1"
 
+engine:
+  pipeline: "v1_1"
+
 general:
   min_board_score: 65
   min_tech_score_to_save: 60
@@ -211,3 +214,40 @@ notifications:
   telegram_max_per_hour_default: 10
   quiet_hours_start: "23:00"
   quiet_hours_end: "06:00"
+
+vetoes:
+  overextended: { enabled: true, max_atr_from_ema20: 3.0 }
+  idx_daily_spike: { enabled: true, max_daily_change_pct: 15 }
+  breakout_min_adx: { enabled: true, value: 18 }
+  max_atr_percentile: { enabled: false, value: 95 }
+
+regime:
+  btc_brake_enabled: true
+  ihsg_brake_enabled: true
+  adx_min: 25
+  move_atr: 1.0
+  move_bars: 6
+  exit_bars: 2
+
+crypto_funding:
+  veto_enabled: true
+  overheated_long_avg_7d: 0.0003
+  extreme_long_latest: 0.0005
+  overheated_short_avg_7d: -0.0002
+  extreme_short_latest: -0.0002
+
+correlation:
+  enabled: true
+  max_signals_per_hour_per_direction: 3
+
+idx_sector_cap:
+  enabled: true
+  max_per_sector_per_scan: 2
+
+meta_model:
+  enabled: false
+
+kill_switch:
+  enabled: true
+  window_trades: 30
+  max_drawdown_r: 10
