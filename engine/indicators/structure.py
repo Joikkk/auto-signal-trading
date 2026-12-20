@@ -154,3 +154,88 @@ def detect_bos_choch(
                 )
 
     return latest_event
+
+
+def detect_impulse(
+    df: pd.DataFrame,
+    event: StructureEvent,
+    window_n: int = 5,
+    impulse_min_atr: float = 2.0,
+    impulse_min_vol_ratio: float = 1.5,
+) -> ImpulseLeg:
+    """
+    S3: Evaluates impulse displacement leg from a BOS/ChoCH event on Setup TF.
+    Also determines whether the impulse extreme is already a confirmed pivot (anti-lookahead for Fib).
+    """
+    n = len(df)
+    highs = df["high"].to_numpy()
+    lows = df["low"].to_numpy()
+    opens = df["open"].to_numpy()
+    closes = df["close"].to_numpy()
+
+    b = event.break_idx
+    p_idx = max(0, min(event.broken_pivot_idx, b))
+
+    if event.direction == "LONG":
+        origin_rel = int(lows[p_idx : b + 1].argmin())
+        origin_idx = p_idx + origin_rel
+        origin_price = float(lows[origin_idx])
+
+        ext_rel = int(highs[b:n].argmax())
+        extreme_idx = b + ext_rel
+        extreme_price = float(highs[extreme_idx])
+        span = extreme_price - origin_price
+    else:
+        origin_rel = int(highs[p_idx : b + 1].argmax())
+        origin_idx = p_idx + origin_rel
+        origin_price = float(highs[origin_idx])
+
+        ext_rel = int(lows[b:n].argmin())
+        extreme_idx = b + ext_rel
+        extreme_price = float(lows[extreme_idx])
+        span = origin_price - extreme_price
+
+    atr_val = float(df["atr_14"].iloc[b]) if "atr_14" in df.columns and pd.notna(df["atr_14"].iloc[b]) else 0.0
+    if atr_val <= 0 and "atr_14" in df.columns:
+        valid_atrs = df["atr_14"].dropna()
+        atr_val = float(valid_atrs.iloc[-1]) if not valid_atrs.empty else 0.0
+    if atr_val <= 0:
+        atr_val = max(float((df["high"] - df["low"]).mean()), 1e-12)
+
+    range_atr = span / atr_val
+
+    bos_body = abs(float(closes[b]) - float(opens[b]))
+    bos_rng = max(float(highs[b]) - float(lows[b]), 1e-12)
+    bos_body_ratio = bos_body / bos_rng
+    bos_vol_ratio = (
+        float(df["vol_ratio"].iloc[b])
+        if "vol_ratio" in df.columns and pd.notna(df["vol_ratio"].iloc[b])
+        else 0.0
+    )
+
+    confirmed_pivots = detect_confirmed_pivots(df, window_n=window_n)
+    target_kind = "HIGH" if event.direction == "LONG" else "LOW"
+    extreme_confirmed = any(
+        p.kind == target_kind and p.index == extreme_idx and (p.index + window_n <= n - 1)
+        for p in confirmed_pivots
+    )
+
+    reject_reason: str | None = None
+    if range_atr < impulse_min_atr:
+        reject_reason = f"impulse_range_lt_{impulse_min_atr}_atr"
+    elif bos_body_ratio < 0.6 and bos_vol_ratio < impulse_min_vol_ratio:
+        reject_reason = "bos_candle_weak_displacement"
+
+    return ImpulseLeg(
+        direction=event.direction,
+        origin_idx=origin_idx,
+        origin_price=origin_price,
+        extreme_idx=extreme_idx,
+        extreme_price=extreme_price,
+        extreme_confirmed=extreme_confirmed,
+        range_atr=round(range_atr, 4),
+        bos_body_ratio=round(bos_body_ratio, 4),
+        bos_vol_ratio=round(bos_vol_ratio, 4),
+        valid=(reject_reason is None),
+        reject_reason=reject_reason,
+    )

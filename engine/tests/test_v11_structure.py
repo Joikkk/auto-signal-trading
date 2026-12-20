@@ -98,3 +98,41 @@ def test_s2_bos_close_only_and_choch_flag():
     ev_ch = detect_bos_choch(df_choch, "LONG", window_n=5, allow_choch=True)
     assert ev_ch is not None and ev_ch.event_type == "CHOCH"
     assert detect_bos_choch(df_choch, "LONG", window_n=5, allow_choch=False) is None
+
+
+def test_s3_impulse_displacement_and_confirmed_extreme():
+    from engine.indicators.structure import StructureEvent, detect_impulse
+
+    # Weak impulse (< 2.0 ATR): origin=100, extreme=115, ATR=10 -> 1.5 ATR -> rejected
+    n = 20
+    df = pd.DataFrame(
+        {
+            "ts_ms": [1_700_000_000_000 + i * 3600_000 for i in range(n)],
+            "open": [101.0] * 10 + [102.0] + [110.0] * 9,
+            "high": [105.0] * 10 + [115.0] + [112.0] * 9,
+            "low": [100.0] * 10 + [101.5] + [108.0] * 9,
+            "close": [102.0] * 10 + [114.0] + [109.0] * 9,
+            "volume": [1000.0] * n,
+            "atr_14": [10.0] * n,
+            "vol_ratio": [2.0] * n,
+        }
+    )
+    ev = StructureEvent("BOS", "LONG", break_idx=10, break_ts_ms=int(df["ts_ms"].iloc[10]), broken_level=105.0, broken_pivot_idx=5)
+    imp_weak = detect_impulse(df, ev, window_n=5, impulse_min_atr=2.0)
+    assert imp_weak.valid is False
+    assert imp_weak.range_atr < 2.0
+
+    # Strong impulse (>= 2.0 ATR) where extreme is at last bar -> NOT confirmed yet (anti-lookahead)
+    df_strong = df.copy()
+    df_strong.loc[19, "high"] = 125.0  # origin=100, extreme=125 -> 2.5 ATR, but at idx 19 (0 right bars)
+    imp_unconf = detect_impulse(df_strong, ev, window_n=5, impulse_min_atr=2.0)
+    assert imp_unconf.valid is True
+    assert imp_unconf.extreme_confirmed is False
+
+    # Extreme at idx 12 with 7 trailing lower bars -> confirmed for N=5
+    df_conf = df.copy()
+    df_conf.loc[12, "high"] = 126.0
+    imp_conf = detect_impulse(df_conf, ev, window_n=5, impulse_min_atr=2.0)
+    assert imp_conf.valid is True
+    assert imp_conf.extreme_idx == 12
+    assert imp_conf.extreme_confirmed is True
