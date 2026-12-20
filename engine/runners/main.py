@@ -10,7 +10,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from engine.config_loader import get_data_dir, load_env, load_strategy_params
-from engine.evaluation.forward_test import step_forward_test
+from engine.evaluation.candle_feed import (
+    IDX_CLOSE_WIB,
+    evaluate_perf_on_candles,
+    fetch_closed_candles,
+    fetch_idx_closed_candles_batch,
+    select_candles_for_signal,
+)
 from engine.evaluation.trade_monitor import evaluate_active_trade
 from engine.evaluation.validity import compute_signal_deadlines, evaluate_signal_validity
 from engine.indicators.ta_core import candles_to_df
@@ -27,7 +33,6 @@ from engine.notifications.dispatcher import (
     dispatch_active_trade_telegram,
     dispatch_new_signal_notifications,
     dispatch_signal_outcome_notifications,
-    extract_signal_outcome_event,
     run_idx_next_day_email_digest,
 )
 
@@ -249,21 +254,94 @@ async def run_idx_cycle(
     return new_signals
 
 
-async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
-    """Updates signal validity transitions, forward-test shadow tracker, and active trades."""
+async def run_candle_eval_cycle(
+    params: dict[str, Any],
+    repo: SupabaseRepo,
+    *,
+    market: str,
+) -> None:
+    """
+    M1: Evaluates signal validity, shadow forward-test (`signal_performance`), and active trades
+    using strictly CLOSED OHLC candles (Crypto 5m, IDX 1d after 16:15 WIB).
+    """
     if not repo.enabled:
         return
     now = datetime.now(timezone.utc)
     missed_ratio = float(params["general"]["missed_progress_ratio"])
     near_sl_ratio = float(params["general"]["near_sl_warning_ratio"])
+    tf = "5m" if market == "crypto" else "1d"
 
-    # 1. Signal Entry Validity transitions (write DB ONLY on status change)
-    for sig in repo.fetch_live_signals():
+    live_signals = [s for s in repo.fetch_live_signals() if str(s.get("market")) == market]
+    open_perfs = [
+        p
+        for p in repo.fetch_open_signal_performances()
+        if str((p.get("signals") or {}).get("market")) == market
+    ]
+    running_trades = [t for t in repo.fetch_running_active_trades() if str(t.get("market")) == market]
+
+    # Collect unique symbols + earliest needed timestamp per symbol
+    earliest_ms_by_sym: dict[str, int] = {}
+
+    def _track_sym(sym: str | None, iso_ts: str | None) -> None:
+        if not sym or not iso_ts:
+            return
+        try:
+            dt = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
+            ts_ms = int(dt.timestamp() * 1000) - (86_400_000 if market == "idx" else 300_000)
+        except ValueError:
+            return
+        prev = earliest_ms_by_sym.get(sym)
+        if prev is None or ts_ms < prev:
+            earliest_ms_by_sym[sym] = ts_ms
+
+    for sig in live_signals:
+        _track_sym((sig.get("assets") or {}).get("symbol"), sig.get("created_at"))
+    for perf in open_perfs:
+        sig = perf.get("signals") or {}
+        _track_sym((sig.get("assets") or {}).get("symbol"), perf.get("last_eval_candle_ts") or sig.get("created_at"))
+    for trade in running_trades:
+        _track_sym((trade.get("assets") or {}).get("symbol"), trade.get("opened_at"))
+
+    if not earliest_ms_by_sym:
+        return
+
+    candles_by_sym: dict[str, list[Any]] = {}
+    if market == "crypto":
+        provider = BinanceFuturesProvider()
+        sem = asyncio.Semaphore(8)
+
+        async def _load_one(sym: str, since_ms: int) -> None:
+            async with sem:
+                try:
+                    candles_by_sym[sym] = await fetch_closed_candles(
+                        "crypto", sym, tf, since_ms, provider=provider, now_utc=now
+                    )
+                except Exception as exc:
+                    logger.warning("Crypto candle_feed fetch failed for %s: %r", sym, exc)
+
+        await asyncio.gather(*(_load_one(s, ms) for s, ms in earliest_ms_by_sym.items()))
+    else:
+        min_since = min(earliest_ms_by_sym.values())
+        candles_by_sym = await fetch_idx_closed_candles_batch(
+            list(earliest_ms_by_sym.keys()), min_since, now_utc=now
+        )
+
+    # 1. Signal Entry Validity using min low / max high of closed candles since signal created
+    for sig in live_signals:
         asset = sig.get("assets") or {}
-        last_px = asset.get("last_price")
-        if last_px is None:
+        sym = str(asset.get("symbol") or "")
+        eligible = select_candles_for_signal(
+            candles_by_sym.get(sym, []),
+            market=market,
+            timeframe=tf,
+            created_at_iso=str(sig["created_at"]),
+            candle_time_iso=sig.get("candle_time"),
+        )
+        if not eligible:
             continue
-        px = float(last_px)
+        min_low = min(c.low for c in eligible)
+        max_high = max(c.high for c in eligible)
+        latest_close = eligible[-1].close
         expires_at = datetime.fromisoformat(str(sig["expires_at"]).replace("Z", "+00:00"))
         res = evaluate_signal_validity(
             direction=str(sig["direction"]),
@@ -271,9 +349,9 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
             entry_max=float(sig["entry_max"]),
             stop_loss=float(sig["stop_loss"]),
             tp1=float(sig["tp1"]),
-            current_price=px,
-            candle_high=px,
-            candle_low=px,
+            current_price=latest_close,
+            candle_high=max_high,
+            candle_low=min_low,
             now=now,
             expires_at=expires_at,
             missed_ratio=missed_ratio,
@@ -282,47 +360,49 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
         if res.status != sig["validity_status"]:
             repo.update_signal_validity(str(sig["id"]), res.status, res.live_rr, res.price_deviation_pct)
 
-    # 2. Shadow Forward-Test Tracker
-    for perf in repo.fetch_open_signal_performances():
+    # 2. Shadow Forward-Test Tracker (real closed OHLC bars + last_eval_candle_ts)
+    for perf in open_perfs:
         sig = perf.get("signals")
         if not sig:
             continue
         asset = sig.get("assets") or {}
-        last_px = asset.get("last_price")
-        if last_px is None:
-            continue
-        px = float(last_px)
-        update = step_forward_test(
+        sym = str(asset.get("symbol") or "")
+        update, events = evaluate_perf_on_candles(
             sig,
             perf,
-            candle_open=px,
-            candle_high=px,
-            candle_low=px,
-            candle_close=px,
-            now=now,
+            candles_by_sym.get(sym, []),
+            timeframe=tf,
             fees_cfg=params.get("fees"),
             missed_ratio=missed_ratio,
         )
         if update:
             repo.update_signal_performance(str(perf["signal_id"]), update)
-            outcome_event = extract_signal_outcome_event(update)
-            if outcome_event:
+            for evt, evt_px, realized_r in events:
                 await dispatch_signal_outcome_notifications(
                     repo=repo,
                     signal=sig,
-                    event=outcome_event,
-                    price=px,
-                    realized_r=update.get("realized_r"),
+                    event=evt,
+                    price=evt_px,
+                    realized_r=realized_r,
                 )
 
-    # 3. User-Locked Active Trade Monitor
-    for trade in repo.fetch_running_active_trades():
+    # 3. User-Locked Active Trade Monitor using min low / max high of closed candles since opened_at
+    for trade in running_trades:
         asset = trade.get("assets") or {}
-        last_px = asset.get("last_price")
-        if last_px is None:
+        sym = str(asset.get("symbol") or "")
+        opened_at = str(trade.get("opened_at") or now.isoformat())
+        eligible = select_candles_for_signal(
+            candles_by_sym.get(sym, []),
+            market=market,
+            timeframe=tf,
+            created_at_iso=opened_at,
+        )
+        if not eligible:
             continue
-        px = float(last_px)
-        upd = evaluate_active_trade(trade, candle_high=px, candle_low=px, candle_close=px)
+        min_low = min(c.low for c in eligible)
+        max_high = max(c.high for c in eligible)
+        latest_close = eligible[-1].close
+        upd = evaluate_active_trade(trade, candle_high=max_high, candle_low=min_low, candle_close=latest_close)
         payload: dict[str, Any] = {}
         now_iso = now.isoformat()
         if upd.new_status and upd.new_status != trade["status"]:
@@ -348,7 +428,7 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
                 market=str(trade["market"]),
                 active_trade_id=str(trade["id"]),
                 title=f"{upd.hit_event}: {asset.get('base_code', asset.get('symbol', ''))}",
-                body=f"Posisi {trade['direction']} mencapai {upd.hit_event} pada harga {px}.",
+                body=f"Posisi {trade['direction']} mencapai {upd.hit_event} pada harga {latest_close}.",
             )
             await dispatch_active_trade_telegram(
                 repo=repo,
@@ -358,7 +438,7 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
                 symbol=str(asset.get("symbol", "")),
                 direction=str(trade["direction"]),
                 event=str(upd.hit_event),
-                price=px,
+                price=latest_close,
                 note=upd.reversal_note,
             )
         if upd.has_reversal_warning and not trade.get("has_reversal_warning"):
@@ -366,6 +446,25 @@ async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
             payload["reversal_note"] = upd.reversal_note
         if payload:
             repo.update_active_trade(str(trade["id"]), payload)
+
+
+async def run_monitor_cycle(params: dict[str, Any], repo: SupabaseRepo) -> None:
+    """
+    Lightweight 30s live-display check (M1: forward-test, validity INVALIDATED/MISSED,
+    and active trades are evaluated on closed candles in `run_candle_eval_cycle`).
+    """
+    if not repo.enabled:
+        return
+    now = datetime.now(timezone.utc)
+    for sig in repo.fetch_live_signals():
+        expires_at = datetime.fromisoformat(str(sig["expires_at"]).replace("Z", "+00:00"))
+        if now > expires_at and sig["validity_status"] in {"IDEAL", "LATE"}:
+            repo.update_signal_validity(
+                str(sig["id"]),
+                "EXPIRED",
+                float(sig.get("live_rr") or sig.get("initial_rr") or 0.0),
+                float(sig.get("price_deviation_pct") or 0.0),
+            )
 
 
 async def heartbeat_loop(repo: SupabaseRepo, version: str, interval_sec: int) -> None:
@@ -436,6 +535,8 @@ async def run_engine(
     if once:
         await run_crypto_cycle(params, cache, repo)
         await run_idx_cycle(params, cache, repo)
+        await run_candle_eval_cycle(params, repo, market="crypto")
+        await run_candle_eval_cycle(params, repo, market="idx")
         await run_monitor_cycle(params, repo)
         repo.upsert_heartbeat("local_runner", "ok", {"strategy_version": version, "mode": "once"})
         return
@@ -460,6 +561,32 @@ async def run_engine(
             except Exception as exc:
                 logger.error("IDX cycle failed: %r", exc)
             await asyncio.sleep(idx_sec)
+
+    async def crypto_candle_eval_loop() -> None:
+        while True:
+            try:
+                await run_candle_eval_cycle(params, repo, market="crypto")
+            except Exception as exc:
+                logger.error("Crypto candle eval cycle failed: %r", exc)
+            # Align ~10s after each 5-minute UTC close (PLAN_V1.1.md M1)
+            now_sec = datetime.now(timezone.utc).timestamp()
+            sleep_sec = (300 - (int(now_sec) % 300)) + 10
+            await asyncio.sleep(sleep_sec)
+
+    async def idx_candle_eval_loop() -> None:
+        last_eval_date: str | None = None
+        while True:
+            try:
+                now_wib = datetime.now(WIB)
+                today_str = now_wib.strftime("%Y-%m-%d")
+                holidays = repo.fetch_idx_holidays()
+                is_trading_day = now_wib.weekday() < 5 and today_str not in holidays
+                if is_trading_day and now_wib.time() >= IDX_CLOSE_WIB and last_eval_date != today_str:
+                    await run_candle_eval_cycle(params, repo, market="idx")
+                    last_eval_date = today_str
+            except Exception as exc:
+                logger.error("IDX candle eval cycle failed: %r", exc)
+            await asyncio.sleep(300)
 
     async def monitor_loop() -> None:
         while True:
@@ -492,6 +619,8 @@ async def run_engine(
         heartbeat_loop(repo, version, hb_sec),
         crypto_loop(),
         idx_loop(),
+        crypto_candle_eval_loop(),
+        idx_candle_eval_loop(),
         monitor_loop(),
         digest_loop(),
         maintenance_loop(),
