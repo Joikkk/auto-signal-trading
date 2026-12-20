@@ -35,6 +35,13 @@ patterns:
   marubozu_min_body_atr: 0.5
   engulfing_min_body_atr: 0.3
 
+structure:
+  pivot_n: { bias: 5, setup: 5, exec: 3 }
+  max_event_age_bars: 30
+  allow_choch: true
+  impulse_min_atr: 2.0
+  impulse_min_vol_ratio: 1.5
+
 stage1_filters:
   crypto:
     min_quote_volume_24h_usd: 5000000
