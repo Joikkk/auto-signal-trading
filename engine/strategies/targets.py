@@ -51,6 +51,7 @@ def build_trade_plan_v11(
     opposing_obs: list[OrderBlock] | None = None,
     opposing_pivots: list[PivotPoint] | None = None,
     major_zones: list[SRZone] | None = None,
+    entry_mode_override: str | None = None,
 ) -> tuple[TradePlan | None, dict[str, Any]]:
     """
     Builds a v1.1 TradePlan following PLAN_V1.1 §6.4 (R1–R3), B1, B3, and I3.
@@ -72,7 +73,7 @@ def build_trade_plan_v11(
     sl_cfg = params.get("sl", {})
     tp_cfg = params.get("tp", {})
 
-    entry_mode = str(entry_cfg.get("mode", "close_band"))
+    entry_mode = entry_mode_override or str(entry_cfg.get("mode", "close_band"))
     band_atr = float(entry_cfg.get("band_atr", 0.5))
     sl_buf_mult = float(general_cfg.get("sl_buffer_atr_mult", 0.50))
     min_rr_tp1 = float(general_cfg.get("min_rr_tp1", 1.5))

@@ -134,3 +134,27 @@ def test_t5_breakout_retest_expiry_and_invalidation():
     df_inv = df_ok.copy()
     df_inv.loc[23, "close"] = 98.0
     assert detect_breakout_setup(df_inv, direction="LONG", setup_sr_zones=[], params=params) is None
+
+
+def test_saran1_soft_volume_rejection_and_saran2_watch_zone():
+    from engine.strategies.triggers import evaluate_watch_zone_limit
+
+    params = _base_params()
+    params["trigger"]["allow_rejection_candle"] = True
+    params["trigger"]["soft_volume_gate"] = True
+    params["entry"] = {"allow_watch_zone": True, "watch_zone_max_dist_atr": 2.5}
+
+    # Bullish rejection candle inside zone with low vol (0.5x) -> passes when soft_volume_gate=True
+    df_rej = _make_exec_df(last_open=143.5, last_high=147.2, last_low=143.0, last_close=146.8, atr=10.0, vol_ratio=0.5)
+    res = evaluate_trigger_t1_t3(df_rej, direction="LONG", zone_low=140.0, zone_high=148.0, params=params, fib=None, require_retrace_depth=False)
+    assert res.passed is True and res.trigger_type == "rejection_close"
+
+    # Price 1.5 ATR above zone_high (148 + 15 = 163) -> watch zone limit passes
+    df_watch = _make_exec_df(last_open=162.0, last_high=164.0, last_low=161.0, last_close=163.0, atr=10.0, rsi=55.0)
+    w = evaluate_watch_zone_limit(df_watch, direction="LONG", zone_low=140.0, zone_high=148.0, params=params)
+    assert w.passed is True and w.trigger_type == "limit_watch"
+
+    # Price 4.0 ATR above zone_high (188) -> outside watch_zone_max_dist_atr -> rejected
+    df_far = _make_exec_df(last_open=187.0, last_high=189.0, last_low=186.0, last_close=188.0, atr=10.0, rsi=55.0)
+    w_far = evaluate_watch_zone_limit(df_far, direction="LONG", zone_low=140.0, zone_high=148.0, params=params)
+    assert w_far.passed is False

@@ -76,6 +76,8 @@ def evaluate_trigger_t1_t3(
     max_body_atr = float(trig_cfg.get("max_body_atr", 1.5))
     close_loc_min = float(trig_cfg.get("close_location_min", 0.6))
     min_vol_ratio = float(trig_cfg.get("min_vol_ratio", 1.0))
+    allow_rejection = bool(trig_cfg.get("allow_rejection_candle", False))
+    soft_vol_gate = bool(trig_cfg.get("soft_volume_gate", False))
 
     ac_enabled = bool(ac_cfg.get("enabled", True))
     min_retrace = float(ac_cfg.get("min_retrace", 0.236))
@@ -153,20 +155,24 @@ def evaluate_trigger_t1_t3(
     if direction == "LONG":
         is_engulfing = (p_close < p_open) and (c_close > c_open) and (c_open <= p_close) and (c_close >= p_open) and (body >= prev_body)
         is_break_prev = (c_close > c_open) and (c_close > p_high)
+        is_rejection = (c_close > c_open) and (close_loc >= close_loc_min)
     else:
         is_engulfing = (p_close > p_open) and (c_close < c_open) and (c_open >= p_close) and (c_close <= p_open) and (body >= prev_body)
         is_break_prev = (c_close < c_open) and (c_close < p_low)
+        is_rejection = (c_close < c_open) and (close_loc >= close_loc_min)
 
     matched_type: str | None = None
     if trig_mode == "engulfing":
         matched_type = "engulfing" if is_engulfing else None
     elif trig_mode == "break_prev_high":
         matched_type = "break_prev_high" if is_break_prev else None
-    else:  # "either" — prefer engulfing label when both match
+    else:  # "either" — prefer engulfing > break_prev_high > optional rejection_close
         if is_engulfing:
             matched_type = "engulfing"
         elif is_break_prev:
             matched_type = "break_prev_high"
+        elif allow_rejection and is_rejection:
+            matched_type = "rejection_close"
 
     if matched_type is None:
         return TriggerResult(False, None, body_atr, close_loc, vol_ratio, touch_offset, r_depth, "t3_no_confirmation_pattern")
@@ -177,7 +183,7 @@ def evaluate_trigger_t1_t3(
         return TriggerResult(False, matched_type, body_atr, close_loc, vol_ratio, touch_offset, r_depth, "t3_body_too_large")
     if close_loc < close_loc_min:
         return TriggerResult(False, matched_type, body_atr, close_loc, vol_ratio, touch_offset, r_depth, "t3_weak_close_location")
-    if vol_ratio < min_vol_ratio:
+    if not soft_vol_gate and vol_ratio < min_vol_ratio:
         return TriggerResult(False, matched_type, body_atr, close_loc, vol_ratio, touch_offset, r_depth, "t3_low_volume")
 
     return TriggerResult(
@@ -187,6 +193,69 @@ def evaluate_trigger_t1_t3(
         close_location=round(close_loc, 4),
         vol_ratio=round(vol_ratio, 4),
         touch_bar_offset=touch_offset,
+        retrace_depth=round(r_depth, 4) if r_depth is not None else None,
+        reject_reason=None,
+    )
+
+
+def evaluate_watch_zone_limit(
+    edf: pd.DataFrame,
+    *,
+    direction: str,
+    zone_low: float,
+    zone_high: float,
+    params: dict[str, Any],
+    fib: FibRetracement | None = None,
+) -> TriggerResult:
+    """
+    Saran 2 (Watch Zone / Limit Order): when price has not yet touched an active valid
+    confluence zone but is approaching within `entry.watch_zone_max_dist_atr * ATR_exec`,
+    allows emitting a limit-order plan (`entry_style='limit_watch'`).
+    """
+    if len(edf) < 3 or "atr_14" not in edf.columns:
+        return TriggerResult(False, None, 0.0, 0.0, 0.0, None, None, "insufficient_exec_bars")
+
+    entry_cfg = params.get("entry", {})
+    ac_cfg = params.get("anti_chase", {})
+    max_dist_atr = float(entry_cfg.get("watch_zone_max_dist_atr", 2.5))
+    rsi_max_long = float(ac_cfg.get("rsi_max_long", 70.0))
+    rsi_min_short = float(ac_cfg.get("rsi_min_short", 30.0))
+
+    cur = edf.iloc[-1]
+    atr_exec = float(cur["atr_14"]) if pd.notna(cur["atr_14"]) else 0.0
+    if atr_exec <= 0:
+        return TriggerResult(False, None, 0.0, 0.0, 0.0, None, None, "invalid_atr_exec")
+
+    c_open = float(cur["open"])
+    c_high = float(cur["high"])
+    c_low = float(cur["low"])
+    c_close = float(cur["close"])
+    body = abs(c_close - c_open)
+    rng = max(c_high - c_low, 1e-12)
+    body_atr = body / atr_exec
+    close_loc = ((c_close - c_low) / rng) if direction == "LONG" else ((c_high - c_close) / rng)
+    vol_ratio = float(cur["vol_ratio"]) if "vol_ratio" in edf.columns and pd.notna(cur["vol_ratio"]) else 0.0
+    rsi_val = float(cur["rsi_14"]) if "rsi_14" in edf.columns and pd.notna(cur["rsi_14"]) else 50.0
+    r_depth: float | None = fib.depth(c_close) if fib is not None else None
+
+    if direction == "LONG":
+        if not (zone_high < c_close <= zone_high + max_dist_atr * atr_exec):
+            return TriggerResult(False, None, body_atr, close_loc, vol_ratio, None, r_depth, "watch_out_of_range")
+        if rsi_val > rsi_max_long:
+            return TriggerResult(False, None, body_atr, close_loc, vol_ratio, None, r_depth, "t2_rsi_overbought")
+    else:
+        if not (zone_low - max_dist_atr * atr_exec <= c_close < zone_low):
+            return TriggerResult(False, None, body_atr, close_loc, vol_ratio, None, r_depth, "watch_out_of_range")
+        if rsi_val < rsi_min_short:
+            return TriggerResult(False, None, body_atr, close_loc, vol_ratio, None, r_depth, "t2_rsi_oversold")
+
+    return TriggerResult(
+        passed=True,
+        trigger_type="limit_watch",
+        body_atr=round(body_atr, 4),
+        close_location=round(close_loc, 4),
+        vol_ratio=round(vol_ratio, 4),
+        touch_bar_offset=None,
         retrace_depth=round(r_depth, 4) if r_depth is not None else None,
         reject_reason=None,
     )

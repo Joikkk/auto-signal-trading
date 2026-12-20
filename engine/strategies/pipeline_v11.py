@@ -35,6 +35,7 @@ from engine.strategies.triggers import (
     TriggerResult,
     detect_breakout_setup,
     evaluate_trigger_t1_t3,
+    evaluate_watch_zone_limit,
     make_setup_set_id,
 )
 from engine.strategies.vetoes import evaluate_vetoes
@@ -58,6 +59,7 @@ def evaluate_strategy_v11(
     latest_funding: float | None = None,
     funding_history_7d: list[float] | None = None,
     emitted_set_ids: set[str] | None = None,
+    research_mode: bool = False,
 ) -> list[SignalDraft]:
     """
     v1.1 deterministic entry pipeline (Lapis 1–7).
@@ -193,7 +195,7 @@ def evaluate_strategy_v11(
                 )
                 breakout_sl_anchor = bo.zone_low if direction == "LONG" else bo.zone_high
             else:
-                # Default retest mode: T1–T3 against retest zone (no Fib retrace depth requirement)
+                # Default retest mode: T1–T3 against retest zone, optional limit_watch fallback
                 trig = evaluate_trigger_t1_t3(
                     edf,
                     direction=direction,
@@ -203,12 +205,21 @@ def evaluate_strategy_v11(
                     fib=None,
                     require_retrace_depth=False,
                 )
+                if not trig.passed and bool(params.get("entry", {}).get("allow_watch_zone", False)):
+                    trig = evaluate_watch_zone_limit(
+                        edf,
+                        direction=direction,
+                        zone_low=zone_low,
+                        zone_high=zone_high,
+                        params=params,
+                        fib=None,
+                    )
                 if not trig.passed:
                     continue
                 breakout_sl_anchor = (
-                    min(bo.zone_low, float(last_e["low"]))
+                    (bo.zone_low if trig.trigger_type == "limit_watch" else min(bo.zone_low, float(last_e["low"])))
                     if direction == "LONG"
-                    else max(bo.zone_high, float(last_e["high"]))
+                    else (bo.zone_high if trig.trigger_type == "limit_watch" else max(bo.zone_high, float(last_e["high"])))
                 )
         else:
             # --- Lapis 2 (S2–S7): BOS/ChoCH -> Impulse -> OB -> Fib -> Confluence Zone ---
@@ -283,6 +294,20 @@ def evaluate_strategy_v11(
                     cz = cand_cz
                     trig = cand_trig
                     break
+            if (cz is None or trig is None) and bool(params.get("entry", {}).get("allow_watch_zone", False)):
+                for cand_cz in cz_list:
+                    cand_watch = evaluate_watch_zone_limit(
+                        edf,
+                        direction=direction,
+                        zone_low=cand_cz.low,
+                        zone_high=cand_cz.high,
+                        params=params,
+                        fib=fib_obj,
+                    )
+                    if cand_watch.passed:
+                        cz = cand_cz
+                        trig = cand_watch
+                        break
             if cz is None or trig is None:
                 continue
 
@@ -319,6 +344,7 @@ def evaluate_strategy_v11(
             continue
 
         # --- Lapis 4 (R1–R3 + B1 + B3 + I3): Trade Plan ---
+        is_limit_watch = trig.trigger_type == "limit_watch"
         opp_obs = find_fresh_opposing_obs(sdf, direction=direction, zone_mode=str(ob_cfg.get("zone_mode", "full")))
         plan, plan_meta = build_trade_plan_v11(
             market=market,
@@ -338,9 +364,11 @@ def evaluate_strategy_v11(
             opposing_obs=opp_obs,
             opposing_pivots=setup_pivots + bias_pivots,
             major_zones=major_zones,
+            entry_mode_override="zone_limit" if is_limit_watch else None,
         )
         if plan is None:
             continue
+        plan_meta["entry_style"] = "limit_watch" if is_limit_watch else "market_confirm"
 
         overlays["targets"] = [plan.tp1, plan.tp2, plan.tp3]
 
@@ -427,8 +455,8 @@ def evaluate_strategy_v11(
         }
         tech_score, norm_weights = compute_technical_score_v11(sub_scores, params, market=market)
 
-        # --- Lapis 7 (SC2): Publish gates ---
-        if tech_score < min_tech_score:
+        # --- Lapis 7 (SC2): Publish gates (bypassed in E1 research_mode to avoid IC truncation bias) ---
+        if not research_mode and tech_score < min_tech_score:
             continue
 
         checks = [
@@ -439,6 +467,27 @@ def evaluate_strategy_v11(
             {"group": "Room & Risk", "label": f"R:R TP1=1:{plan.initial_rr} (net {plan_meta.get('rr_net')}), SL={plan.sl_distance_pct}%", "passed": s_room >= 50, "weight_in_combined": norm_weights["room_risk"]},
             {"group": "Participation", "label": f"BOS vol={bos_vol_ratio:.2f}x, pullback={'sehat' if healthy_pb_vol else 'biasa'}", "passed": s_part >= 40, "weight_in_combined": norm_weights["participation"]},
         ]
+
+        raw_features: dict[str, float | int | str | None] = {
+            "confluence_count": confluence_count,
+            "has_fresh_ob": int(has_fresh_ob),
+            "zone_width_atr": round(zone_width_atr, 4),
+            "sr_touches": sr_touches,
+            "body_atr": trig.body_atr,
+            "close_location": trig.close_location,
+            "vol_ratio": trig.vol_ratio,
+            "retrace_depth": trig.retrace_depth,
+            "rsi_exec": round(rsi_tail[-1], 2) if rsi_tail else 50.0,
+            "adx_setup": round(adx_setup, 2),
+            "rr_tp2": round(rr_tp2, 3),
+            "headroom_r": plan_meta.get("headroom_r"),
+            "sl_atr_mult": round(plan.risk_r / atr_exec, 3),
+            "fees_r": float(plan_meta.get("fees_r", 0.0)),
+            "bos_vol_ratio": round(bos_vol_ratio, 3),
+            "obv_slope_exec": round(obv_slope_exec, 4),
+            "healthy_pb_vol": int(healthy_pb_vol),
+            "entry_style": plan_meta.get("entry_style", "market_confirm"),
+        }
 
         rule_breakdown: dict[str, Any] = {
             "pipeline": "v1_1",
@@ -465,6 +514,7 @@ def evaluate_strategy_v11(
                 "participation": {"score": s_part, "points": p_part},
             },
             "technical_sub_scores": sub_scores,
+            "raw_features": raw_features,
             "weights": norm_weights,
             "method_scores": {"technical": tech_score, "context": 50.0, "combined": tech_score},
             "context": {"available": False},
@@ -515,7 +565,7 @@ def evaluate_strategy_v11(
                 tier=draft.tier,
             )
 
-        if draft.confidence_score < min_board_score:
+        if not research_mode and draft.confidence_score < min_board_score:
             continue
 
         if emitted_set_ids is not None:

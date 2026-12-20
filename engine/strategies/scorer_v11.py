@@ -104,7 +104,14 @@ def score_trigger_v11(
     vol_ratio: float,
 ) -> tuple[float, dict[str, float]]:
     pts: dict[str, float] = {}
-    pts["type"] = 45.0 if trigger_type == "engulfing" else 30.0
+    if trigger_type == "engulfing":
+        pts["type"] = 45.0
+    elif trigger_type in {"break_prev_high", "breakout_close"}:
+        pts["type"] = 30.0
+    elif trigger_type == "rejection_close":
+        pts["type"] = 20.0
+    else:  # limit_watch
+        pts["type"] = 15.0
 
     if 0.5 <= body_atr <= 1.2:
         pts["body_atr"] = 25.0

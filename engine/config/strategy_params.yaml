@@ -71,6 +71,8 @@ trigger:
   max_body_atr: 1.5
   close_location_min: 0.6
   min_vol_ratio: 0.8
+  allow_rejection_candle: true
+  soft_volume_gate: true
 
 anti_chase:
   enabled: true
@@ -82,6 +84,8 @@ anti_chase:
 entry:
   mode: "close_band"
   band_atr: 0.5
+  allow_watch_zone: true
+  watch_zone_max_dist_atr: 2.5
 
 sl:
   include_fib_invalidation: false
