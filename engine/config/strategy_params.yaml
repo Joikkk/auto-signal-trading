@@ -1,6 +1,6 @@
 # Auto-Signal Trading — Deterministic Strategy Parameters (PRD v1.1 Lampiran A)
 # Bump `strategy_version` whenever any parameter changes so forward-test metrics stay comparable.
-strategy_version: "v1.1.0-dev.1"
+strategy_version: "v1.1.0-dev.2"
 
 engine:
   pipeline: "v1_1"

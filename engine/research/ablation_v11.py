@@ -362,7 +362,7 @@ async def _main_async(args: argparse.Namespace) -> None:
     print("\n=== U5 Release Criteria Check ===")
     print(f"PASSED: {rel.passed}")
     if not rel.passed:
-        print("NOT RELEASED (strategy_version stays v1.1.0-dev.1). Unmet criteria:")
+        print("NOT RELEASED (strategy_version stays at current dev version). Unmet criteria:")
         for r in rel.reasons:
             print(f"  - {r}")
 
