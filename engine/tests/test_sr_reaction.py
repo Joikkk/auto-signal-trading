@@ -133,13 +133,18 @@ def test_cli_end_to_end_resume_and_scalp_selection(tmp_path, monkeypatch):
     base = {sym: _walk(8000, 900_000, k) for k, sym in enumerate(["AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT"])}
     calls: list[str] = []
 
+    from engine.research.build_dataset import ohlcv_cache_path, save_candles_cache
+
     async def fake_fetch(*, market, symbol, timeframe, years, cache_dir, use_cache, cache_max_age_days=30.0):
         e = base[symbol]
         k = step_of[timeframe] // 900_000
         if timeframe == "1d":  # daily bars with different volatility per coin
             vol = {"AAAUSDT": 1, "BBBUSDT": 2, "CCCUSDT": 3, "DDDUSDT": 9}[symbol]
             return [Candle(i * 86_400_000, 100, 100 + vol, 100 - vol, 100, 1) for i in range(400)], "CACHE"
-        return (e if k <= 1 else _resample(e, k)), "CACHE"
+        c = e if k <= 1 else _resample(e, k)
+        if use_cache:  # like the real fetcher: workers read this file
+            save_candles_cache(ohlcv_cache_path(market, symbol, timeframe, years, cache_dir=cache_dir), c)
+        return c, "CACHE"
 
     async def fake_universe(params, top_n, extra_exclude=None):
         return ["AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT"][:top_n] if extra_exclude is None else ["AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT"]

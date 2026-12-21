@@ -229,7 +229,7 @@ sr_reaction:
     breakout_body_ratio: 0.5
     be_trigger_r: 1.0              # research variant column: stop to break-even at +1R
   packages:
-    scalping:      { mode: bounce,   bias: "1h", location: "15m", timing: "1m",  max_hold_minutes: 240,  cooldown_minutes: 15,  years: 1.0, top_n: 12 }
+    scalping:      { mode: bounce,   bias: "1h", location: "15m", timing: "1m",  max_hold_minutes: 240,  cooldown_minutes: 15,  years: 1.0, top_n: 12, max_workers: 2 }
     intraday_5m:   { mode: bounce,   bias: "4h", location: "1h",  timing: "5m",  max_hold_minutes: 4320, cooldown_minutes: 60,  years: 2.0, top_n: 25 }
     intraday_15m:  { mode: bounce,   bias: "4h", location: "1h",  timing: "15m", max_hold_minutes: 4320, cooldown_minutes: 60,  years: 2.0, top_n: 25 }
     swing_15m:     { mode: bounce,   bias: "1d", location: "4h",  timing: "15m", max_hold_minutes: null, cooldown_minutes: 240, years: 2.0, top_n: 25 }

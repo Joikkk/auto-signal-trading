@@ -19,6 +19,7 @@ import hashlib
 import json
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,8 @@ from engine.research.build_dataset import (
     DEFAULT_DATASET_DIR,
     _fetch_or_download_candles,
     _resolve_workers,
+    load_candles_cache,
+    ohlcv_cache_path,
 )
 from engine.strategies.sr_reaction import plan_targets, scan_setups, stop_with_floor
 
@@ -185,19 +188,27 @@ def build_rows_for_symbol(
     return rows
 
 
+def _payload_candles(payload: dict[str, Any], role: str) -> list[Candle]:
+    """Workers read their own coin from the disk cache (keeps memory flat: 1m data is ~0.5M candles/coin)."""
+    if role in payload:
+        return payload[role]
+    return load_candles_cache(Path(payload["paths"][role])) or []
+
+
 def _eval_worker(payload: dict[str, Any]) -> tuple[str, int, float, list[dict[str, Any]], dict[str, int]]:
     t0 = time.monotonic()
     funnel: dict[str, int] = {}
+    timing = _payload_candles(payload, "timing")
     rows = build_rows_for_symbol(
         symbol=payload["symbol"],
         package=payload["package"],
-        timing=payload["timing"],
-        location=payload["location"],
-        bias=payload["bias"],
+        timing=timing,
+        location=_payload_candles(payload, "location"),
+        bias=_payload_candles(payload, "bias"),
         params=payload["params"],
         funnel=funnel,
     )
-    return payload["symbol"], len(payload["timing"]), time.monotonic() - t0, rows, funnel
+    return payload["symbol"], len(timing), time.monotonic() - t0, rows, funnel
 
 
 # ---------------------------------------------------------------------------
@@ -219,9 +230,7 @@ def fingerprint(payload: dict[str, Any]) -> str:
             "fees": p.get("fees"),
             "management": p.get("management"),
             "missed": p["general"]["missed_progress_ratio"],
-            "timing": _span(payload["timing"]),
-            "location": _span(payload["location"]),
-            "bias": _span(payload["bias"]),
+            "spans": payload["spans"],
         },
         sort_keys=True,
         default=str,
@@ -327,6 +336,8 @@ async def run_package(name: str, params: dict[str, Any], args: argparse.Namespac
     out_dir = Path(args.out_dir) if args.out_dir else DEFAULT_DATASET_DIR
     out_path = out_dir / f"sr_{name}.csv"
     workers = _resolve_workers(int(args.workers))
+    if pk.get("max_workers"):
+        workers = min(workers, int(pk["max_workers"]))
 
     if args.symbols:
         symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
@@ -344,21 +355,27 @@ async def run_package(name: str, params: dict[str, Any], args: argparse.Namespac
     t_fetch = time.monotonic()
     for i, sym in enumerate(symbols, start=1):
         t0 = time.monotonic()
-        tfs = {}
+        payload: dict[str, Any] = {"symbol": sym, "package": name, "params": params, "spans": {}, "paths": {}}
         tags = []
         for role in ("timing", "location", "bias"):
             c, src = await _fetch_or_download_candles(
                 market="crypto", symbol=sym, timeframe=pk[role], years=years, cache_dir=cache_dir, use_cache=use_cache
             )
-            tfs[role] = c
+            payload["spans"][role] = _span(c)
             tags.append(src)
+            if use_cache:  # keep only the file path; the worker loads it (memory!)
+                payload["paths"][role] = str(ohlcv_cache_path("crypto", sym, pk[role], years, cache_dir=cache_dir))
+            else:
+                payload[role] = c
+            del c
+        sp = payload["spans"]
         print(
-            f"  [fetch {i}/{len(symbols)}] {sym:<12} {pk['timing']}={len(tfs['timing']):>7} "
-            f"{pk['location']}={len(tfs['location']):>6} {pk['bias']}={len(tfs['bias']):>5} "
+            f"  [fetch {i}/{len(symbols)}] {sym:<12} {pk['timing']}={sp['timing'][0]:>7} "
+            f"{pk['location']}={sp['location'][0]:>6} {pk['bias']}={sp['bias'][0]:>5} "
             f"[{'/'.join(tags)}] ({time.monotonic() - t0:.1f}s)",
             flush=True,
         )
-        payloads.append({"symbol": sym, "package": name, "params": params, **tfs})
+        payloads.append(payload)
     print(f"[SR] Fetch selesai {time.monotonic() - t_fetch:.1f}s. Mulai evaluasi...", flush=True)
 
     parts = out_path.with_name(out_path.stem + "_parts")
@@ -392,14 +409,26 @@ async def run_package(name: str, params: dict[str, Any], args: argparse.Namespac
         n_setups = len({r["signal_ts_ms"] for r in rows})
         print(f"  [eval {done}/{len(todo)}] {sym:<12} bars={n_bars:>7} setup={n_setups:>4} ({sec:.1f}s, eta~{eta:.0f}s)", flush=True)
 
-    if workers <= 1 or len(todo) <= 1:
-        for p in todo:
-            on_done(*_eval_worker(p))
-    elif todo:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_eval_worker, p) for p in todo]
-            for fut in as_completed(futs):
-                on_done(*fut.result())
+    finished: set[str] = set()
+    if workers > 1 and len(todo) > 1:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_eval_worker, p) for p in todo]
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    on_done(*res)
+                    finished.add(res[0])
+        except BrokenProcessPool:
+            print(
+                "[SR] PERINGATAN: proses worker berhenti mendadak (biasanya memori Docker penuh). "
+                "Sisa koin dilanjutkan satu per satu...",
+                flush=True,
+            )
+    for p in todo:
+        if p["symbol"] not in finished:
+            res = _eval_worker(p)
+            on_done(*res)
+            finished.add(res[0])
 
     all_rows.sort(key=lambda r: (int(r["signal_ts_ms"]), str(r["symbol"]), str(r["entry_mode"])))
     write_rows(out_path, all_rows)

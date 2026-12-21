@@ -22,7 +22,7 @@ class AssetCandidate:
     is_syariah: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)  # slots: ~3x less memory for 1m research data
 class Candle:
     ts_ms: int
     open: float
