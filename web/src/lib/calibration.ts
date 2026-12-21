@@ -20,7 +20,8 @@ export function missedRatioFor(signal: SignalRow): number {
 
 /**
  * Finds the matching E4 empirical score calibration bucket for a signal.
- * Prefers exact strategy_version match; falls back to latest bucket for (market, strategy_type).
+ * EXACT strategy_version only: buckets from another version describe different logic, so showing
+ * them would mislead. No match -> null (UI shows no calibration).
  */
 export function findCalibrationBucket(
   rows: ScoreCalibrationRow[],
@@ -35,7 +36,5 @@ export function findCalibrationBucket(
       techScore >= Number(r.score_low) &&
       techScore <= Number(r.score_high) + 0.01
   );
-  if (!candidates.length) return null;
-  const exact = candidates.find((r) => r.strategy_version === signal.strategy_version);
-  return exact ?? candidates[0];
+  return candidates.find((r) => r.strategy_version === signal.strategy_version) ?? null;
 }

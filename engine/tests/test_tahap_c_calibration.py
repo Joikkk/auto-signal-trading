@@ -203,8 +203,11 @@ def test_e5_full_calibration_pipeline_and_trials_log(tmp_path: Path) -> None:
         min_bucket_n=20,
         log_trials=True,
         trials_path=trials_csv,
+        run_holdout=True,
+        holdout_lock_dir=tmp_path / "locks",
     )
-    assert res["e4_report"]["all_passed"] is True
+    assert res["holdout_status"] == "RUN"
+    assert res["e4_report"]["all_passed"] is True  # walk-forward still finds the planted signal
     assert len(res["calibration_rows"]) >= 2
     assert res["e5_summary"]["n_filled"] > 0
     assert trials_csv.exists()

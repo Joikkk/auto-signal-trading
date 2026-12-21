@@ -6,6 +6,7 @@ Usage (Local Runner):
   python -m engine.research.calibrate_v12 --csv engine/data/research/dataset_crypto_intraday.csv
   python -m engine.research.calibrate_v12 --csv engine/data/research/dataset_idx_swing.csv --baseline-tp1 18.4
   python -m engine.research.calibrate_v12 --csv engine/data/research/dataset_crypto_intraday.csv --upload-calibration
+  python -m engine.research.calibrate_v12 --csv ... --run-holdout   # E5, sekali per strategy_version
 """
 from __future__ import annotations
 
@@ -643,7 +644,131 @@ def evaluate_e5_holdout(
 
 
 # ---------------------------------------------------------------------------
-# Full Orchestrator (E2 -> E3 -> E4 -> E5)
+# Fill-rate report + filled-only filter
+# ---------------------------------------------------------------------------
+
+def fill_rate_by_entry_style(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """Fill rate per entry_style (dataset keeps NO_FILL rows with filled=0 since v1.1.0-dev.2)."""
+    if df.empty or "entry_style" not in df.columns:
+        return []
+    filled = _filled_mask(df)
+    out: list[dict[str, Any]] = []
+    for style, sub_idx in df.groupby(df["entry_style"].astype(str)).groups.items():
+        f = filled.loc[sub_idx]
+        out.append({"entry_style": style, "n_signals": int(len(f)), "n_filled": int(f.sum()),
+                    "fill_rate_pct": round(float(f.mean() * 100.0), 2) if len(f) else 0.0})
+    out.sort(key=lambda r: r["n_signals"], reverse=True)
+    return out
+
+
+def _filled_mask(df: pd.DataFrame) -> pd.Series:
+    if "filled" in df.columns:
+        return pd.to_numeric(df["filled"], errors="coerce").fillna(1).astype(int) == 1
+    if "outcome" in df.columns:
+        return ~df["outcome"].astype(str).isin(["NO_FILL", "UNFILLED"])
+    return pd.Series(True, index=df.index)
+
+
+# ---------------------------------------------------------------------------
+# Walk-forward (out-of-sample) E3 scores
+# ---------------------------------------------------------------------------
+
+def walk_forward_e3_scores(
+    val_df: pd.DataFrame,
+    val_folds: list[int],
+    *,
+    prior_weights: dict[str, float] | None = None,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    """
+    For every validation fold k >= 1: fit ICIR weights on folds < k ONLY, then score fold k.
+    Returns (rows of folds 1..K-1 with column `wf_score`, per-fold weight log).
+    Fold 0 has no past data, so it never receives an out-of-sample score.
+    """
+    parts: list[pd.DataFrame] = []
+    log: list[dict[str, Any]] = []
+    ordered = sorted(val_folds)
+    for pos, fid in enumerate(ordered):
+        if pos == 0:
+            continue
+        train_folds = ordered[:pos]
+        train = val_df[val_df["fold_id"].isin(train_folds)]
+        test = val_df[val_df["fold_id"] == fid].copy()
+        if len(train) < 10 or test.empty:
+            continue
+        res = evaluate_feature_ic(train, train_folds, features=list(SC1_COMPONENT_COLS.values()))
+        w, used_fb = compute_icir_weights(res, prior_weights=prior_weights)
+        test["wf_score"] = compute_reweighted_scores(test, w)
+        parts.append(test)
+        log.append({"test_fold": int(fid), "train_folds": [int(f) for f in train_folds],
+                    "weights": w, "fallback_prior": used_fb})
+    if not parts:
+        return val_df.iloc[0:0].assign(wf_score=pd.Series(dtype=float)), log
+    return pd.concat(parts, ignore_index=True), log
+
+
+def evaluate_e4_walk_forward(
+    oos_df: pd.DataFrame,
+    oos_folds: list[int],
+    *,
+    market: str,
+    strategy_type: str,
+    strategy_version: str,
+    score_col: str,
+    min_bucket_n: int = 30,
+) -> E4CalibrationReport:
+    """
+    E4 on out-of-sample rows only. Identical to `evaluate_e4_calibration` except the Brier check:
+    the isotonic map for fold k is fit on EARLIER OOS folds only (never on future folds).
+    """
+    base = evaluate_e4_calibration(
+        oos_df, oos_folds, market=market, strategy_type=strategy_type, strategy_version=strategy_version,
+        score_col=score_col, min_bucket_n=min_bucket_n,
+    )
+    preds: list[float] = []
+    base_p: list[float] = []
+    ys: list[float] = []
+    ordered = sorted(oos_folds)
+    for pos, fid in enumerate(ordered):
+        if pos == 0:
+            continue
+        train = oos_df[oos_df["fold_id"].isin(ordered[:pos])]
+        test = oos_df[oos_df["fold_id"] == fid]
+        if len(train) < 10 or test.empty:
+            continue
+        blocks = fit_isotonic_pava(train[score_col].to_numpy(dtype=float), train["label_tp1_first"].to_numpy(dtype=float))
+        preds.extend(predict_isotonic_pava(blocks, test[score_col].to_numpy(dtype=float)).tolist())
+        bp = float(np.mean(train["label_tp1_first"].to_numpy(dtype=float)))
+        base_p.extend([bp] * len(test))
+        ys.extend(test["label_tp1_first"].to_numpy(dtype=float).tolist())
+    if ys:
+        y = np.asarray(ys, dtype=float)
+        brier_cal = float(np.mean((np.asarray(preds) - y) ** 2))
+        brier_base = float(np.mean((np.asarray(base_p) - y) ** 2))
+        brier_passed = brier_cal < brier_base
+    else:
+        brier_cal, brier_base, brier_passed = 1.0, 1.0, False
+    pos_buckets = any(b.expectancy_r > 0 for b in base.buckets)
+    all_passed = base.consistency_passed and base.monotonicity_passed and brier_passed and pos_buckets
+    return E4CalibrationReport(**{**asdict(base), "buckets": base.buckets, "brier_calibrated": round(brier_cal, 6),
+                                  "brier_base_rate": round(brier_base, 6), "brier_passed": brier_passed,
+                                  "all_passed": all_passed})
+
+
+# ---------------------------------------------------------------------------
+# Sealed holdout lock
+# ---------------------------------------------------------------------------
+
+DEFAULT_HOLDOUT_LOCK_DIR = Path(__file__).resolve().parents[1] / "data" / "research" / "holdout_locks"
+
+
+def holdout_lock_path(market: str, strategy_type: str, strategy_version: str, lock_dir: Path | None = None) -> Path:
+    base = lock_dir or DEFAULT_HOLDOUT_LOCK_DIR
+    safe_v = strategy_version.replace("/", "_")
+    return base / f"{market}_{strategy_type}_{safe_v}.json"
+
+
+# ---------------------------------------------------------------------------
+# Full Orchestrator (E2 -> E3 -> walk-forward E4 -> optional sealed E5)
 # ---------------------------------------------------------------------------
 
 def run_calibration_pipeline(
@@ -657,55 +782,87 @@ def run_calibration_pipeline(
     min_bucket_n: int = 30,
     log_trials: bool = True,
     trials_path: Path | None = None,
+    run_holdout: bool = False,
+    force_holdout: bool = False,
+    holdout_lock_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute E2, E3, E4 (on validation folds) and E5 (once on sealed holdout)."""
+    """
+    E2/E3 on validation folds, E4 judged WALK-FORWARD (weights from past folds only, scored on the
+    next fold), E5 sealed holdout only when `run_holdout=True` and never twice for the same
+    (market, strategy, strategy_version) unless `force_holdout=True`.
+    """
     if df.empty:
         raise ValueError("Dataset kosong — tidak ada baris kandidat untuk dikalibrasi.")
 
-    # Strictly keep filled rows only (unfilled rows have no realized trade outcome)
-    if "outcome" in df.columns:
-        df = df[df["outcome"].astype(str) != "UNFILLED"].copy()
+    fill_report = fill_rate_by_entry_style(df)
+    df = df[_filled_mask(df)].copy()
+    if df.empty:
+        raise ValueError("Tidak ada baris yang terisi (filled=1) untuk dikalibrasi.")
 
     folded, val_folds, holdout_fold, split_mode = assign_time_folds(df, market=market)
     val_df = folded[folded["fold_id"].isin(val_folds)].copy()
     holdout_df = folded[folded["fold_id"] == holdout_fold].copy()
 
-    # E2: Feature IC on validation folds
-    e2_results = evaluate_feature_ic(val_df, val_folds)
-
-    # E3: ICIR weights
     prior_weights = (params.get("scoring_weights") or {}).get("technical_v11") or {}
     if market in prior_weights and isinstance(prior_weights[market], dict):
         prior_weights = prior_weights[market]
+
+    # E2: Feature IC on validation folds (descriptive; screening only)
+    e2_results = evaluate_feature_ic(val_df, val_folds)
+
+    # E3 deploy candidate: weights from ALL validation folds (only adopt if walk-forward E4 passes)
     e3_weights, used_fallback_weights = compute_icir_weights(e2_results, prior_weights=prior_weights)
 
-    # Recompute tech_score with E3 weights on both validation and holdout
-    val_df["e3_tech_score"] = compute_reweighted_scores(val_df, e3_weights)
-    holdout_df["e3_tech_score"] = compute_reweighted_scores(holdout_df, e3_weights)
+    # Walk-forward OOS: weights fit on folds < k, scored on fold k
+    oos_df, wf_log = walk_forward_e3_scores(val_df, val_folds, prior_weights=prior_weights)
+    oos_folds = sorted(int(f) for f in oos_df["fold_id"].unique()) if not oos_df.empty else []
 
-    # E4: Calibration on validation folds (using E3 reweighted score)
-    e4_report = evaluate_e4_calibration(
-        val_df,
-        val_folds,
-        market=market,
-        strategy_type=strategy_type,
-        strategy_version=strategy_version,
-        score_col="e3_tech_score",
-        min_bucket_n=min_bucket_n,
+    e4_report = evaluate_e4_walk_forward(
+        oos_df, oos_folds, market=market, strategy_type=strategy_type, strategy_version=strategy_version,
+        score_col="wf_score", min_bucket_n=min_bucket_n,
     )
-
-    # E5: Sealed holdout evaluated ONCE
-    e5_summary, e5_check = evaluate_e5_holdout(
-        holdout_df,
-        market=market,
-        score_col="e3_tech_score",
-        min_board_score=e4_report.recommended_min_board_score,
-        baseline_tp1_first_rate=baseline_tp1_first_rate,
+    # Same OOS rows scored with the CURRENT live weights (tech_score) — is reweighting better at all?
+    e4_current = evaluate_e4_walk_forward(
+        oos_df, oos_folds, market=market, strategy_type=strategy_type, strategy_version=strategy_version,
+        score_col="tech_score", min_bucket_n=min_bucket_n,
     )
+    # Buckets for the web (live tech_score = current weights, nothing fitted) on all validation rows
+    live_buckets = build_merged_score_buckets(val_df, score_col="tech_score", min_bucket_n=min_bucket_n)
 
     val_filtered_summary = summarize_dataset_slice(
-        val_df[val_df["e3_tech_score"] >= e4_report.recommended_min_board_score]
+        oos_df[oos_df["wf_score"] >= e4_report.recommended_min_board_score] if not oos_df.empty else oos_df
     )
+
+    # E5: sealed holdout — explicit opt-in + one-shot lock
+    holdout_status = "SEALED"
+    e5_summary: dict[str, Any] = summarize_dataset_slice(holdout_df.iloc[0:0])
+    e5_check_dict: dict[str, Any] = {"passed": False, "reasons": ["holdout masih disegel (jalankan dengan --run-holdout)"],
+                                     "baseline_tp1_first_rate": baseline_tp1_first_rate}
+    lock_p = holdout_lock_path(market, strategy_type, strategy_version, holdout_lock_dir)
+    if run_holdout:
+        if lock_p.exists() and not force_holdout:
+            prev = json.loads(lock_p.read_text(encoding="utf-8"))
+            holdout_status = "ALREADY_USED"
+            e5_summary = prev.get("e5_summary", e5_summary)
+            e5_check_dict = prev.get("e5_release_check", e5_check_dict)
+            e5_check_dict = {**e5_check_dict, "reasons": list(e5_check_dict.get("reasons", []))
+                             + [f"holdout sudah dipakai {prev.get('ran_at')} — hasil lama ditampilkan, tidak dihitung ulang"]}
+        else:
+            holdout_df["e3_tech_score"] = compute_reweighted_scores(holdout_df, e3_weights)
+            e5_summary, e5_check = evaluate_e5_holdout(
+                holdout_df, market=market, score_col="e3_tech_score",
+                min_board_score=e4_report.recommended_min_board_score,
+                baseline_tp1_first_rate=baseline_tp1_first_rate,
+            )
+            e5_check_dict = asdict(e5_check)
+            holdout_status = "FORCED_RERUN" if lock_p.exists() else "RUN"
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            lock_p.write_text(json.dumps({
+                "ran_at": datetime.now(timezone.utc).isoformat(), "market": market, "strategy_type": strategy_type,
+                "strategy_version": strategy_version, "n_holdout": len(holdout_df), "e3_weights": e3_weights,
+                "min_board_score": e4_report.recommended_min_board_score, "e5_summary": e5_summary,
+                "e5_release_check": e5_check_dict, "forced": bool(force_holdout and holdout_status == "FORCED_RERUN"),
+            }, indent=2), encoding="utf-8")
 
     if log_trials:
         log_trial_row(
@@ -714,27 +871,29 @@ def run_calibration_pipeline(
             market=market,
             strategy=strategy_type,
             pipeline="v1_1",
-            period=f"{split_mode}:val({len(val_folds)}f)",
+            period=f"{split_mode}:walkforward({len(oos_folds)}f)",
             flags=[f"min_score={e4_report.recommended_min_board_score}", f"fallback_w={used_fallback_weights}"],
             params=params,
             summary=val_filtered_summary,
-            notes=f"e4_passed={e4_report.all_passed};brier={e4_report.brier_calibrated:.4f}/{e4_report.brier_base_rate:.4f}",
+            notes=f"e4_wf_passed={e4_report.all_passed};brier={e4_report.brier_calibrated:.4f}/{e4_report.brier_base_rate:.4f}",
             trials_path=trials_path,
         )
-        log_trial_row(
-            run_kind="E5_HOLDOUT",
-            run_id=f"holdout_{market}_{strategy_type}",
-            market=market,
-            strategy=strategy_type,
-            pipeline="v1_1",
-            period=f"{split_mode}:holdout(f{holdout_fold})",
-            flags=[f"min_score={e4_report.recommended_min_board_score}"],
-            params=params,
-            summary=e5_summary,
-            notes=f"e5_passed={e5_check.passed};reasons={'|'.join(e5_check.reasons) or 'OK'}",
-            trials_path=trials_path,
-        )
+        if holdout_status in {"RUN", "FORCED_RERUN"}:
+            log_trial_row(
+                run_kind="E5_HOLDOUT",
+                run_id=f"holdout_{market}_{strategy_type}",
+                market=market,
+                strategy=strategy_type,
+                pipeline="v1_1",
+                period=f"{split_mode}:holdout(f{holdout_fold})",
+                flags=[f"min_score={e4_report.recommended_min_board_score}", f"status={holdout_status}"],
+                params=params,
+                summary=e5_summary,
+                notes=f"e5_passed={e5_check_dict.get('passed')};reasons={'|'.join(e5_check_dict.get('reasons', [])) or 'OK'}",
+                trials_path=trials_path,
+            )
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     return {
         "market": market,
         "strategy_type": strategy_type,
@@ -742,13 +901,20 @@ def run_calibration_pipeline(
         "split_mode": split_mode,
         "n_total": len(folded),
         "n_validation": len(val_df),
+        "n_oos": len(oos_df),
         "n_holdout": len(holdout_df),
+        "fill_rate_by_entry_style": fill_report,
         "e2_features": [asdict(r) for r in e2_results],
         "e3_weights": e3_weights,
         "e3_used_fallback_weights": used_fallback_weights,
+        "e3_walk_forward_log": wf_log,
         "e4_report": asdict(e4_report),
+        "e4_current_weights_report": asdict(e4_current),
+        "holdout_status": holdout_status,
+        "holdout_lock_path": str(lock_p),
         "e5_summary": e5_summary,
-        "e5_release_check": asdict(e5_check),
+        "e5_release_check": e5_check_dict,
+        # Web lookup uses signal.tech_score (CURRENT weights) -> upload buckets of tech_score, not E3 score.
         "calibration_rows": [
             {
                 "market": market,
@@ -759,79 +925,82 @@ def run_calibration_pipeline(
                 "n": b.n,
                 "tp1_first_rate": b.tp1_first_rate,
                 "expectancy_r": b.expectancy_r,
-                "computed_at": datetime.now(timezone.utc).isoformat(),
+                "computed_at": now_iso,
             }
-            for b in e4_report.buckets
+            for b in live_buckets
         ],
     }
 
 
+def _print_e4(title: str, e4: dict[str, Any]) -> None:
+    print(f"\n--- {title} ---")
+    print(f"  1) IC > 0 per fold   : {e4['score_ic_positive_ratio']*100:.1f}% folds={e4['score_ic_per_fold']} "
+          f"({'PASS' if e4['consistency_passed'] else 'FAIL'})")
+    print(f"  2) Bucket monotonic  : violations={e4['monotonicity_violations']} max_drop={e4['max_violation_pp']:.2f}pp "
+          f"({'PASS' if e4['monotonicity_passed'] else 'FAIL'})")
+    for b in e4["buckets"]:
+        print(f"       [{b['score_low']:5.1f} - {b['score_high']:5.1f}] n={b['n']:4d} | "
+              f"TP1-first={b['tp1_first_rate']:5.2f}% | Exp={b['expectancy_r']:+.4f}R")
+    print(f"  3) Brier (past-only) : cal={e4['brier_calibrated']:.5f} vs base={e4['brier_base_rate']:.5f} "
+          f"({'PASS' if e4['brier_passed'] else 'FAIL'})")
+    print(f"  4) Saran min_board_score: {e4['recommended_min_board_score']:.1f}")
+    print(f"  => {'PASS' if e4['all_passed'] else 'FAIL'}")
+
+
 def _print_report(res: dict[str, Any]) -> None:
-    print(f"\n=== Tahap C Calibration Report ({res['market'].upper()} | {res['strategy_type']}) ===")
-    print(
-        f"Split: {res['split_mode']} | total={res['n_total']} | "
-        f"val={res['n_validation']} | holdout={res['n_holdout']}"
-    )
+    print(f"\n=== Tahap C Calibration Report ({res['market'].upper()} | {res['strategy_type']} | {res['strategy_version']}) ===")
+    print(f"Split: {res['split_mode']} | filled={res['n_total']} | val={res['n_validation']} | "
+          f"walk-forward OOS={res['n_oos']} | holdout={res['n_holdout']} ({res['holdout_status']})")
     if res["market"] == "idx":
         print(IDX_SURVIVORSHIP_WARNING)
 
-    print("\n--- E2: Top Feature IC (Validation Folds) ---")
-    for r in res["e2_features"][:12]:
-        tag = "PASS" if r["passed"] else "drop"
-        print(
-            f"  [{tag:4s}] {r['feature']:22s} mean_ic={r['mean_ic']:+.4f} "
-            f"icir={r['icir']:+.3f} sign={r['sign_consistency']*100:5.1f}% (folds={r['n_folds']})"
-        )
+    if res.get("fill_rate_by_entry_style"):
+        print("\n--- Fill rate per entry_style (semua sinyal, termasuk NO_FILL) ---")
+        for r in res["fill_rate_by_entry_style"]:
+            print(f"  {r['entry_style']:16s} sinyal={r['n_signals']:5d} terisi={r['n_filled']:5d} ({r['fill_rate_pct']:.1f}%)")
 
-    print("\n--- E3: New ICIR Weights (scoring_weights.technical_v11.{market}) ---")
-    print(f"  fallback_prior={res['e3_used_fallback_weights']}")
+    print("\n--- E2: Top Feature IC (Validation Folds, deskriptif) ---")
+    for r in res["e2_features"][:14]:
+        tag = "PASS" if r["passed"] else "drop"
+        print(f"  [{tag:4s}] {r['feature']:22s} mean_ic={r['mean_ic']:+.4f} "
+              f"icir={r['icir']:+.3f} sign={r['sign_consistency']*100:5.1f}% (folds={r['n_folds']})")
+
+    print("\n--- E3: Kandidat bobot ICIR (dari semua fold validasi) ---")
+    print(f"  fallback_prior={res['e3_used_fallback_weights']}  (JANGAN dipakai kalau E4 walk-forward FAIL)")
     for k, v in res["e3_weights"].items():
         print(f"    {k:16s}: {v:.4f}")
+    for lg in res.get("e3_walk_forward_log", []):
+        top = ", ".join(f"{k}={v:.2f}" for k, v in sorted(lg["weights"].items(), key=lambda kv: -kv[1]) if v > 0)
+        print(f"    fold {lg['test_fold']} <- train {lg['train_folds']}: {top or '-'}")
 
-    e4 = res["e4_report"]
-    print("\n--- E4: Calibration & Monotonicity (Validation) ---")
-    print(
-        f"  1) IC > 0 consistency : {e4['score_ic_positive_ratio']*100:.1f}% "
-        f"({'PASS' if e4['consistency_passed'] else 'FAIL'})"
-    )
-    print(
-        f"  2) Bucket monotonicity: violations={e4['monotonicity_violations']} "
-        f"max_drop={e4['max_violation_pp']:.2f}pp ({'PASS' if e4['monotonicity_passed'] else 'FAIL'})"
-    )
-    for b in e4["buckets"]:
-        print(
-            f"       [{b['score_low']:5.1f} - {b['score_high']:5.1f}] n={b['n']:4d} | "
-            f"TP1-first={b['tp1_first_rate']:5.2f}% | Exp={b['expectancy_r']:+.4f}R"
-        )
-    print(
-        f"  3) Out-of-fold Brier  : cal={e4['brier_calibrated']:.5f} vs base={e4['brier_base_rate']:.5f} "
-        f"({'PASS' if e4['brier_passed'] else 'FAIL'})"
-    )
-    print(f"  4) Recommended min_board_score: {e4['recommended_min_board_score']:.1f}")
-    print(f"  => E4 Overall: {'PASS' if e4['all_passed'] else 'FAIL'}")
+    _print_e4("E4 WALK-FORWARD: skor bobot E3 (bobot dari fold lalu, diuji di fold berikut)", res["e4_report"])
+    _print_e4("E4 PEMBANDING: skor bobot LIVE sekarang (tech_score) di baris OOS yang sama", res["e4_current_weights_report"])
 
     e5s = res["e5_summary"]
     e5c = res["e5_release_check"]
-    print("\n--- E5: Sealed Holdout Gate (Run Once) ---")
-    print(
-        f"  n={e5s['n_filled']} | TP1-first={e5s['tp1_first_rate']:.2f}% (base={e5c['baseline_tp1_first_rate']:.2f}%) | "
-        f"Exp={e5s['expectancy_r']:+.4f}R | PF={e5s['profit_factor']:.3f} | MaxDD={e5s['max_drawdown_r']:.2f}R"
-    )
-    print(f"  => E5 Release Gate (v1.2.0): {'PASS' if e5c['passed'] else 'FAIL'}")
-    if e5c["reasons"]:
-        for reason in e5c["reasons"]:
+    print(f"\n--- E5: Sealed Holdout [{res['holdout_status']}] ---")
+    if res["holdout_status"] == "SEALED":
+        print("  Holdout belum dibuka. Buka SEKALI saja dengan --run-holdout setelah E4 walk-forward PASS.")
+    else:
+        print(f"  n={e5s['n_filled']} | TP1-first={e5s['tp1_first_rate']:.2f}% (base={e5c.get('baseline_tp1_first_rate', 0):.2f}%) | "
+              f"Exp={e5s['expectancy_r']:+.4f}R | PF={e5s['profit_factor']:.3f} | MaxDD={e5s['max_drawdown_r']:.2f}R")
+        print(f"  => E5 Release Gate (v1.2.0): {'PASS' if e5c.get('passed') else 'FAIL'}")
+        for reason in e5c.get("reasons", []):
             print(f"     - {reason}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Tahap C E2-E5 Calibration & Holdout CLI")
+    parser = argparse.ArgumentParser(description="Tahap C E2-E5 Calibration (walk-forward) & Holdout CLI")
     parser.add_argument("--csv", required=True, help="Path to E1 research dataset CSV")
     parser.add_argument("--market", choices=["crypto", "idx"], default=None)
     parser.add_argument("--strategy", default=None)
     parser.add_argument("--baseline-tp1", type=float, default=25.0, help="Random baseline TP1-first %")
     parser.add_argument("--min-bucket-n", type=int, default=30)
     parser.add_argument("--out-json", default=None, help="Optional JSON report output path")
-    parser.add_argument("--upload-calibration", action="store_true", help="Upsert E4 buckets to Supabase score_calibration")
+    parser.add_argument("--run-holdout", action="store_true", help="Buka sealed holdout E5 (sekali per versi)")
+    parser.add_argument("--force-holdout", action="store_true", help="Paksa buka ulang holdout (dicatat di trials.csv)")
+    parser.add_argument("--upload-calibration", action="store_true",
+                        help="Upsert bucket tech_score (bobot live) ke Supabase score_calibration")
     args = parser.parse_args()
 
     load_env()
@@ -839,7 +1008,13 @@ def main() -> None:
     df = pd.read_csv(args.csv)
     market = args.market or str(df["market"].iloc[0])
     strategy = args.strategy or str(df["strategy_type"].iloc[0])
-    strategy_version = str(params.get("strategy_version", "v1.1.0-dev.1"))
+    yaml_version = str(params.get("strategy_version", "unknown"))
+    ds_versions = sorted(set(df["strategy_version"].dropna().astype(str))) if "strategy_version" in df.columns else []
+    if len(ds_versions) > 1:
+        raise SystemExit(f"Dataset berisi beberapa strategy_version {ds_versions} — bangun ulang dataset.")
+    strategy_version = ds_versions[0] if ds_versions else yaml_version
+    if not ds_versions:
+        print(f"[!] Dataset lama tanpa kolom strategy_version -> dianggap {yaml_version}. Sebaiknya bangun ulang dataset.")
 
     res = run_calibration_pipeline(
         df,
@@ -849,21 +1024,25 @@ def main() -> None:
         params=params,
         baseline_tp1_first_rate=args.baseline_tp1,
         min_bucket_n=args.min_bucket_n,
+        run_holdout=args.run_holdout,
+        force_holdout=args.force_holdout,
     )
     _print_report(res)
 
     if args.out_json:
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        out_p.write_text(json.dumps(res, indent=2, default=str), encoding="utf-8")
         print(f"\nSaved JSON report -> {out_p}")
 
     if args.upload_calibration and res["calibration_rows"]:
-        from engine.storage.supabase_repo import SupabaseRepository
+        if strategy_version != yaml_version:
+            raise SystemExit(f"Upload ditolak: dataset {strategy_version} != strategy_params.yaml {yaml_version}.")
+        from engine.storage.supabase_repo import SupabaseRepo
 
-        repo = SupabaseRepository()
+        repo = SupabaseRepo()
         count = repo.upsert_score_calibration(res["calibration_rows"])
-        print(f"Uploaded {count} calibration bucket rows to public.score_calibration.")
+        print(f"Uploaded {count} calibration bucket rows ({strategy_version}) to public.score_calibration.")
 
 
 if __name__ == "__main__":
