@@ -49,6 +49,7 @@ DATASET_COLUMNS = [
     "market",
     "symbol",
     "strategy_type",
+    "strategy_version",
     "direction",
     "candle_ts_ms",
     "candle_iso",
@@ -83,6 +84,7 @@ DATASET_COLUMNS = [
     "fear_greed_index",
     "context_available",
     "outcome",
+    "filled",
     "label_tp1_first",
     "realized_r",
     "mfe_r",
@@ -96,10 +98,17 @@ async def fetch_binance_klines_paginated(
     timeframe: str,
     *,
     years: float = 2.0,
-    max_bars: int = 40_000,
+    max_bars: int | None = None,
 ) -> list[Candle]:
-    """E1: Fetches multi-year closed Binance klines via startTime pagination (vision mirror fallback)."""
+    """
+    E1: Fetches multi-year closed Binance klines via startTime pagination (vision mirror fallback).
+
+    `max_bars=None` (default) fetches the FULL requested window. The old hard cap of 40,000 bars
+    cut 15m history to ~13.7 months even when `--years 2` was requested.
+    """
     dur_ms = tf_duration_ms(timeframe)
+    if max_bars is None:
+        max_bars = int(years * 365 * 86_400_000 / dur_ms) + 2_000
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     start_ms = int((datetime.now(timezone.utc) - timedelta(days=int(years * 365))).timestamp() * 1000)
     spot_base = os.getenv("BINANCE_SPOT_BASE_URL", "https://data-api.binance.vision").rstrip("/")
@@ -266,6 +275,56 @@ def save_candles_cache(path: Path, candles: list[Candle]) -> Path:
     return path
 
 
+def cache_meta_path(path: Path) -> Path:
+    return path.with_suffix(".meta.json")
+
+
+def cache_covers_window(
+    candles: list[Candle],
+    *,
+    start_ms: int,
+    end_ms: int,
+    dur_ms: int,
+) -> bool:
+    """True when cached candles span the requested [start, end] window (with tolerance)."""
+    if not candles:
+        return False
+    window = max(1, end_ms - start_ms)
+    tol = max(7 * 86_400_000, int(window * 0.02), 3 * dur_ms)
+    return candles[0].ts_ms <= start_ms + tol and candles[-1].ts_ms >= end_ms - tol
+
+
+def cache_is_trusted(path: Path, *, years: float, max_age_days: float) -> bool:
+    """
+    A cache written by the uncapped fetcher carries a sidecar meta file. It is trusted (even when a
+    young coin/stock has shorter history than requested) as long as it is fresh enough.
+    """
+    mp = cache_meta_path(path)
+    if not mp.exists():
+        return False
+    try:
+        import json
+
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        if float(meta.get("years", 0)) + 1e-9 < years:
+            return False
+        fetched = datetime.fromisoformat(str(meta["fetched_at"]))
+        return (datetime.now(timezone.utc) - fetched).total_seconds() <= max_age_days * 86_400
+    except Exception:
+        return False
+
+
+def write_cache_meta(path: Path, *, years: float, n_bars: int) -> None:
+    import json
+
+    cache_meta_path(path).write_text(
+        json.dumps(
+            {"years": years, "n_bars": n_bars, "fetched_at": datetime.now(timezone.utc).isoformat(), "capped": False}
+        ),
+        encoding="utf-8",
+    )
+
+
 def _fetch_or_load_candles_log(
     path: Path,
     *,
@@ -406,8 +465,9 @@ def build_dataset_rows_for_symbol(
                 apply_fees=True,
                 after_tp1=after_tp1_mode,
             )
-            if outcome.outcome == "NO_FILL":
-                continue
+            filled = 0 if outcome.outcome == "NO_FILL" else 1
+            # NO_FILL rows are KEPT (filled=0) so research can measure fill rate per entry_style.
+            # Calibration/IC/expectancy must filter `filled == 1` (calibrate_v12 does).
 
             bars_held = 1
             if outcome.exit_ts_ms is not None and outcome.filled_ts_ms is not None and exec_dur > 0:
@@ -423,6 +483,7 @@ def build_dataset_rows_for_symbol(
                     "market": market,
                     "symbol": symbol,
                     "strategy_type": strategy_type,
+                    "strategy_version": d.strategy_version,
                     "direction": d.direction,
                     "candle_ts_ms": d.candle_ts_ms,
                     "candle_iso": datetime.fromtimestamp(d.candle_ts_ms / 1000.0, tz=timezone.utc).isoformat(),
@@ -457,14 +518,16 @@ def build_dataset_rows_for_symbol(
                     "fear_greed_index": fng_val,
                     "context_available": False,
                     "outcome": outcome.outcome,
-                    "label_tp1_first": tp1_first,
+                    "filled": filled,
+                    "label_tp1_first": tp1_first if filled else 0,
                     "realized_r": outcome.realized_r,
                     "mfe_r": outcome.highest_r_reached,
                     "mae_r": outcome.lowest_r_reached,
                     "bars_held": bars_held,
                 }
             )
-            next_allowed[d.direction] = i + cooldown_bars
+            if filled:
+                next_allowed[d.direction] = i + cooldown_bars
 
     return rows
 
@@ -476,6 +539,76 @@ def write_dataset_csv(path: Path, rows: list[dict[str, Any]]) -> Path:
         writer.writeheader()
         writer.writerows(rows)
     return path
+
+
+IDX_LIQUID_FALLBACK = [
+    "BBCA", "BBRI", "BMRI", "BBNI", "TLKM", "ASII", "AMMN", "BREN", "GOTO", "ADRO",
+    "ANTM", "MDKA", "UNTR", "ICBP", "INDF", "CPIN", "PGAS", "PTBA", "ITMG", "MEDC",
+    "INCO", "BRIS", "KLBF", "UNVR", "AMRT", "TPIA", "BRPT", "SMGR", "EXCL", "ISAT",
+    "TOWR", "INKP", "AKRA", "MBMA", "NCKL", "ARTO", "BUKA", "CTRA", "BSDE", "PWON",
+    "JSMR", "MAPI", "ACES", "ERAA", "HRUM", "INTP", "TKIM", "MIKA", "ESSA", "SIDO",
+]
+
+
+async def _load_idx_liquid_symbols(top_n: int, params: dict[str, Any], cache_dir: Path) -> list[str]:
+    """
+    IDX research universe ranked by 20-day average traded value (Rp), not alphabetically.
+
+    The old seed loader took the first N lines of idx_tickers.txt (A-tickers only), which produced
+    a 2-row IDX swing dataset. This applies the same stage-1 liquidity filter as the live runner
+    (price >= min, value >= min, FCA excluded when Supabase is reachable) and caches the ranking
+    for 7 days. NOTE: ranking uses CURRENT liquidity -> survivorship/look-ahead bias in research.
+    """
+    import json
+
+    rank_path = cache_dir / "idx_liquidity_rank.json"
+    if rank_path.exists():
+        try:
+            data = json.loads(rank_path.read_text(encoding="utf-8"))
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(data["computed_at"])
+            if age.total_seconds() <= 7 * 86_400 and len(data.get("codes", [])) >= min(top_n, 10):
+                return [f"{c}.JK" for c in data["codes"][:top_n]]
+        except Exception:
+            pass
+
+    cfg = params["stage1_filters"]["idx"]
+    fca: set[str] = set()
+    try:
+        from engine.storage.supabase_repo import SupabaseRepo
+
+        repo = SupabaseRepo()
+        if repo.enabled:
+            fca = set(repo.fetch_reference_list("FCA") or set())
+    except Exception as exc:
+        logger.warning("FCA list unavailable (%r); FCA stocks are not excluded", exc)
+
+    codes: list[str] = []
+    try:
+        from engine.providers.yfinance_idx import YFinanceIdxProvider
+
+        prov = YFinanceIdxProvider(
+            chunk_size=int(cfg.get("batch_chunk_size", 45)),
+            chunk_delay_sec=float(cfg.get("batch_delay_sec", 2.5)),
+            min_avg_daily_value_idr=float(cfg["min_avg_daily_value_20d_idr"]),
+            min_price_idr=float(cfg["min_price_idr"]),
+            fca_codes=fca,
+            include_illiquid=False,
+        )
+        print("[E1] Ranking likuiditas IDX (download 1D semua saham, ~1-3 menit)...", flush=True)
+        cands, _ = await prov.fetch_universe_with_1d_candles()
+        codes = [c.base_code for c in cands if c.is_liquid]
+    except Exception as exc:
+        logger.warning("IDX liquidity ranking failed (%r); using static liquid fallback list", exc)
+
+    if len(codes) < min(top_n, 10):
+        print("[E1] PERINGATAN: ranking likuiditas gagal -> pakai daftar statis saham likuid.", flush=True)
+        codes = [c for c in IDX_LIQUID_FALLBACK if c not in fca]
+    else:
+        rank_path.parent.mkdir(parents=True, exist_ok=True)
+        rank_path.write_text(
+            json.dumps({"computed_at": datetime.now(timezone.utc).isoformat(), "codes": codes}), encoding="utf-8"
+        )
+    return [f"{c}.JK" for c in codes[:top_n]]
 
 
 def _load_idx_seed_symbols(top_n: int) -> list[str]:
@@ -519,17 +652,28 @@ async def _fetch_or_download_candles(
     years: float,
     cache_dir: Path,
     use_cache: bool,
+    cache_max_age_days: float = 30.0,
 ) -> tuple[list[Candle], str]:
     cpath = ohlcv_cache_path(market, symbol, timeframe, years, cache_dir=cache_dir)
     cached = _fetch_or_load_candles_log(cpath, use_cache=use_cache)
     if cached is not None:
-        return cached, "CACHE"
+        if cache_is_trusted(cpath, years=years, max_age_days=cache_max_age_days):
+            return cached, "CACHE"
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        start_ms = now_ms - int(years * 365 * 86_400_000)
+        dur_ms = tf_duration_ms(timeframe)
+        end_ms = now_ms - (5 * 86_400_000 if market == "idx" else 2 * dur_ms)
+        if cache_covers_window(cached, start_ms=start_ms, end_ms=end_ms, dur_ms=dur_ms):
+            return cached, "CACHE"
+        # Old caches (40k-bar cap era) stop ~10 months early -> refetch the full window.
+        logger.info("Cache %s does not cover the %sy window; refetching", cpath.name, years)
     if market == "crypto":
         candles = await fetch_binance_klines_paginated(symbol, timeframe, years=years)
     else:
-        candles = await fetch_idx_5y_candles(symbol, years=int(years))
+        candles = await fetch_idx_5y_candles(symbol, years=int(max(1, round(years))))
     if use_cache and candles:
         save_candles_cache(cpath, candles)
+        write_cache_meta(cpath, years=years, n_bars=len(candles))
     return candles, "DL"
 
 
@@ -584,7 +728,12 @@ async def _main_async(args: argparse.Namespace) -> None:
             cands = await prov.fetch_universe()
             symbols = [c.symbol for c in cands[: args.top_n]]
         else:
-            symbols = _load_idx_seed_symbols(args.top_n)
+            symbols = await _load_idx_liquid_symbols(args.top_n, params, cache_dir)
+            print(
+                "[E1] PERINGATAN SURVIVORSHIP BIAS: universe IDX diambil dari saham yang likuid HARI INI; "
+                "saham yang delisting/turun likuiditas di masa lalu tidak ikut -> hasil backtest cenderung optimis.",
+                flush=True,
+            )
 
         print(
             f"[E1] Membangun dataset {market.upper()} {strategy} untuk {len(symbols)} simbol "
