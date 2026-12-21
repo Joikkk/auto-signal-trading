@@ -15,7 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
-import { TradingChart } from "@/components/chart/TradingChart";
+import { TradingChart, type TradeMarker } from "@/components/chart/TradingChart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { ChartZoneOverlay, Market } from "@/lib/types";
 
@@ -137,6 +137,57 @@ function outcomeBadgeClass(outcome: string, statusCat: StatusCategory): string {
   return "border-slate-700 bg-slate-800 text-slate-300";
 }
 
+function parseMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : null;
+}
+
+/** Entry, TP1/TP2 and exit arrows for the evaluation chart (times are forward-test candle close times). */
+function buildTradeMarkers(row: PerfJoinRow): TradeMarker[] {
+  const sig = row.signals;
+  if (!sig) return [];
+  const dir = sig.direction;
+  const fillMs = parseMs(row.filled_at);
+  if (fillMs === null || row.fill_price === null) return [];
+  const fill = Number(row.fill_price);
+  const markers: TradeMarker[] = [
+    { timeMs: fillMs, price: fill, kind: "entry", label: dir === "LONG" ? "▲ ENTRY" : "▼ ENTRY", direction: dir, tone: "entry" },
+  ];
+  const tp1Ms = parseMs(row.tp1_hit_at);
+  if (tp1Ms !== null) markers.push({ timeMs: tp1Ms, price: Number(sig.tp1), kind: "tp", label: "TP1", direction: dir, tone: "win" });
+  const tp2Ms = parseMs(row.tp2_hit_at);
+  if (tp2Ms !== null) markers.push({ timeMs: tp2Ms, price: Number(sig.tp2), kind: "tp", label: "TP2", direction: dir, tone: "win" });
+
+  if (RESOLVED_OUTCOMES.has(row.outcome)) {
+    const exitMs = parseMs(row.exit_at ?? row.resolved_at ?? row.tp3_hit_at);
+    if (exitMs !== null) {
+      let price: number | null = null;
+      let label = "EXIT";
+      let tone: TradeMarker["tone"] = "neutral";
+      if (row.outcome === "SL") {
+        price = Number(sig.stop_loss);
+        label = "EXIT SL";
+        tone = "loss";
+      } else if (row.outcome === "TP3") {
+        price = Number(sig.tp3);
+        label = "EXIT TP3";
+        tone = "win";
+      } else if (row.outcome === "TP1_BE" || row.outcome === "TP2_BE") {
+        price = fill;
+        label = "EXIT BEP";
+        tone = "neutral";
+      } else if (row.outcome === "TIMEOUT") {
+        price = null; // closed at that candle's close
+        label = "EXIT TIMEOUT";
+        tone = (row.realized_r ?? 0) >= 0 ? "win" : "loss";
+      }
+      markers.push({ timeMs: exitMs, price, kind: "exit", label, direction: dir, tone });
+    }
+  }
+  return markers;
+}
+
 function exitSummaryText(row: PerfJoinRow): string {
   const sig = row.signals;
   if (!sig) return row.outcome;
@@ -166,6 +217,16 @@ export default function PerformancePage() {
   const [baselines, setBaselines] = useState<BaselineRow[]>([]);
   const [page, setPage] = useState(1);
   const [selectedRow, setSelectedRow] = useState<PerfJoinRow | null>(null);
+  const selectedMarkers = useMemo(() => (selectedRow ? buildTradeMarkers(selectedRow) : []), [selectedRow]);
+  const selectedFocus = useMemo(() => {
+    if (!selectedRow) return undefined;
+    const from = parseMs(selectedRow.filled_at) ?? parseMs(selectedRow.signals?.created_at);
+    if (from === null) return undefined;
+    const to = RESOLVED_OUTCOMES.has(selectedRow.outcome)
+      ? parseMs(selectedRow.exit_at ?? selectedRow.resolved_at)
+      : null;
+    return { fromMs: from, toMs: to };
+  }, [selectedRow]);
   const [loading, setLoading] = useState(true);
 
   // Discover available strategy_versions & default to latest
@@ -1128,6 +1189,8 @@ export default function PerformancePage() {
 
               <TradingChart
                 key={`${selectedRow.signal_id}-${selectedRow.signals.timeframe}`}
+                tradeMarkers={selectedMarkers}
+                focusRange={selectedFocus}
                 market={selectedRow.signals.market}
                 symbol={selectedRow.signals.assets?.symbol ?? ""}
                 defaultTimeframe={selectedRow.signals.timeframe}

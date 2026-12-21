@@ -5,6 +5,16 @@ import { init, dispose, LineType, type Chart, type KLineData } from "klinecharts
 import { Trash2 } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { ChartZoneOverlay, Market } from "@/lib/types";
+import {
+  TRADE_MARKER_OVERLAY,
+  ensureTradeMarkerOverlay,
+  findCandleIndex,
+  markerBelow,
+  markerColor,
+  type TradeMarker,
+} from "./tradeMarkers";
+
+export type { TradeMarker } from "./tradeMarkers";
 
 export interface SignalOverlayProps {
   entryMin: number;
@@ -18,6 +28,36 @@ export interface SignalOverlayProps {
 }
 
 const CRYPTO_TFS = ["5m", "15m", "1h", "4h", "1d", "1w"];
+const TF_MS: Record<string, number> = {
+  "5m": 300_000,
+  "15m": 900_000,
+  "1h": 3_600_000,
+  "4h": 14_400_000,
+  "1d": 86_400_000,
+  "1w": 604_800_000,
+};
+const BINANCE_MAX_LIMIT = 1000;
+const FOCUS_PAD_BARS = 60;
+
+/**
+ * Crypto kline request. With a focus range (evaluation of a past trade) the window is placed so the
+ * entry candle (and the exit when it fits in 1000 bars) is loaded; `live` = window ends at now.
+ */
+function cryptoKlineQuery(tf: string, focusFrom?: number, focusTo?: number | null): { qs: string; live: boolean } {
+  const step = TF_MS[tf] ?? 3_600_000;
+  if (!focusFrom) return { qs: "limit=300", live: true };
+  const now = Date.now();
+  const end = focusTo ?? now;
+  const spanBars = Math.ceil((end - focusFrom) / step);
+  if (spanBars + 2 * FOCUS_PAD_BARS <= BINANCE_MAX_LIMIT) {
+    const endTime = Math.min(now, end + FOCUS_PAD_BARS * step);
+    const live = endTime >= now - step;
+    return { qs: live ? `limit=${BINANCE_MAX_LIMIT}` : `endTime=${endTime}&limit=${BINANCE_MAX_LIMIT}`, live };
+  }
+  // Very long trade: anchor on the entry so it is always visible
+  const startTime = focusFrom - FOCUS_PAD_BARS * step;
+  return { qs: `startTime=${startTime}&limit=${BINANCE_MAX_LIMIT}`, live: false };
+}
 const IDX_TFS = ["1d", "1w", "1h", "15m", "5m"];
 const INDICATORS = ["EMA", "MA", "BOLL", "VOL", "RSI", "MACD", "KDJ"] as const;
 const DRAW_TOOLS = [
@@ -28,6 +68,13 @@ const DRAW_TOOLS = [
   { id: "parallelStraightLine", label: "Channel" },
 ] as const;
 
+function formatPrice(v: number): string {
+  if (!Number.isFinite(v)) return "";
+  const abs = Math.abs(v);
+  const digits = abs >= 1000 ? 0 : abs >= 10 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8;
+  return v.toLocaleString("en-US", { maximumFractionDigits: digits });
+}
+
 export function TradingChart({
   market,
   symbol,
@@ -35,6 +82,8 @@ export function TradingChart({
   signalOverlay,
   onLivePrice,
   onCandlesLoaded,
+  tradeMarkers,
+  focusRange,
 }: {
   market: Market;
   symbol: string;
@@ -42,6 +91,10 @@ export function TradingChart({
   signalOverlay?: SignalOverlayProps;
   onLivePrice?: (price: number) => void;
   onCandlesLoaded?: (candles: KLineData[], timeframe: string) => void;
+  /** Entry / TP / exit arrows on the exact candles (Performance evaluation). */
+  tradeMarkers?: TradeMarker[];
+  /** Load history around this trade instead of only the latest 300 candles (crypto). */
+  focusRange?: { fromMs: number; toMs: number | null };
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
@@ -53,10 +106,16 @@ export function TradingChart({
   const [showSignalLines, setShowSignalLines] = useState(true);
   const [showSrZones, setShowSrZones] = useState(true);
   const [statusMsg, setStatusMsg] = useState<string>("Memuat chart...");
+  const [showMarkers, setShowMarkers] = useState(true);
+  const [loadedRows, setLoadedRows] = useState<KLineData[]>([]);
+  const [markerNote, setMarkerNote] = useState<string>("");
+  const focusFrom = focusRange?.fromMs;
+  const focusTo = focusRange?.toMs ?? null;
 
   // 1. Initialize KLineChart instance
   useEffect(() => {
     if (!containerRef.current) return;
+    ensureTradeMarkerOverlay();
     const chart = init(containerRef.current, {
       styles: {
         grid: {
@@ -118,9 +177,10 @@ export function TradingChart({
       setStatusMsg(`Memuat ${symbol} (${tf})...`);
       try {
         let rows: KLineData[] = [];
+        const query = cryptoKlineQuery(tf, focusFrom, focusTo);
         if (market === "crypto") {
           const resp = await fetch(
-            `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=300`
+            `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&${query.qs}`
           );
           if (resp.ok) {
             const raw = (await resp.json()) as Array<Array<string | number>>;
@@ -164,12 +224,19 @@ export function TradingChart({
             : 8;
         chart.setPriceVolumePrecision(pricePrecision, market === "idx" ? 0 : 2);
         chart.applyNewData(rows);
+        setLoadedRows(rows);
         onLivePrice?.(lastClose);
         onCandlesLoaded?.(rows, tf);
-        setStatusMsg(market === "crypto" ? "Live WebSocket (Binance Vision)" : `Snapshot IDX (${tf})`);
+        setStatusMsg(
+          market === "crypto"
+            ? query.live
+              ? "Live WebSocket (Binance Vision)"
+              : "Histori di sekitar trade (Binance Vision)"
+            : `Snapshot IDX (${tf})`
+        );
 
-        // Connect live WebSocket for Crypto
-        if (market === "crypto") {
+        // Connect live WebSocket for Crypto (only when the loaded window reaches the present)
+        if (market === "crypto" && query.live) {
           ws = new WebSocket(
             `wss://data-stream.binance.vision/ws/${symbol.toLowerCase()}@kline_${tf}`
           );
@@ -203,7 +270,7 @@ export function TradingChart({
       cancelled = true;
       if (ws) ws.close();
     };
-  }, [market, symbol, tf, onLivePrice]);
+  }, [market, symbol, tf, onLivePrice, focusFrom, focusTo]);
 
   // 3. Apply programmatic Signal & S&R Overlays
   useEffect(() => {
@@ -244,6 +311,56 @@ export function TradingChart({
       });
     }
   }, [signalOverlay, showSignalLines, showSrZones]);
+
+  // 4. Entry / TP / Exit arrows pinned to the exact candles
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.removeOverlay({ groupId: "trade_markers" });
+    setMarkerNote("");
+    if (!tradeMarkers?.length || loadedRows.length === 0 || !showMarkers) return;
+
+    let missing = 0;
+    let entryIdx = -1;
+    let lastIdx = -1;
+    for (const m of tradeMarkers) {
+      const idx = findCandleIndex(loadedRows, m.timeMs);
+      if (idx < 0) {
+        missing += 1;
+        continue;
+      }
+      const row = loadedRows[idx];
+      const below = markerBelow(m);
+      const price = m.price ?? row.close;
+      chart.createOverlay({
+        name: TRADE_MARKER_OVERLAY,
+        groupId: "trade_markers",
+        lock: true,
+        points: [{ timestamp: row.timestamp, value: below ? row.low : row.high }],
+        extendData: {
+          text: `${m.label} ${formatPrice(price)}`,
+          color: markerColor(m.tone),
+          below,
+        },
+      });
+      if (m.kind === "entry") entryIdx = idx;
+      lastIdx = Math.max(lastIdx, idx);
+    }
+    if (missing > 0) {
+      setMarkerNote(
+        missing === tradeMarkers.length
+          ? "Candle entry/exit di luar data chart TF ini — coba TF lain."
+          : "Sebagian penanda di luar data chart TF ini."
+      );
+    }
+    if (entryIdx >= 0) {
+      // scrollToTimestamp pins a candle to the right edge: aim a little past the exit so the whole
+      // trade (entry -> exit) is in view, but never so far that the entry scrolls off the left side.
+      const span = Math.max(0, lastIdx - entryIdx);
+      const target = Math.min(loadedRows.length - 1, entryIdx + Math.min(span + 15, 70));
+      chart.scrollToTimestamp(loadedRows[target].timestamp, 0);
+    }
+  }, [tradeMarkers, loadedRows, showMarkers]);
 
   const toggleIndicator = (name: string) => {
     const chart = chartRef.current;
@@ -339,8 +456,19 @@ export function TradingChart({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 md:justify-end md:gap-3">
-          {signalOverlay && (
+          {(signalOverlay || (tradeMarkers?.length ?? 0) > 0) && (
             <div className="flex items-center gap-3">
+              {tradeMarkers?.length ? (
+                <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={showMarkers}
+                    onChange={(e) => setShowMarkers(e.target.checked)}
+                    className="h-4 w-4 accent-sky-500 md:h-3.5 md:w-3.5"
+                  />
+                  <span>Entry/Exit</span>
+                </label>
+              ) : null}
               <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
                 <input
                   type="checkbox"
@@ -361,7 +489,10 @@ export function TradingChart({
               </label>
             </div>
           )}
-          <span className="truncate text-[10px] text-slate-500 md:text-[11px]">{statusMsg}</span>
+          <span className="truncate text-[10px] text-slate-500 md:text-[11px]">
+            {statusMsg}
+            {markerNote ? ` • ${markerNote}` : ""}
+          </span>
         </div>
       </div>
 
