@@ -189,6 +189,19 @@ strategies:
     max_hold_trading_days_idx: 20
     combined_weights: { crypto: [0.70, 0.30], idx: [0.60, 0.40] }
 
+scoring:
+  zone_sr_touches_bonus: false   # E2: sr_touches IC -0.14 -> no more +8/+15 zone points for many touches
+
+# Tahap C E2 evidence filters. OFF until filter_study shows OUT-OF-SAMPLE improvement.
+# Set enabled: true and fill ONLY the thresholds filter_study recommends (null = off).
+evidence_filters:
+  enabled: false
+  crypto_max_fees_r: null     # e.g. 0.15  (fees_r IC -0.42)
+  idx_max_fees_r: null
+  min_headroom_r: null        # e.g. 1.0   (headroom_r IC +0.25)
+  min_adx_setup: null         # e.g. 20    (adx_setup IC +0.15)
+  max_sr_touches: null        # e.g. 2     (sr_touches IC -0.14)
+
 scoring_weights:
   technical:
     mtf: 0.25

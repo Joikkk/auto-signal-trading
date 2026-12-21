@@ -59,7 +59,10 @@ def score_zone_quality_v11(
     zone_width_atr: float,
     sr_touches: int,
     fib_depth: float | None,
+    sr_touches_bonus: bool = True,
 ) -> tuple[float, dict[str, float]]:
+    """`sr_touches_bonus=False` (live default since v1.1.0-dev.2): Tahap C E2 found sr_touches has
+    NEGATIVE IC (-0.14), so many touches no longer add zone-quality points."""
     pts: dict[str, float] = {}
     if is_breakout:
         pts["breakout_displacement"] = 35.0
@@ -86,7 +89,9 @@ def score_zone_quality_v11(
     else:
         pts["zone_width"] = 0.0
 
-    if sr_touches >= 3:
+    if not sr_touches_bonus:
+        pts["sr_touches"] = 0.0
+    elif sr_touches >= 3:
         pts["sr_touches"] = 15.0
     elif sr_touches == 2:
         pts["sr_touches"] = 8.0

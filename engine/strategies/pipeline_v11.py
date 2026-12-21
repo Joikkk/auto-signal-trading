@@ -38,6 +38,7 @@ from engine.strategies.triggers import (
     evaluate_watch_zone_limit,
     make_setup_set_id,
 )
+from engine.strategies.evidence_filters import evidence_filter_reject
 from engine.strategies.vetoes import evaluate_vetoes
 
 
@@ -415,6 +416,7 @@ def evaluate_strategy_v11(
             zone_width_atr=zone_width_atr,
             sr_touches=sr_touches,
             fib_depth=trig.retrace_depth,
+            sr_touches_bonus=bool(params.get("scoring", {}).get("zone_sr_touches_bonus", False)),
         )
         s_trig, p_trig = score_trigger_v11(
             trigger_type=trig.trigger_type,
@@ -457,6 +459,15 @@ def evaluate_strategy_v11(
         tech_score, norm_weights = compute_technical_score_v11(sub_scores, params, market=market)
 
         # --- Lapis 7 (SC2): Publish gates (bypassed in E1 research_mode to avoid IC truncation bias) ---
+        if not research_mode and evidence_filter_reject(
+            market=market,
+            fees_r=float(plan_meta.get("fees_r", 0.0)),
+            headroom_r=plan_meta.get("headroom_r"),
+            adx_setup=adx_setup,
+            sr_touches=sr_touches,
+            params=params,
+        ):
+            continue
         if not research_mode and tech_score < min_tech_score:
             continue
 
