@@ -8,7 +8,7 @@ import { TopBar } from "@/components/TopBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
-import { findCalibrationBucket, isWatchZoneLimit } from "@/lib/calibration";
+import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { IdxFundamentalRow, ScoreCalibrationRow, SignalRow } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
@@ -121,6 +121,7 @@ export default function SignalDetailPage() {
     tp1: Number(signal.tp1),
     currentPrice: currentPx,
     expiresAt: signal.expires_at,
+    missedRatio: missedRatioFor(signal),
   });
   const calBucket = findCalibrationBucket(calibrationRows, signal);
   const isLimitWatch = isWatchZoneLimit(signal);

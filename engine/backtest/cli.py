@@ -14,6 +14,7 @@ import pandas as pd
 
 from engine.config_loader import get_data_dir, load_env, load_strategy_params
 from engine.evaluation.simulator import TradeOutcome, simulate_signal_outcome, summarize_outcomes
+from engine.evaluation.validity import effective_missed_ratio, entry_style_of
 from engine.indicators.ta_core import add_core_indicators, candles_to_df
 from engine.providers.base import Candle
 from engine.providers.binance_futures_provider import BinanceFuturesProvider
@@ -236,7 +237,7 @@ def run_backtest_on_candles(
                 future_candles=candles[i + 1 :],
                 ttl_bars=ttl_bars,
                 max_hold_bars=hold_bars,
-                missed_ratio=float(params["general"]["missed_progress_ratio"]),
+                missed_ratio=effective_missed_ratio(entry_style_of(draft.rule_breakdown), params),
                 fees_cfg=params.get("fees"),
                 apply_fees=True,
                 after_tp1=after_tp1_mode,
@@ -415,7 +416,7 @@ def run_multi_symbol_backtest(
                 future_candles=candles[i + 1 :],
                 ttl_bars=ttl_bars,
                 max_hold_bars=hold_bars,
-                missed_ratio=float(params["general"]["missed_progress_ratio"]),
+                missed_ratio=effective_missed_ratio(entry_style_of(draft.rule_breakdown), params),
                 fees_cfg=params.get("fees"),
                 apply_fees=True,
                 after_tp1=after_tp1_mode,

@@ -18,7 +18,12 @@ from engine.evaluation.candle_feed import (
     select_candles_for_signal,
 )
 from engine.evaluation.trade_monitor import evaluate_active_trade
-from engine.evaluation.validity import compute_signal_deadlines, evaluate_signal_validity
+from engine.evaluation.validity import (
+    compute_signal_deadlines,
+    effective_missed_ratio,
+    entry_style_of,
+    evaluate_signal_validity,
+)
 from engine.indicators.regime import evaluate_regime_series, update_regime_with_hysteresis
 from engine.indicators.resample import drop_partial_idx_1d_bar, resample_weekly
 from engine.indicators.ta_core import candles_to_df
@@ -623,7 +628,6 @@ async def run_candle_eval_cycle(
     if not repo.enabled:
         return
     now = datetime.now(timezone.utc)
-    missed_ratio = float(params["general"]["missed_progress_ratio"])
     near_sl_ratio = float(params["general"]["near_sl_warning_ratio"])
     tf = "5m" if market == "crypto" else "1d"
 
@@ -710,7 +714,7 @@ async def run_candle_eval_cycle(
             candle_low=min_low,
             now=now,
             expires_at=expires_at,
-            missed_ratio=missed_ratio,
+            missed_ratio=effective_missed_ratio(entry_style_of(sig.get("rule_breakdown")), params),
             near_sl_ratio=near_sl_ratio,
         )
         if res.status != sig["validity_status"]:
@@ -729,7 +733,7 @@ async def run_candle_eval_cycle(
             candles_by_sym.get(sym, []),
             timeframe=tf,
             fees_cfg=params.get("fees"),
-            missed_ratio=missed_ratio,
+            missed_ratio=effective_missed_ratio(entry_style_of(sig.get("rule_breakdown")), params),
         )
         if update:
             repo.update_signal_performance(str(perf["signal_id"]), update)

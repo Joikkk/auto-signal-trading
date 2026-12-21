@@ -10,6 +10,15 @@ export function isWatchZoneLimit(signal: SignalRow): boolean {
 }
 
 /**
+ * MISSED level (fraction from entry to TP1) used by live validity in the browser.
+ * Mirrors engine `effective_missed_ratio`: limit/Watch Zone entries are only MISSED once TP1 is
+ * reached before fill; market-style entries keep the default 0.45.
+ */
+export function missedRatioFor(signal: SignalRow): number {
+  return isWatchZoneLimit(signal) ? 1.0 : 0.45;
+}
+
+/**
  * Finds the matching E4 empirical score calibration bucket for a signal.
  * Prefers exact strategy_version match; falls back to latest bucket for (market, strategy_type).
  */

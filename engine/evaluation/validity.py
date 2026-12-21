@@ -8,6 +8,34 @@ from zoneinfo import ZoneInfo
 WIB = ZoneInfo("Asia/Jakarta")
 
 
+LIMIT_ENTRY_STYLES = frozenset({"limit_watch", "zone_limit"})
+
+
+def entry_style_of(rule_breakdown: Any) -> str | None:
+    """Returns rule_breakdown['plan']['entry_style'] when present (v1.1 drafts / signal rows)."""
+    if not isinstance(rule_breakdown, dict):
+        return None
+    plan = rule_breakdown.get("plan")
+    if isinstance(plan, dict) and plan.get("entry_style"):
+        return str(plan["entry_style"])
+    return None
+
+
+def effective_missed_ratio(entry_style: str | None, params: dict[str, Any]) -> float:
+    """
+    MISSED level as a fraction of the way from entry to TP1.
+
+    Market-style entries keep `general.missed_progress_ratio` (0.45). Limit / Watch Zone entries
+    are published while price is still ABOVE the zone (up to `watch_zone_max_dist_atr`), so the
+    0.45 rule marked ~9 of 10 of them MISSED at birth. With `entry.watch_zone_missed_at_tp1`
+    (default true) a resting limit order is only MISSED when price reaches TP1 before filling.
+    """
+    base = float(params.get("general", {}).get("missed_progress_ratio", 0.45))
+    if entry_style in LIMIT_ENTRY_STYLES and bool(params.get("entry", {}).get("watch_zone_missed_at_tp1", True)):
+        return 1.0
+    return base
+
+
 @dataclass(frozen=True)
 class ValidityResult:
     status: str  # IDEAL | LATE | MISSED | INVALIDATED | EXPIRED

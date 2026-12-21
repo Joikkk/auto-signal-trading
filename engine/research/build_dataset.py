@@ -32,6 +32,7 @@ import yfinance as yf
 from engine.backtest.cli import _bars_for_strategy, tf_duration_ms
 from engine.config_loader import load_env, load_strategy_params
 from engine.evaluation.simulator import simulate_signal_outcome
+from engine.evaluation.validity import effective_missed_ratio, entry_style_of
 from engine.indicators.regime import evaluate_regime_series
 from engine.indicators.resample import resample_weekly
 from engine.indicators.ta_core import add_core_indicators, candles_to_df
@@ -322,7 +323,6 @@ def build_dataset_rows_for_symbol(
     reg_cache: dict[int, str] = {}
 
     after_tp1_mode = str(params.get("management", {}).get("after_tp1", "breakeven"))
-    missed_ratio = float(params["general"]["missed_progress_ratio"])
     emitted_sets: set[str] = set()
     next_allowed: dict[str, int] = {}
     rows: list[dict[str, Any]] = []
@@ -401,7 +401,7 @@ def build_dataset_rows_for_symbol(
                 future_candles=exec_candles[i + 1 :],
                 ttl_bars=ttl_bars,
                 max_hold_bars=hold_bars,
-                missed_ratio=missed_ratio,
+                missed_ratio=effective_missed_ratio(entry_style_of(d.rule_breakdown), params),
                 fees_cfg=params.get("fees"),
                 apply_fees=True,
                 after_tp1=after_tp1_mode,

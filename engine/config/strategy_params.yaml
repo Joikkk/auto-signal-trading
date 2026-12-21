@@ -86,6 +86,7 @@ entry:
   band_atr: 0.5
   allow_watch_zone: true
   watch_zone_max_dist_atr: 2.5
+  watch_zone_missed_at_tp1: true   # limit_watch/zone_limit: MISSED only if TP1 is reached before fill
 
 sl:
   include_fib_invalidation: false

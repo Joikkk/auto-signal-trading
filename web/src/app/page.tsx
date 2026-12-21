@@ -6,7 +6,7 @@ import { LineChart, Lock, SlidersHorizontal, Star } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
-import { findCalibrationBucket, isWatchZoneLimit } from "@/lib/calibration";
+import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase";
 import type { AssetRow, Market, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
@@ -420,6 +420,7 @@ export default function HomePage() {
                     tp1: Number(s.tp1),
                     currentPrice: Number(curPrice),
                     expiresAt: s.expires_at,
+                    missedRatio: missedRatioFor(s),
                   });
                   const calBucket = findCalibrationBucket(calibrationRows, s);
                   const isLimitWatch = isWatchZoneLimit(s);
@@ -622,6 +623,7 @@ export default function HomePage() {
                         tp1: Number(s.tp1),
                         currentPrice: Number(curPrice),
                         expiresAt: s.expires_at,
+                        missedRatio: missedRatioFor(s),
                       });
                       const calBucket = findCalibrationBucket(calibrationRows, s);
                       const isLimitWatch = isWatchZoneLimit(s);
