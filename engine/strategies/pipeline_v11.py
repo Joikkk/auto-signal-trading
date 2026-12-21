@@ -42,6 +42,29 @@ from engine.strategies.evidence_filters import evidence_filter_reject
 from engine.strategies.vetoes import evaluate_vetoes
 
 
+_MISS = object()
+
+
+def _window_key(df: pd.DataFrame) -> tuple[int, int, int, float]:
+    if df is None or len(df) == 0:
+        return (0, 0, 0, 0.0)
+    ts = df["ts_ms"].to_numpy()
+    return (len(df), int(ts[0]), int(ts[-1]), float(df["close"].to_numpy()[-1]))
+
+
+def _cached(cache: dict[str, Any] | None, key: tuple[Any, ...], compute: Any) -> Any:
+    """Keeps only the LATEST value per slot (slot = key without the window part): O(1) memory."""
+    if cache is None:
+        return compute()
+    slot = key[:-1]
+    hit = cache.get(slot, _MISS)
+    if hit is not _MISS and hit[0] == key[-1]:
+        return hit[1]
+    val = compute()
+    cache[slot] = (key[-1], val)
+    return val
+
+
 def evaluate_strategy_v11(
     *,
     market: str,
@@ -62,11 +85,17 @@ def evaluate_strategy_v11(
     emitted_set_ids: set[str] | None = None,
     research_mode: bool = False,
     defer_board_gate: bool = False,
+    htf_cache: dict[str, Any] | None = None,
 ) -> list[SignalDraft]:
     """
     v1.1 deterministic entry pipeline (Lapis 1–7).
     Coexists with v1.0 `evaluate_strategy` so backtester M6 can compare v1_0 vs v1_1.
     Enforces I2: market == 'idx' evaluates LONG only.
+
+    `htf_cache` (research/backtest speed-up, never used live): a dict owned by ONE symbol's
+    bar-by-bar loop. Results that depend only on the Setup/Bias windows (S/R zones, pivots, trends,
+    BOS->impulse->OB->Fib->confluence chain) are reused while those windows are unchanged
+    (e.g. 4 consecutive 15m bars share one closed 1h window). Output is identical with or without it.
     """
     if exec_df is None or len(exec_df) < 35:
         return []
@@ -112,18 +141,43 @@ def evaluate_strategy_v11(
     max_sr_w = float(ind_cfg.get("sr_max_zone_width_atr", 1.0))
     major_touches = int(ind_cfg.get("major_sr_min_touches", 3))
 
-    setup_sr = build_sr_zones(sdf.tail(300), n_setup, merge_mult, major_touches, is_higher_tf=True, max_zone_width_atr=max_sr_w)
-    bias_sr = build_sr_zones(bdf.tail(300), n_bias, merge_mult, major_touches, is_higher_tf=True, max_zone_width_atr=max_sr_w)
+    use_long_proxy = str(tf_cfg.get("bias", "")) == "1d_ema50_200"
+    setup_key = ("setup", market, strategy_type, _window_key(sdf))
+    bias_key = ("bias", market, strategy_type, _window_key(bdf))
+
+    def _compute_setup() -> tuple[Any, ...]:
+        s300 = sdf.tail(300)
+        return (
+            tuple(build_sr_zones(s300, n_setup, merge_mult, major_touches, is_higher_tf=True, max_zone_width_atr=max_sr_w)),
+            tuple(get_role_pivots(s300, "setup", params)),
+            detect_structural_trend(s300, window_n=n_setup),
+        )
+
+    def _compute_bias() -> tuple[Any, ...]:
+        b300 = bdf.tail(300)
+        return (
+            tuple(build_sr_zones(b300, n_bias, merge_mult, major_touches, is_higher_tf=True, max_zone_width_atr=max_sr_w)),
+            tuple(get_role_pivots(b300, "bias", params)),
+            get_tf_trend_status(bdf, long_term=use_long_proxy),
+        )
+
+    setup_sr_t, setup_pivots_t, setup_struct_trend = _cached(htf_cache, setup_key, _compute_setup)
+    bias_sr_t, bias_pivots_t, bias_trend = _cached(htf_cache, bias_key, _compute_bias)
+    setup_sr = list(setup_sr_t)
+    bias_sr = list(bias_sr_t)
+    setup_pivots = list(setup_pivots_t)
+    bias_pivots = list(bias_pivots_t)
     all_htf_sr = setup_sr + bias_sr
     major_zones = [z for z in all_htf_sr if z.is_major]
-    setup_pivots = get_role_pivots(sdf.tail(300), "setup", params)
-    bias_pivots = get_role_pivots(bdf.tail(300), "bias", params)
-    exec_pivots = get_role_pivots(edf.tail(100), "exec", params)
+    # Exec-TF pivots and OBV slope are only needed once a candidate reaches scoring (Lapis 6);
+    # computed lazily (same inputs, same result) so bars rejected earlier skip the work.
+    _exec_memo: dict[str, Any] = {}
 
-    use_long_proxy = str(tf_cfg.get("bias", "")) == "1d_ema50_200"
-    bias_trend = get_tf_trend_status(bdf, long_term=use_long_proxy)
-    setup_struct_trend = detect_structural_trend(sdf.tail(300), window_n=n_setup)
-    obv_slope_exec = linear_slope(edf["obv"], int(ind_cfg.get("obv_slope_bars", 10)))
+    def _exec_features() -> tuple[list[Any], float]:
+        if not _exec_memo:
+            _exec_memo["pivots"] = get_role_pivots(edf.tail(100), "exec", params)
+            _exec_memo["obv"] = linear_slope(edf["obv"], int(ind_cfg.get("obv_slope_bars", 10)))
+        return _exec_memo["pivots"], _exec_memo["obv"]
 
     # I2: IDX is strictly LONG-only
     directions = ["LONG"] if market == "idx" else ["LONG", "SHORT"]
@@ -160,7 +214,11 @@ def evaluate_strategy_v11(
 
         if is_breakout:
             # --- Lapis 2 (T5): Breakout = break & retest (or close mode for U2 run i) ---
-            bo = detect_breakout_setup(sdf, direction=direction, setup_sr_zones=setup_sr, params=params)
+            bo = _cached(
+                htf_cache,
+                ("bo", direction, setup_key),
+                lambda: detect_breakout_setup(sdf, direction=direction, setup_sr_zones=setup_sr, params=params),
+            )
             if bo is None:
                 continue
             has_aligned_event = True
@@ -225,59 +283,64 @@ def evaluate_strategy_v11(
                 )
         else:
             # --- Lapis 2 (S2–S7): BOS/ChoCH -> Impulse -> OB -> Fib -> Confluence Zone ---
-            ev = detect_bos_choch(
-                sdf,
-                direction=direction,
-                window_n=n_setup,
-                max_event_age_bars=int(struct_cfg.get("max_event_age_bars", 30)),
-                allow_choch=bool(struct_cfg.get("allow_choch", True)),
-            )
-            if ev is None:
+            def _compute_chain(direction: str = direction) -> tuple[Any, ...] | None:
+                ev = detect_bos_choch(
+                    sdf,
+                    direction=direction,
+                    window_n=n_setup,
+                    max_event_age_bars=int(struct_cfg.get("max_event_age_bars", 30)),
+                    allow_choch=bool(struct_cfg.get("allow_choch", True)),
+                )
+                if ev is None:
+                    return None
+                imp = detect_impulse(
+                    sdf,
+                    ev,
+                    window_n=n_setup,
+                    impulse_min_atr=float(struct_cfg.get("impulse_min_atr", 2.0)),
+                    impulse_min_vol_ratio=float(struct_cfg.get("impulse_min_vol_ratio", 1.5)),
+                )
+                if not imp.valid:
+                    return None
+                ob = detect_order_block(
+                    sdf,
+                    imp,
+                    lookback_bars=int(ob_cfg.get("lookback_bars", 5)),
+                    zone_mode=str(ob_cfg.get("zone_mode", "full")),
+                    require_fresh=bool(ob_cfg.get("require_fresh", True)),
+                )
+                fib_c = compute_fib_retracement(
+                    sdf,
+                    imp,
+                    golden_low_ratio=float(fib_cfg.get("golden_low", 0.5)),
+                    golden_high_ratio=float(fib_cfg.get("golden_high", 0.618)),
+                    invalidation_ratio=float(fib_cfg.get("invalidation", 0.786)),
+                    require_confirmed_extreme=bool(fib_cfg.get("require_confirmed_extreme", True)),
+                )
+                if fib_c is not None and fib_c.invalidated:
+                    return None
+                czs = build_confluence_zones(
+                    direction=direction,
+                    atr_setup=atr_setup,
+                    impulse_extreme=imp.extreme_price,
+                    order_block=ob,
+                    fib=fib_c,
+                    setup_sr_zones=setup_sr,
+                    overlap_tol_atr=float(zone_cfg.get("overlap_tol_atr", 0.1)),
+                    min_confluence=int(zone_cfg.get("min_confluence", 2)),
+                    max_width_atr=float(zone_cfg.get("max_width_atr", 1.0)),
+                )
+                if not czs:
+                    return None
+                return ev, imp, ob, fib_c, tuple(czs)
+
+            chain = _cached(htf_cache, ("chain", direction, setup_key), _compute_chain)
+            if chain is None:
                 continue
+            ev, imp, ob, fib_obj, cz_tuple = chain
+            cz_list = list(cz_tuple)
             has_aligned_event = True
             event_ts_ms = ev.break_ts_ms
-
-            imp = detect_impulse(
-                sdf,
-                ev,
-                window_n=n_setup,
-                impulse_min_atr=float(struct_cfg.get("impulse_min_atr", 2.0)),
-                impulse_min_vol_ratio=float(struct_cfg.get("impulse_min_vol_ratio", 1.5)),
-            )
-            if not imp.valid:
-                continue
-
-            ob = detect_order_block(
-                sdf,
-                imp,
-                lookback_bars=int(ob_cfg.get("lookback_bars", 5)),
-                zone_mode=str(ob_cfg.get("zone_mode", "full")),
-                require_fresh=bool(ob_cfg.get("require_fresh", True)),
-            )
-            fib_obj = compute_fib_retracement(
-                sdf,
-                imp,
-                golden_low_ratio=float(fib_cfg.get("golden_low", 0.5)),
-                golden_high_ratio=float(fib_cfg.get("golden_high", 0.618)),
-                invalidation_ratio=float(fib_cfg.get("invalidation", 0.786)),
-                require_confirmed_extreme=bool(fib_cfg.get("require_confirmed_extreme", True)),
-            )
-            if fib_obj is not None and fib_obj.invalidated:
-                continue
-
-            cz_list = build_confluence_zones(
-                direction=direction,
-                atr_setup=atr_setup,
-                impulse_extreme=imp.extreme_price,
-                order_block=ob,
-                fib=fib_obj,
-                setup_sr_zones=setup_sr,
-                overlap_tol_atr=float(zone_cfg.get("overlap_tol_atr", 0.1)),
-                min_confluence=int(zone_cfg.get("min_confluence", 2)),
-                max_width_atr=float(zone_cfg.get("max_width_atr", 1.0)),
-            )
-            if not cz_list:
-                continue
 
             # --- Lapis 3 (T1–T3): Pick highest-ranked valid confluence zone that triggers ---
             cz = None
@@ -392,6 +455,7 @@ def evaluate_strategy_v11(
             continue
 
         # --- Lapis 6 (SC1): 6-component v1.1 technical score ---
+        exec_pivots, obv_slope_exec = _exec_features()
         exec_ema20 = float(last_e["ema_20"]) if pd.notna(last_e["ema_20"]) else close_exec
         if direction == "LONG":
             e_highs = [p for p in exec_pivots if p.kind == "HIGH"]

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,53 @@ class SRZone:
 
 
 def detect_confirmed_pivots(df: pd.DataFrame, window_n: int = 5) -> list[PivotPoint]:
+    """
+    Detects swing high/low pivots with STRICT anti-lookahead:
+    A pivot at index `i` is only confirmed when `i + window_n <= len(df) - 1`.
+
+    Vectorized (NumPy sliding windows); output is identical to the original per-bar loop
+    (`_detect_confirmed_pivots_loop`, kept as the test reference): same comparisons, same
+    NaN behaviour, same ordering (by index, HIGH before LOW).
+    """
+    n = len(df)
+    if n < 2 * window_n + 1:
+        return []
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    ts = df["ts_ms"].to_numpy()
+    return pivots_from_arrays(highs, lows, ts, window_n)
+
+
+def pivots_from_arrays(highs: np.ndarray, lows: np.ndarray, ts: np.ndarray, window_n: int) -> list[PivotPoint]:
+    n = len(highs)
+    if n < 2 * window_n + 1:
+        return []
+    w = window_n
+    hw = sliding_window_view(highs, w)  # hw[k] = highs[k : k + w]
+    lw = sliding_window_view(lows, w)
+    # np.max/np.min propagate NaN exactly like ndarray.max()/min() in the loop version
+    h_max = hw.max(axis=1)
+    l_min = lw.min(axis=1)
+    idx = np.arange(w, n - w)
+    hi = highs[idx]
+    lo = lows[idx]
+    left_h = h_max[idx - w]
+    right_h = h_max[idx + 1]
+    left_l = l_min[idx - w]
+    right_l = l_min[idx + 1]
+    is_high = (hi > left_h) & (hi >= right_h)
+    is_low = (lo < left_l) & (lo <= right_l)
+
+    pivots: list[PivotPoint] = []
+    for i, ih, il in zip(idx[is_high | is_low].tolist(), is_high[is_high | is_low].tolist(), is_low[is_high | is_low].tolist()):
+        if ih:
+            pivots.append(PivotPoint(index=i, ts_ms=int(ts[i]), price=float(highs[i]), kind="HIGH"))
+        if il:
+            pivots.append(PivotPoint(index=i, ts_ms=int(ts[i]), price=float(lows[i]), kind="LOW"))
+    return pivots
+
+
+def _detect_confirmed_pivots_loop(df: pd.DataFrame, window_n: int = 5) -> list[PivotPoint]:
     """
     Detects swing high/low pivots with STRICT anti-lookahead:
     A pivot at index `i` is only confirmed when `i + window_n <= len(df) - 1`.

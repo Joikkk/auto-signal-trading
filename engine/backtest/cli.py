@@ -146,6 +146,7 @@ def run_backtest_on_candles(
     pipeline: str = "v1_0",
     sentiment_by_ts: dict[int, dict[str, Any]] | None = None,
     start_bar: int = 45,
+    regime_tf: str = "4h",
 ) -> tuple[list[tuple[SignalDraft, TradeOutcome]], dict[str, float | int]]:
     """
     M6: Strictly anti-lookahead bar-by-bar backtest with MTF `closed_upto`, real `tick_size`,
@@ -172,6 +173,7 @@ def run_backtest_on_candles(
     regime_full_df = candles_to_df(regime_candles) if regime_candles else None
     results: list[tuple[SignalDraft, TradeOutcome]] = []
     next_allowed_bar: dict[str, int] = {}
+    htf_cache: dict[str, Any] = {}  # v1.1 Setup/Bias reuse within this symbol (identical output)
 
     for i in range(start_bar, len(candles) - 2):
         t_close_ms = candles[i].ts_ms + exec_dur_ms
@@ -199,6 +201,7 @@ def run_backtest_on_candles(
                     extra_kwargs["ihsg_regime"] = reg_status
             if sent_data and sent_data.get("funding_rate") is not None:
                 extra_kwargs["latest_funding"] = float(sent_data["funding_rate"])
+            extra_kwargs["htf_cache"] = htf_cache
 
         drafts = evaluator(
             market=market,
@@ -322,6 +325,7 @@ def run_multi_symbol_backtest(
             "bias_close_ts": (b_full["ts_ms"].to_numpy() + bias_dur_ms) if b_full is not None else None,
             "tick_size": cfg.get("tick_size"),
             "sentiment_by_ts": cfg.get("sentiment_by_ts"),
+            "htf_cache": {},  # per-symbol v1.1 Setup/Bias reuse (identical output)
         }
         for i in range(start_bar, len(candles) - 2):
             timeline.append((candles[i].ts_ms + exec_dur_ms, sym, i))
@@ -370,6 +374,7 @@ def run_multi_symbol_backtest(
                     extra_kwargs["ihsg_regime"] = reg_status
             if sent_data and sent_data.get("funding_rate") is not None:
                 extra_kwargs["latest_funding"] = float(sent_data["funding_rate"])
+            extra_kwargs["htf_cache"] = p["htf_cache"]
 
         drafts = evaluator(
             market=market,
