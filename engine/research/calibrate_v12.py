@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from engine.config_loader import load_env, load_strategy_params
+from engine.config_loader import get_research_dir, load_env, load_strategy_params
 from engine.research.ablation_v11 import ReleaseCheck, evaluate_u5_release_criteria
 from engine.research.trials_log import log_trial_row
 
@@ -758,7 +758,7 @@ def evaluate_e4_walk_forward(
 # Sealed holdout lock
 # ---------------------------------------------------------------------------
 
-DEFAULT_HOLDOUT_LOCK_DIR = Path(__file__).resolve().parents[1] / "data" / "research" / "holdout_locks"
+DEFAULT_HOLDOUT_LOCK_DIR = get_research_dir() / "holdout_locks"
 
 
 def holdout_lock_path(market: str, strategy_type: str, strategy_version: str, lock_dir: Path | None = None) -> Path:

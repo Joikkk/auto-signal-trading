@@ -30,10 +30,13 @@ import pandas as pd
 import yfinance as yf
 
 from engine.backtest.cli import _bars_for_strategy, tf_duration_ms
-from engine.config_loader import load_env, load_strategy_params
+from engine.config_loader import get_research_dir, load_env, load_strategy_params
 from engine.evaluation.simulator import simulate_signal_outcome
 from engine.evaluation.validity import effective_missed_ratio, entry_style_of
-from engine.indicators.regime import evaluate_regime_series
+from engine.indicators.regime import (
+    classify_bar_regime,
+    update_regime_with_hysteresis,
+)
 from engine.indicators.resample import resample_weekly
 from engine.indicators.ta_core import add_core_indicators, candles_to_df
 from engine.providers.base import Candle
@@ -42,7 +45,7 @@ from engine.research.ablation_v11 import generate_synthetic_candles
 from engine.strategies.pipeline_v11 import evaluate_strategy_v11
 
 logger = logging.getLogger(__name__)
-DEFAULT_DATASET_DIR = Path(__file__).resolve().parents[1] / "data" / "research"
+DEFAULT_DATASET_DIR = get_research_dir()
 DEFAULT_CACHE_DIR = DEFAULT_DATASET_DIR / "cache"
 
 DATASET_COLUMNS = [
@@ -335,6 +338,35 @@ def _fetch_or_load_candles_log(
     return load_candles_cache(path)
 
 
+def _regime_raw_series(reg_all: pd.DataFrame, params: dict[str, Any]) -> list[str]:
+    """Raw per-bar regime class computed ONCE on the full regime series (indicators precomputed)."""
+    r_cfg = params.get("regime", {})
+    kw = dict(
+        adx_min=float(r_cfg.get("adx_min", 25.0)),
+        move_atr=float(r_cfg.get("move_atr", 1.0)),
+        move_bars=int(r_cfg.get("move_bars", 6)),
+    )
+    return [classify_bar_regime(reg_all, idx=j, **kw) for j in range(len(reg_all))]
+
+
+def _regime_status_from_raw(raw: list[str], w0: int, w1: int, params: dict[str, Any]) -> str:
+    """
+    Same result as `evaluate_regime_series(reg_all.iloc[w0:w1], params).status`: a bar's raw class
+    only reads rows [pos - move_bars, pos], which lie inside the window for every bar the
+    hysteresis loop visits, so the full-series raw class at w0+pos is identical.
+    """
+    n = w1 - w0
+    if n < 20:
+        return "NEUTRAL"
+    r_cfg = params.get("regime", {})
+    move_bars = int(r_cfg.get("move_bars", 6))
+    exit_bars = int(r_cfg.get("exit_bars", 2))
+    status, streak = "NEUTRAL", 0
+    for pos in range(max(move_bars, n - 60), n):
+        status, streak = update_regime_with_hysteresis(status, streak, raw[w0 + pos], exit_bars=exit_bars)
+    return status
+
+
 def build_dataset_rows_for_symbol(
     *,
     market: str,
@@ -371,15 +403,19 @@ def build_dataset_rows_for_symbol(
     bias_dur = tf_duration_ms(bias_tf)
     reg_dur = tf_duration_ms(regime_tf) if regime_tf else 0
 
-    edf_all = add_core_indicators(candles_to_df(exec_candles))
-    cdf_all = add_core_indicators(candles_to_df(confirm_candles)) if confirm_candles else None
-    bdf_all = add_core_indicators(candles_to_df(bias_candles)) if bias_candles else None
-    reg_all = add_core_indicators(candles_to_df(regime_candles)) if regime_candles else None
+    # .copy() consolidates the indicator columns into one memory block, so the per-bar
+    # .iloc/.tail windows below are cheap (no repeated pandas block consolidation). Values unchanged.
+    edf_all = add_core_indicators(candles_to_df(exec_candles)).copy()
+    cdf_all = add_core_indicators(candles_to_df(confirm_candles)).copy() if confirm_candles else None
+    bdf_all = add_core_indicators(candles_to_df(bias_candles)).copy() if bias_candles else None
+    reg_all = add_core_indicators(candles_to_df(regime_candles)).copy() if regime_candles else None
+    htf_cache: dict[str, Any] = {}  # per-symbol; see evaluate_strategy_v11(htf_cache=...)
 
     c_close = (cdf_all["ts_ms"].to_numpy() + conf_dur) if cdf_all is not None else None
     b_close = (bdf_all["ts_ms"].to_numpy() + bias_dur) if bdf_all is not None else None
     r_close = (reg_all["ts_ms"].to_numpy() + reg_dur) if reg_all is not None else None
     reg_cache: dict[int, str] = {}
+    reg_raw = _regime_raw_series(reg_all, params) if reg_all is not None else []
 
     after_tp1_mode = str(params.get("management", {}).get("after_tp1", "breakeven"))
     emitted_sets: set[str] = set()
@@ -421,7 +457,7 @@ def build_dataset_rows_for_symbol(
             if re_idx in reg_cache:
                 reg_status = reg_cache[re_idx]
             elif re_idx > 0:
-                reg_status = evaluate_regime_series(reg_all.iloc[max(0, re_idx - 100) : re_idx], params).status
+                reg_status = _regime_status_from_raw(reg_raw, max(0, re_idx - 100), re_idx, params)
                 reg_cache[re_idx] = reg_status
 
         day_str = datetime.fromtimestamp(exec_candles[i].ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -442,6 +478,7 @@ def build_dataset_rows_for_symbol(
             ihsg_regime=reg_status if market == "idx" else None,
             emitted_set_ids=emitted_sets,
             research_mode=True,
+            htf_cache=htf_cache,
         )
 
         for d in drafts:
@@ -621,6 +658,78 @@ def _load_idx_seed_symbols(top_n: int) -> list[str]:
         if line.strip() and not line.strip().startswith("#")
     ]
     return [f"{c}.JK" if not c.endswith(".JK") else c for c in codes[:top_n]]
+
+
+def payload_fingerprint(payload: dict[str, Any]) -> str:
+    """Identifies everything that determines one symbol's rows (code version via strategy_version+params)."""
+    import hashlib
+    import json
+
+    def _span(c: list[Candle] | None) -> list[Any]:
+        if not c:
+            return [0, 0, 0, 0.0]
+        return [len(c), c[0].ts_ms, c[-1].ts_ms, c[-1].close]
+
+    exec_c = payload["exec_candles"]
+    last_day = (
+        datetime.fromtimestamp(exec_c[-1].ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d") if exec_c else ""
+    )
+    fng = sorted((k, v) for k, v in (payload.get("fng_by_day") or {}).items() if k <= last_day)
+    blob = json.dumps(
+        {
+            "fmt": 2,
+            "market": payload["market"],
+            "symbol": payload["symbol"],
+            "strategy": payload["strategy_type"],
+            "params": payload["params"],
+            "exec": _span(exec_c),
+            "conf": _span(payload.get("confirm_candles")),
+            "bias": _span(payload.get("bias_candles")),
+            "regime": _span(payload.get("regime_candles")),
+            "regime_tf": payload.get("regime_tf"),
+            "fng": fng,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()
+
+
+def _part_paths(parts_dir: Path, symbol: str) -> tuple[Path, Path]:
+    safe = symbol.replace("/", "_").replace("^", "IDX_")
+    return parts_dir / f"{safe}.csv", parts_dir / f"{safe}.json"
+
+
+def load_symbol_part(parts_dir: Path, payload: dict[str, Any], fingerprint: str) -> list[dict[str, Any]] | None:
+    """Returns saved rows for a symbol when its fingerprint matches (resume after interruption)."""
+    import json
+
+    csv_p, meta_p = _part_paths(parts_dir, str(payload["symbol"]))
+    if not (csv_p.exists() and meta_p.exists()):
+        return None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if meta.get("fingerprint") != fingerprint:
+            return None
+        with csv_p.open("r", newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        return rows if len(rows) == int(meta.get("n_rows", -1)) else None
+    except Exception:
+        return None
+
+
+def save_symbol_part(parts_dir: Path, symbol: str, rows: list[dict[str, Any]], fingerprint: str) -> None:
+    import json
+
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    csv_p, meta_p = _part_paths(parts_dir, symbol)
+    tmp = csv_p.with_suffix(".csv.tmp")
+    write_dataset_csv(tmp, rows)
+    tmp.replace(csv_p)
+    meta_p.write_text(
+        json.dumps({"fingerprint": fingerprint, "n_rows": len(rows), "saved_at": datetime.now(timezone.utc).isoformat()}),
+        encoding="utf-8",
+    )
 
 
 def _eval_symbol_worker(payload: dict[str, Any]) -> tuple[str, int, float, list[dict[str, Any]]]:
@@ -819,36 +928,47 @@ async def _main_async(args: argparse.Namespace) -> None:
 
         print(f"[E1] Stage 1 fetch selesai dalam {time.monotonic() - t_fetch:.1f}s. Mulai evaluasi...", flush=True)
 
-        # Stage 2: Multi-core CPU evaluation per symbol
+        # Stage 2: Multi-core CPU evaluation per symbol, saving each finished symbol so an
+        # interrupted run resumes from where it stopped (unless --no-resume).
+        parts_dir = out_path.with_name(out_path.stem + "_parts")
+        fingerprints = {str(p["symbol"]): payload_fingerprint(p) for p in payloads}
+        todo: list[dict[str, Any]] = []
+        resumed = 0
+        for p in payloads:
+            saved = None if args.no_resume else load_symbol_part(parts_dir, p, fingerprints[str(p["symbol"])])
+            if saved is None:
+                todo.append(p)
+            else:
+                all_rows.extend(saved)
+                resumed += 1
+        if resumed:
+            print(f"[E1] Lanjut dari simpanan: {resumed} simbol sudah selesai sebelumnya, sisa {len(todo)}.", flush=True)
+
         t_eval = time.monotonic()
         done_count = 0
-        total_syms = len(payloads)
+        total_syms = len(todo)
+
+        def _on_done(sym: str, n_bars: int, sym_sec: float, sym_rows: list[dict[str, Any]]) -> None:
+            nonlocal done_count
+            save_symbol_part(parts_dir, sym, sym_rows, fingerprints[sym])
+            done_count += 1
+            all_rows.extend(sym_rows)
+            elapsed_eval = time.monotonic() - t_eval
+            eta = (elapsed_eval / done_count) * (total_syms - done_count)
+            print(
+                f"  [eval {done_count}/{total_syms}] {sym:<12} bars={n_bars:>5} "
+                f"candidates={len(sym_rows):>4} (total={len(all_rows)}, {sym_sec:.1f}s, eta~{eta:.0f}s)",
+                flush=True,
+            )
+
         if workers <= 1 or total_syms <= 1:
-            for p in payloads:
-                sym, n_bars, sym_sec, sym_rows = _eval_symbol_worker(p)
-                done_count += 1
-                all_rows.extend(sym_rows)
-                elapsed_eval = time.monotonic() - t_eval
-                eta = (elapsed_eval / done_count) * (total_syms - done_count)
-                print(
-                    f"  [eval {done_count}/{total_syms}] {sym:<12} bars={n_bars:>5} "
-                    f"candidates={len(sym_rows):>4} (total={len(all_rows)}, {sym_sec:.1f}s, eta~{eta:.0f}s)",
-                    flush=True,
-                )
-        else:
+            for p in todo:
+                _on_done(*_eval_symbol_worker(p))
+        elif total_syms:
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(_eval_symbol_worker, p) for p in payloads]
+                futures = [pool.submit(_eval_symbol_worker, p) for p in todo]
                 for fut in as_completed(futures):
-                    sym, n_bars, sym_sec, sym_rows = fut.result()
-                    done_count += 1
-                    all_rows.extend(sym_rows)
-                    elapsed_eval = time.monotonic() - t_eval
-                    eta = (elapsed_eval / done_count) * (total_syms - done_count)
-                    print(
-                        f"  [eval {done_count}/{total_syms}] {sym:<12} bars={n_bars:>5} "
-                        f"candidates={len(sym_rows):>4} (total={len(all_rows)}, {sym_sec:.1f}s, eta~{eta:.0f}s)",
-                        flush=True,
-                    )
+                    _on_done(*fut.result())
 
     all_rows.sort(key=lambda r: (int(r["candle_ts_ms"]), str(r["symbol"])))
     write_dataset_csv(out_path, all_rows)
@@ -867,6 +987,7 @@ def main() -> None:
     p.add_argument("--no-cache", action="store_true", help="Disable local OHLCV cache")
     p.add_argument("--out", default="", help="Optional output CSV path")
     p.add_argument("--synthetic", action="store_true", help="Offline synthetic smoke mode")
+    p.add_argument("--no-resume", action="store_true", help="Ignore per-symbol saved results and evaluate everything again")
     args = p.parse_args()
     asyncio.run(_main_async(args))
 

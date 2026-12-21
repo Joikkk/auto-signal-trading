@@ -20,6 +20,15 @@ def load_strategy_params(path: Path = DEFAULT_PARAMS_PATH) -> dict[str, Any]:
         return yaml.safe_load(fh)
 
 
+def get_research_dir() -> Path:
+    """
+    Research outputs (datasets, OHLCV cache, trials.csv, holdout locks).
+    Docker sets ENGINE_DATA_DIR=/app/data, which is mounted to engine/data on the host, so files
+    survive `docker compose up --build` and are visible on the laptop. Outside Docker: engine/data.
+    """
+    return Path(os.getenv("ENGINE_DATA_DIR", str(REPO_ROOT / "engine" / "data"))) / "research"
+
+
 def get_data_dir() -> Path:
     raw = os.getenv("ENGINE_DATA_DIR", str(REPO_ROOT / "engine" / "data"))
     data_dir = Path(raw)

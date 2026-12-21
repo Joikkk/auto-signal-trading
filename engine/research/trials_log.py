@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DEFAULT_TRIALS_PATH = Path(__file__).resolve().parents[1] / "data" / "research" / "trials.csv"
+from engine.config_loader import get_research_dir
+
+DEFAULT_TRIALS_PATH = get_research_dir() / "trials.csv"
 
 TRIAL_COLUMNS = [
     "timestamp_utc",
