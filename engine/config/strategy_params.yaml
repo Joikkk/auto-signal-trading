@@ -217,6 +217,30 @@ strategies:
     disable_timeout: true
     combined_weights: { crypto: [1.0, 0.0], idx: [1.0, 0.0] }
 
+# Shadow versions: the SAME engine re-evaluates every new crypto candle with older v1.1 rule sets
+# (one data download, a few extra rule checks). Their signals are stored with their own
+# strategy_version, never sent to Telegram/Inbox and hidden from the board (rule_breakdown.shadow).
+# Only the rule differences that change signals/outcomes are reproduced; `null` deletes a key.
+shadow_versions:
+  enabled: true
+  versions:
+    "v1.1.0-dev.1":
+      board_gate: before_context       # SC2 gate on tech_score inside the pipeline (pre e508d24)
+      overrides:
+        scoring: { zone_sr_touches_bonus: true }
+        entry: { watch_zone_missed_at_tp1: false }
+        strategies:
+          intraday: { max_hold_days_crypto: null, max_hold_hours_crypto: 24 }
+          breakout: { max_hold_days_crypto: 5 }
+          swing: { disable_timeout: false }
+    "v1.1.0-dev.2":
+      board_gate: after_context
+      overrides:
+        strategies:
+          intraday: { max_hold_days_crypto: null, max_hold_hours_crypto: 24 }
+          breakout: { max_hold_days_crypto: 5 }
+          swing: { disable_timeout: false }
+
 # Live trend-following forward test (crypto only). Signals are stored with strategy_version = version.
 trend_live:
   enabled: true

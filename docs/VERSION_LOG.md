@@ -57,3 +57,16 @@ jadi `strategy_version` v1.1 tetap `v1.1.0-dev.3`).
 - WAJIB: jalankan `supabase/migrations/20261222000001_trend.sql` di Supabase (tipe strategi baru,
   outcome TRAIL, kolom trail_stop/trail_best/exit_price). Tanpa itu, sinyal trend gagal disimpan (dicatat
   di log), v1.1 tetap jalan.
+
+### Shadow versions (dev.1 & dev.2 dijalankan ulang di engine yang sama)
+`shadow_versions` di YAML: setiap candle baru kripto dinilai sekali lagi dengan aturan dev.1 dan dev.2
+memakai data yang sama (tanpa download tambahan). Sinyalnya disimpan dengan `strategy_version` masing-masing,
+ditandai `rule_breakdown.shadow = true`, TIDAK dikirim ke Telegram/Inbox dan disembunyikan dari papan
+utama; terlihat di halaman Performance (pilih versinya). Perbedaan yang direproduksi:
+- dev.1: gerbang skor 65 di skor teknikal SEBELUM konteks, bonus `sr_touches` aktif, Watch Zone MISSED
+  memakai aturan 0,45 lama, timeout lama (intraday 24 jam, breakout 5 hari, swing 20 hari).
+- dev.2: gerbang setelah konteks, bonus mati, Watch Zone MISSED di TP1, timeout lama.
+- dev.3 = versi utama. Cap korelasi & cooldown dihitung per versi. Versi utama selalu diterbitkan dulu.
+Catatan: dev.1 asli adalah campuran beberapa kondisi logika; shadow dev.1 memakai kondisi terakhirnya.
+Hanya kripto. WAJIB migration `20261222000002_shadow_versions.sql` (unique index per versi); tanpa itu
+sinyal shadow pada candle yang sama dengan versi utama dilewati (duplikat), sisanya tetap jalan.

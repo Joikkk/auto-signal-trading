@@ -59,6 +59,7 @@ function AssetChartContent() {
           .select("id")
           .eq("asset_id", row.id)
           .in("validity_status", ["IDEAL", "LATE"])
+          .is("rule_breakdown->>shadow", null)
           .order("confidence_score", { ascending: false })
           .limit(1)
           .maybeSingle();

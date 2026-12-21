@@ -36,6 +36,13 @@ from engine.storage.supabase_repo import SupabaseRepo
 from engine.strategies.caps import apply_crypto_correlation_cap, apply_idx_sector_cap
 from engine.strategies.multi_strategy import apply_context, evaluate_strategy, passes_board_gate
 from engine.strategies.pipeline_v11 import evaluate_strategy_v11
+from engine.strategies.shadow_versions import (
+    board_gate_of,
+    is_shadow_signal,
+    params_for_version,
+    shadow_version_labels,
+    variant_params,
+)
 from engine.strategies.trend_live import evaluate_trend_signal
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
@@ -63,6 +70,7 @@ async def _publish_drafts(
     params: dict[str, Any],
     holiday_dates: set[str] | None = None,
     is_next_day_plan: bool = False,
+    notify: bool = True,
 ) -> int:
     published = 0
     now = datetime.now(timezone.utc)
@@ -79,6 +87,7 @@ async def _publish_drafts(
             draft.direction,
             cd_min,
             candle_ts_ms=draft.candle_ts_ms,
+            strategy_version=draft.strategy_version,
         ):
             continue
         candle_dt = datetime.fromtimestamp(draft.candle_ts_ms / 1000.0, tz=timezone.utc)
@@ -100,6 +109,12 @@ async def _publish_drafts(
         )
         if sig_id:
             published += 1
+            if not notify:
+                logger.info(
+                    "Shadow signal %s [%s %s %s %s] %s", sig_id[:8], draft.market.upper(), draft.symbol,
+                    draft.strategy_type, draft.direction, draft.strategy_version,
+                )
+                continue
             await dispatch_new_signal_notifications(
                 repo=repo,
                 asset_id=asset_id,
@@ -288,6 +303,7 @@ async def run_crypto_cycle(
         needed_tfs.update((str(tf_cfg["exec"]), str(tf_cfg["bias"])))
     # Trend 4h needs a longer 4h history (60-bar channel + ATR); v1.1 keeps seeing its usual 119 bars.
     trend_lim = {"4h": 240} if "trend_4h" in trend_strats else {}
+    shadow_labels = shadow_version_labels(params) if pipeline_mode == "v1_1" else []
     trend_pairs: list[tuple[str, Any, float]] = []
 
     sem = asyncio.Semaphore(8)
@@ -387,6 +403,31 @@ async def run_crypto_cycle(
                         defer_board_gate=True,
                     )
                 )
+                # Shadow versions: same data, older rule sets (own strategy_version, no notifications)
+                for sv in shadow_labels:
+                    vp = variant_params(params, sv)
+                    try:
+                        sdrafts = evaluate_strategy_v11(
+                            market="crypto",
+                            symbol=asset.symbol,
+                            strategy_type=strat,
+                            exec_df=edf,
+                            confirm_df=cdf,
+                            bias_df=bdf,
+                            params=vp,
+                            tick_size=asset.tick_size,
+                            sentiment_data=None,
+                            btc_regime=btc_reg,
+                            latest_funding=batch_funding.get(asset.symbol),
+                            defer_board_gate=board_gate_of(params, sv) == "after_context",
+                        )
+                    except Exception as exc:
+                        logger.warning("Shadow %s eval failed %s %s: %r", sv, asset.symbol, strat, exc)
+                        continue
+                    for sd in sdrafts:
+                        rb = dict(sd.rule_breakdown)
+                        rb["shadow"] = True
+                        raw_drafts.append(dataclasses.replace(sd, strategy_version=sv, rule_breakdown=rb))
             else:
                 raw_drafts.extend(
                     evaluate_strategy(
@@ -431,19 +472,23 @@ async def run_crypto_cycle(
 
         enriched_pairs: list[tuple[str, Any]] = []
         for d in raw_drafts:
+            shadow = d.strategy_version in shadow_labels
+            dp = variant_params(params, d.strategy_version) if shadow else params
             # C2: Verify 7d funding veto with full 7d history
             if pipeline_mode == "v1_1":
                 fv = check_funding_veto(
                     d.direction,
                     latest_funding=snap_dict.get("funding_rate"),
                     funding_history_7d=funding_7d,
-                    params=params,
+                    params=dp,
                 )
                 if fv.triggered:
                     continue
-            ed = apply_context(d, snap_dict, params)
+            ed = apply_context(d, snap_dict, dp)
             # SC2: final 65 gate on the combined score (after context), not on tech alone
-            if pipeline_mode == "v1_1" and not passes_board_gate(ed, params):
+            # (dev.1 shadow: the gate already ran on tech_score inside the pipeline)
+            gate_after = (not shadow) or board_gate_of(params, d.strategy_version) == "after_context"
+            if pipeline_mode == "v1_1" and gate_after and not passes_board_gate(ed, dp):
                 continue
             if tier == "watchlist":
                 rb = dict(ed.rule_breakdown)
@@ -453,11 +498,15 @@ async def run_crypto_cycle(
         return enriched_pairs
 
     nested = await asyncio.gather(*(_scan_one(a) for a in candidates))
-    all_pairs: list[tuple[str, Any]] = [pair for sub in nested for pair in sub]
+    every_pair: list[tuple[str, Any]] = [pair for sub in nested for pair in sub]
+    all_pairs = [(a, d) for a, d in every_pair if d.strategy_version not in shadow_labels]
+    shadow_pairs = [(a, d) for a, d in every_pair if d.strategy_version in shadow_labels]
 
     # C5: Rolling 60-min correlation cap across all cycle drafts ranked by confidence_score
     corr_cfg = params.get("correlation", {})
-    existing_1h = repo.count_recent_signals_by_direction("crypto", minutes=60)
+    existing_1h = repo.count_recent_signals_by_direction(
+        "crypto", minutes=60, strategy_version=str(params["strategy_version"])
+    )
     draft_to_asset = {id(d): aid for aid, d in all_pairs}
     accepted_drafts, skipped_drafts = apply_crypto_correlation_cap(
         [d for _, d in all_pairs],
@@ -482,6 +531,29 @@ async def run_crypto_cycle(
     trend_published = await _publish_trend_drafts(repo=repo, params=params, trend_pairs=trend_pairs)
     new_signals += trend_published
 
+    # Shadow versions AFTER the main version (so the main signal always wins the per-candle slot),
+    # each with its own correlation cap count; no Telegram / Inbox.
+    shadow_published = 0
+    for sv in shadow_labels:
+        sv_pairs = [(a, d) for a, d in shadow_pairs if d.strategy_version == sv]
+        if not sv_pairs:
+            continue
+        vp = variant_params(params, sv)
+        sv_to_asset = {id(d): a for a, d in sv_pairs}
+        sv_ok, _sv_skip = apply_crypto_correlation_cap(
+            [d for _, d in sv_pairs],
+            existing_counts_1h=repo.count_recent_signals_by_direction("crypto", minutes=60, strategy_version=sv),
+            max_per_hour_per_direction=int(corr_cfg.get("max_signals_per_hour_per_direction", 3)),
+            enabled=bool(corr_cfg.get("enabled", True)),
+        )
+        for d in sv_ok:
+            try:
+                shadow_published += await _publish_drafts(
+                    repo=repo, asset_id=sv_to_asset[id(d)], drafts=[d], params=vp, notify=False
+                )
+            except Exception as exc:
+                logger.warning("Shadow %s insert failed %s %s: %r", sv, d.symbol, d.strategy_type, exc)
+
     # C1: Hourly sentiment snapshot for top 100 liquid coins (research dataset E1)
     now_ts = int(datetime.now(timezone.utc).timestamp())
     last_snap_ts = int(cache.get_state("last_crypto_sent_snap_ts", 0) or 0)
@@ -502,12 +574,13 @@ async def run_crypto_cycle(
 
     cache.set_state("last_crypto_skipped_cap", len(skipped_drafts))
     logger.info(
-        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (trend %d of %d candidates), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
+        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (trend %d of %d candidates, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
         pipeline_mode,
         len(candidates),
         new_signals,
         trend_published,
         len(trend_pairs),
+        shadow_published,
         len(skipped_drafts),
         btc_regime_4h,
         btc_regime_1d,
@@ -819,7 +892,9 @@ async def run_candle_eval_cycle(
             candle_low=min_low,
             now=now,
             expires_at=expires_at,
-            missed_ratio=effective_missed_ratio(entry_style_of(sig.get("rule_breakdown")), params),
+            missed_ratio=effective_missed_ratio(
+                entry_style_of(sig.get("rule_breakdown")), params_for_version(params, sig.get("strategy_version"))
+            ),
             near_sl_ratio=near_sl_ratio,
         )
         if res.status != sig["validity_status"]:
@@ -838,10 +913,14 @@ async def run_candle_eval_cycle(
             candles_by_sym.get(sym, []),
             timeframe=tf,
             fees_cfg=params.get("fees"),
-            missed_ratio=effective_missed_ratio(entry_style_of(sig.get("rule_breakdown")), params),
+            missed_ratio=effective_missed_ratio(
+                entry_style_of(sig.get("rule_breakdown")), params_for_version(params, sig.get("strategy_version"))
+            ),
         )
         if update:
             repo.update_signal_performance(str(perf["signal_id"]), update)
+            if is_shadow_signal(sig):
+                continue
             for evt, evt_px, realized_r in events:
                 await dispatch_signal_outcome_notifications(
                     repo=repo,

@@ -62,6 +62,7 @@ export default function HomePage() {
           .from("signals")
           .select("*, assets(id, symbol, base_code, display_name, sector, is_liquid, is_syariah, last_price, price_change_24h_pct)")
           .eq("market", market)
+          .is("rule_breakdown->>shadow", null)
           .order("created_at", { ascending: false })
           .limit(200),
         supabase

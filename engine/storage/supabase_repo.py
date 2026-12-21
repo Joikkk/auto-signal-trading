@@ -104,7 +104,7 @@ class SupabaseRepo:
         ).eq("id", asset_id).execute()
 
     def count_recent_signals_by_direction(
-        self, market: str, minutes: int = 60
+        self, market: str, minutes: int = 60, strategy_version: str | None = None
     ) -> dict[str, int]:
         """C5: Counts signal-tier signals emitted in the last `minutes` per direction."""
         if not self.client:
@@ -112,7 +112,7 @@ class SupabaseRepo:
         since = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
         resp = (
             self.client.table("signals")
-            .select("direction, tier, strategy_type")
+            .select("direction, tier, strategy_type, strategy_version")
             .eq("market", market)
             .gte("created_at", since)
             .execute()
@@ -123,6 +123,8 @@ class SupabaseRepo:
                 continue
             if str(r.get("strategy_type") or "").startswith("trend_"):
                 continue  # trend forward test has its own daily cap
+            if strategy_version and str(r.get("strategy_version")) != strategy_version:
+                continue  # shadow versions are capped separately
             d = str(r.get("direction") or "LONG")
             counts[d] = counts.get(d, 0) + 1
         return counts
@@ -305,50 +307,31 @@ class SupabaseRepo:
         direction: str,
         cooldown_minutes: int,
         candle_ts_ms: int | None = None,
+        strategy_version: str | None = None,
     ) -> bool:
-        """PRD v1.1 Sec 5.6 + B7: block new signal if IDEAL/LATE exists, same candle_time exists, or within cooldown."""
+        """PRD v1.1 Sec 5.6 + B7: block new signal if IDEAL/LATE exists, same candle_time exists, or within cooldown.
+        With `strategy_version`, only signals of that version count (shadow versions run side by side)."""
         if not self.client:
             return False
-        if candle_ts_ms is not None:
-            candle_iso = datetime.fromtimestamp(candle_ts_ms / 1000.0, tz=timezone.utc).isoformat()
-            same_candle_resp = (
+
+        def _base():
+            q = (
                 self.client.table("signals")
                 .select("id")
                 .eq("asset_id", asset_id)
                 .eq("strategy_type", strategy_type)
                 .eq("direction", direction)
-                .eq("candle_time", candle_iso)
-                .limit(1)
-                .execute()
             )
-            if same_candle_resp.data:
+            return q.eq("strategy_version", strategy_version) if strategy_version else q
+
+        if candle_ts_ms is not None:
+            candle_iso = datetime.fromtimestamp(candle_ts_ms / 1000.0, tz=timezone.utc).isoformat()
+            if _base().eq("candle_time", candle_iso).limit(1).execute().data:
                 return True
-
-        active_resp = (
-            self.client.table("signals")
-            .select("id")
-            .eq("asset_id", asset_id)
-            .eq("strategy_type", strategy_type)
-            .eq("direction", direction)
-            .in_("validity_status", ["IDEAL", "LATE"])
-            .limit(1)
-            .execute()
-        )
-        if active_resp.data:
+        if _base().in_("validity_status", ["IDEAL", "LATE"]).limit(1).execute().data:
             return True
-
         since = (datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes)).isoformat()
-        cd_resp = (
-            self.client.table("signals")
-            .select("id")
-            .eq("asset_id", asset_id)
-            .eq("strategy_type", strategy_type)
-            .eq("direction", direction)
-            .gte("created_at", since)
-            .limit(1)
-            .execute()
-        )
-        return bool(cd_resp.data)
+        return bool(_base().gte("created_at", since).limit(1).execute().data)
 
     def insert_signal_with_perf(
         self,
