@@ -73,3 +73,19 @@ utama; terlihat di halaman Performance (pilih versinya). Perbedaan yang direprod
 Catatan: dev.1 asli adalah campuran beberapa kondisi logika; shadow dev.1 memakai kondisi terakhirnya.
 Hanya kripto. WAJIB migration `20261222000002_shadow_versions.sql` (unique index per versi); tanpa itu
 sinyal shadow pada candle yang sama dengan versi utama dilewati (duplikat), sisanya tetap jalan.
+
+### Live `v1.0.0-intraday` — intraday kripto kembali ke algoritma awal (21 Des 2026, ~23:45 WIB)
+Permintaan pemilik: intraday memakai filter/sortir/analisa versi awal (sebelum evaluasi M1–M6) supaya call
+banyak; performa dievaluasi bertahap.
+- Algoritma v1.0.0 dibekukan apa adanya dari commit `f254ab1` ke `engine/legacy_v10/` (file disalin utuh,
+  hanya import diarahkan ke paket itu) + `params_v1_0_0.yaml`. Adapter: `engine/strategies/legacy_intraday.py`.
+- Aturan v1.0: 15m/1h/4h, volume ≥ 1,3× MA20, tren EMA exec searah + (di zona S&R / ≤1 ATR / pola candle
+  atau chart), SL 0,8–3% dari swing terkonfirmasi, RR TP1 ≥ 1,5, gerbang `max(teknikal, konteks, gabungan) ≥ 65`
+  (konteks = F&G + perubahan 24 jam, seperti v1.0). Tanpa rem regime, veto, atau cap korelasi.
+- Publish & forward test memakai aturan sekarang: timeout intraday **3 hari (tidak diubah)**, TTL 120 menit,
+  cooldown 120 menit per versi, TP 1/3 + BE setelah TP1. Koin tidak likuid = tier `watchlist` tetapi tetap
+  dikirim ke Telegram (`rule_breakdown.notify_all_tiers`).
+- v1.1 intraday utama (dev.3) dimatikan; v1.1 intraday tetap dicatat lewat shadow dev.1/dev.2. Breakout & swing
+  tetap v1.1 dev.3. Matikan dengan `legacy_intraday.enabled: false`.
+- Web Performance: TIMEOUT dengan `realized_r > 0` masuk tab TP/BEP/Trail, `≤ 0` masuk tab SL (label status
+  tetap "Tutup Timeout"). Win rate memang sudah dihitung dari tanda `realized_r` (TIMEOUT ikut).

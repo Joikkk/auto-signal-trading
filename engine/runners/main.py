@@ -44,6 +44,7 @@ from engine.strategies.shadow_versions import (
     variant_params,
 )
 from engine.strategies.trend_live import evaluate_trend_signal
+from engine.strategies.legacy_intraday import evaluate_legacy_intraday
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
 
@@ -301,6 +302,11 @@ async def run_crypto_cycle(
     except Exception as exc:
         logger.warning("Failed to update BTC regime: %s", exc)
 
+    legacy_cfg = params.get("legacy_intraday") or {}
+    legacy_on = bool(legacy_cfg.get("enabled"))
+    legacy_version = str(legacy_cfg.get("version", "v1.0.0-intraday"))
+    # When legacy_intraday is enabled the MAIN intraday call uses the frozen v1.0 algorithm;
+    # v1.1 intraday is then evaluated only for the shadow versions (dev.1/dev.2, no notifications).
     active_strategies = ("intraday", "breakout", "swing")
     needed_tfs: set[str] = set()
     for st in active_strategies:
@@ -317,6 +323,7 @@ async def run_crypto_cycle(
     trend_lim = {"4h": 240} if "trend_4h" in trend_strats else {}
     shadow_labels = shadow_version_labels(params) if pipeline_mode == "v1_1" else []
     trend_pairs: list[tuple[str, Any, float]] = []
+    legacy_pairs: list[tuple[str, Any]] = []
 
     sem = asyncio.Semaphore(8)
 
@@ -347,6 +354,31 @@ async def run_crypto_cycle(
                         tf_dfs[tf] = full
             except Exception:
                 return []
+
+        # Intraday v1.0 (frozen original algorithm, own version label)
+        if legacy_on and "15m" in tf_dfs:
+            l_key = f"last_exec_close_ts:{asset.symbol}:intraday_legacy"
+            l_latest = int(tf_dfs["15m"]["ts_ms"].iloc[-1]) if not tf_dfs["15m"].empty else 0
+            if l_latest and cache.get_state(l_key) != l_latest:
+                cache.set_state(l_key, l_latest)
+                try:
+                    for ld in evaluate_legacy_intraday(
+                        symbol=asset.symbol,
+                        exec_df=tf_dfs["15m"],
+                        confirm_df=tf_dfs.get("1h"),
+                        bias_df=tf_dfs.get("4h"),
+                        tick_size=asset.tick_size,
+                        fear_greed=fng,
+                        price_change_24h_pct=asset.price_change_24h_pct,
+                        version=legacy_version,
+                    ):
+                        if tier == "watchlist":
+                            rb = dict(ld.rule_breakdown)
+                            rb["liquidity_label"] = "Likuiditas Rendah"
+                            ld = dataclasses.replace(ld, tier="watchlist", rule_breakdown=rb)
+                        legacy_pairs.append((asset_id, ld))
+                except Exception as exc:
+                    logger.warning("Legacy intraday eval failed %s: %r", asset.symbol, exc)
 
         # Trend-following forward test (own version label; liquid coins only)
         if trend_strats and (tier == "signal" or not trend_cfg.get("only_liquid", True)):
@@ -403,7 +435,7 @@ async def run_crypto_cycle(
 
             if pipeline_mode == "v1_1":
                 btc_reg = btc_regime_1d if strat == "swing" else btc_regime_4h
-                raw_drafts.extend(
+                main_drafts = [] if (legacy_on and strat == "intraday") else (
                     evaluate_strategy_v11(
                         market="crypto",
                         symbol=asset.symbol,
@@ -419,6 +451,7 @@ async def run_crypto_cycle(
                         defer_board_gate=True,
                     )
                 )
+                raw_drafts.extend(main_drafts)
                 # Shadow versions: same data, older rule sets (own strategy_version, no notifications)
                 for sv in shadow_labels:
                     vp = variant_params(params, sv)
@@ -547,6 +580,15 @@ async def run_crypto_cycle(
     trend_published = await _publish_trend_drafts(repo=repo, params=params, trend_pairs=trend_pairs)
     new_signals += trend_published
 
+    # Intraday v1.0: no correlation cap (as in v1.0); cooldown per version; current timeout rules
+    legacy_published = 0
+    for aid, ld in legacy_pairs:
+        try:
+            legacy_published += await _publish_drafts(repo=repo, asset_id=aid, drafts=[ld], params=params)
+        except Exception as exc:
+            logger.warning("Intraday v1.0 insert failed %s: %r", ld.symbol, exc)
+    new_signals += legacy_published
+
     # Shadow versions AFTER the main version (so the main signal always wins the per-candle slot),
     # each with its own correlation cap count; no Telegram / Inbox.
     shadow_published = 0
@@ -590,10 +632,11 @@ async def run_crypto_cycle(
 
     cache.set_state("last_crypto_skipped_cap", len(skipped_drafts))
     logger.info(
-        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (trend %d of %d candidates, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
+        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (intraday v1.0 %d, trend %d of %d candidates, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
         pipeline_mode,
         len(candidates),
         new_signals,
+        legacy_published,
         trend_published,
         len(trend_pairs),
         shadow_published,

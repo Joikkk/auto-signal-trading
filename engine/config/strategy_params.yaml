@@ -241,6 +241,15 @@ shadow_versions:
           breakout: { max_hold_days_crypto: 5 }
           swing: { disable_timeout: false }
 
+# Crypto intraday on the ORIGINAL v1.0.0 algorithm (frozen copy in engine/legacy_v10, commit f254ab1):
+# many more calls than v1.1 (gate = max(tech, context, combined) >= 65, no regime brake / vetoes / caps).
+# Signals: strategy_version = version. Timeout / TTL / cooldown = today's `strategies.intraday`
+# (timeout 3 days, unchanged). Illiquid coins are tier 'watchlist' but still notified.
+# v1.1 intraday keeps running only as shadow dev.1/dev.2 (no notifications).
+legacy_intraday:
+  enabled: true
+  version: "v1.0.0-intraday"
+
 # Live trend-following forward test (crypto only). Signals are stored with strategy_version = version.
 trend_live:
   enabled: true

@@ -371,7 +371,11 @@ export default function PerformancePage() {
         : null;
 
     // Histogram highest_r_reached for SL trades (<0.25 / 0.25-0.5 / 0.5-1.0 / 1.0-1.5 / >=1.5)
-    const slRows = selesai.filter((r) => r.outcome === "SL");
+    // TIMEOUT counts by its result: realized_r > 0 -> TP/BEP/Trail tab (win), otherwise SL tab (loss).
+    // The row keeps its TIMEOUT status label.
+    const isTimeoutWin = (r: PerfJoinRow) => r.outcome === "TIMEOUT" && Number(r.realized_r) > 0;
+    const isTimeoutLoss = (r: PerfJoinRow) => r.outcome === "TIMEOUT" && Number(r.realized_r) <= 0;
+    const slRows = selesai.filter((r) => r.outcome === "SL" || isTimeoutLoss(r));
     const slHistogram = [
       { label: "< 0.25R", min: -Infinity, max: 0.25 },
       { label: "0.25 – 0.50R", min: 0.25, max: 0.5 },
@@ -425,7 +429,7 @@ export default function PerformancePage() {
       pendingCount: pending.length,
       noFillCount: noFill.length,
       slRows,
-      tpRows: selesai.filter((r) => ["TP1_BE", "TP2_BE", "TP3", "TRAIL"].includes(r.outcome)),
+      tpRows: selesai.filter((r) => ["TP1_BE", "TP2_BE", "TP3", "TRAIL"].includes(r.outcome) || isTimeoutWin(r)),
       nSelesai,
       expectancy,
       tp1FirstRate,
