@@ -60,6 +60,7 @@ def evaluate_strategy_v11(
     funding_history_7d: list[float] | None = None,
     emitted_set_ids: set[str] | None = None,
     research_mode: bool = False,
+    defer_board_gate: bool = False,
 ) -> list[SignalDraft]:
     """
     v1.1 deterministic entry pipeline (Lapis 1–7).
@@ -565,7 +566,10 @@ def evaluate_strategy_v11(
                 tier=draft.tier,
             )
 
-        if not research_mode and draft.confidence_score < min_board_score:
+        # SC2: when context is applied later by the live runner (defer_board_gate=True),
+        # the caller must run `passes_board_gate` AFTER `apply_context` so the 65 gate uses the
+        # final combined score (same order as the backtester, which passes context directly).
+        if not research_mode and not defer_board_gate and draft.confidence_score < min_board_score:
             continue
 
         if emitted_set_ids is not None:

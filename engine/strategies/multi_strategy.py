@@ -323,6 +323,12 @@ def evaluate_strategy(
     return drafts
 
 
+def passes_board_gate(draft: SignalDraft, params: dict[str, Any]) -> bool:
+    """SC2 final gate: confidence_score (combined when context is available, else tech) >= min_board_score."""
+    min_board = float(params.get("general", {}).get("min_board_score", 65.0))
+    return float(draft.confidence_score) >= min_board
+
+
 def apply_context(
     draft: SignalDraft,
     data: dict[str, Any] | None,

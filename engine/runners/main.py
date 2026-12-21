@@ -29,7 +29,7 @@ from engine.runners.maintenance import run_daily_maintenance, run_weekly_pg_dump
 from engine.storage.local_ohlcv_cache import LocalDataCache
 from engine.storage.supabase_repo import SupabaseRepo
 from engine.strategies.caps import apply_crypto_correlation_cap, apply_idx_sector_cap
-from engine.strategies.multi_strategy import apply_context, evaluate_strategy
+from engine.strategies.multi_strategy import apply_context, evaluate_strategy, passes_board_gate
 from engine.strategies.pipeline_v11 import evaluate_strategy_v11
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
@@ -279,6 +279,7 @@ async def run_crypto_cycle(
                         sentiment_data=None,
                         btc_regime=btc_reg,
                         latest_funding=batch_funding.get(asset.symbol),
+                        defer_board_gate=True,
                     )
                 )
             else:
@@ -336,6 +337,9 @@ async def run_crypto_cycle(
                 if fv.triggered:
                     continue
             ed = apply_context(d, snap_dict, params)
+            # SC2: final 65 gate on the combined score (after context), not on tech alone
+            if pipeline_mode == "v1_1" and not passes_board_gate(ed, params):
+                continue
             if tier == "watchlist":
                 rb = dict(ed.rule_breakdown)
                 rb["liquidity_label"] = "Likuiditas Rendah"
@@ -488,6 +492,7 @@ async def run_idx_cycle(
                         fundamental_data=None,
                         sector=sector,
                         ihsg_regime=ihsg_regime,
+                        defer_board_gate=True,
                     )
                 )
             else:
@@ -513,7 +518,11 @@ async def run_idx_cycle(
                     if override.get(k) is not None:
                         merged_fund[k] = override[k]
             for d in raw_drafts:
-                cycle_drafts.append((asset_id, apply_context(d, merged_fund, params, sector=sector), sector))
+                ed = apply_context(d, merged_fund, params, sector=sector)
+                # SC2: final 65 gate on the combined score (after context)
+                if pipeline_mode == "v1_1" and not passes_board_gate(ed, params):
+                    continue
+                cycle_drafts.append((asset_id, ed, sector))
 
     # I7: Apply IDX sector cap across all EOD scan drafts
     skipped_cap = 0
