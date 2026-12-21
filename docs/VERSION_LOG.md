@@ -40,3 +40,20 @@ candle **close** tembus (kolom `ob_wicked` = 1 kalau wick sudah tembus, artinya 
 sudah hilang). Supertrend, warna candle (tren internal), struktur swing & EMA dicatat sebagai kolom filter.
 Paket: `tv_1h_5m` (4H>1H>5m), `tv_4h_15m` (1D>4H>15m), `tv_1d_1h` (1W>1D>1H). Validasi random walk murni:
 hasil ≈ −fee (tidak ada bias melihat masa depan).
+
+### Live `trend-0.1` — trend following forward test (berjalan berdampingan dengan v1.1)
+Strategi baru di screening utama kripto, label versi sendiri `trend-0.1` (parameter v1.1 tidak berubah,
+jadi `strategy_version` v1.1 tetap `v1.1.0-dev.3`).
+- `trend_1d`: close harian tembus high/low 20 hari → LONG/SHORT; stop awal 2 ATR; keluar trailing stop
+  3 ATR yang digeser tiap close harian (UTC). Tanpa filter arah. Koin minimal 200 hari data.
+- `trend_4h`: close 4H tembus high/low 60 candle; stop 2 ATR; trailing 3 ATR tiap close 4H. Hanya jika
+  EMA 20/50 DAN struktur (HH/HL, termasuk ChoCH) di 1D searah.
+- Hanya koin likuid (volume 24 jam ≥ batas stage-1). Satu posisi terbuka per koin per strategi.
+  Maks 6 sinyal baru per strategi per arah per 24 jam (koin paling likuid duluan).
+- Tidak ada TP tetap: TP1–TP3 di sinyal = referensi 1R/2R/3R. Hasil keluar: `SL` (stop awal) atau
+  `TRAIL` (stop sudah bergeser). Tanpa timeout. Skor tampilan tetap 80 (bukan skor probabilitas).
+- Forward test memakai candle 5m: isi di open candle 5m pertama setelah terbit; stop dicek dulu, trailing
+  hanya bergeser saat candle menutup bar 1D/4H — sama dengan backtest (diuji paritas di test_trend_live).
+- WAJIB: jalankan `supabase/migrations/20261222000001_trend.sql` di Supabase (tipe strategi baru,
+  outcome TRAIL, kolom trail_stop/trail_best/exit_price). Tanpa itu, sinyal trend gagal disimpan (dicatat
+  di log), v1.1 tetap jalan.

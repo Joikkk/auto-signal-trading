@@ -190,6 +190,42 @@ strategies:
     max_hold_trading_days_idx: 20
     combined_weights: { crypto: [0.70, 0.30], idx: [0.60, 0.40] }
 
+  # Trend following (Donchian channel break + ATR trailing stop) — forward test, own version label
+  # (trend_live.version). Research: engine/research/trend_follow.py (packages trend_1d / trend_4h).
+  # Not part of the v1.1 pipeline: no score gate, no TP exits (TP1-3 are reference levels only).
+  trend_1d:
+    crypto_tf: { exec: "1d", confirm: "1d", bias: "1w" }
+    lookback: 20                     # close above/below the prior 20 daily highs/lows
+    stop_atr_mult: 2.0               # initial stop 2 ATR(14)
+    trail_atr_mult: 3.0              # trailing stop = best price - 3 ATR (updated at each daily close)
+    trend_filter: none               # research: unfiltered trend_1d +0.10R, PF 1.21
+    min_history_bars: 200            # skip very new coins (research only had coins with >= 1 year of history)
+    ttl_minutes_crypto: 240
+    cooldown_minutes: 60
+    disable_timeout: true
+    combined_weights: { crypto: [1.0, 0.0], idx: [1.0, 0.0] }
+
+  trend_4h:
+    crypto_tf: { exec: "4h", confirm: "4h", bias: "1d" }
+    lookback: 60                     # 60 x 4h = 10 days
+    stop_atr_mult: 2.0
+    trail_atr_mult: 3.0              # updated at each 4h close
+    trend_filter: ema_and_structure  # research: only EMA 20/50 + structure (HH/HL) aligned on 1D was good (+0.11R)
+    struct_pivot_n: 3
+    ttl_minutes_crypto: 60
+    cooldown_minutes: 60
+    disable_timeout: true
+    combined_weights: { crypto: [1.0, 0.0], idx: [1.0, 0.0] }
+
+# Live trend-following forward test (crypto only). Signals are stored with strategy_version = version.
+trend_live:
+  enabled: true
+  version: "trend-0.1"
+  strategies: ["trend_1d", "trend_4h"]
+  only_liquid: true                  # tier 'signal' only (24h volume >= stage1_filters.crypto.min_quote_volume_24h_usd)
+  max_new_per_day_per_direction: 6   # per strategy, rolling 24h; most liquid coins first (anti-flood)
+  display_score: 80                  # fixed board/Telegram score (trend signals are not scored)
+
 # ---------------------------------------------------------------------------
 # S/R Reaction engine (RESEARCH ONLY — not used by the live runner yet).
 # Direction on the BIAS TF, zones (S/R, FVG, Order Block, Fib, breakout flips) on the LOCATION TF,

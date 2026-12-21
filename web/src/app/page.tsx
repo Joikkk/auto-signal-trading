@@ -304,6 +304,8 @@ export default function HomePage() {
                 <option value="intraday">Intraday</option>
                 <option value="breakout">Breakout</option>
                 <option value="swing">Swing / Hold</option>
+                <option value="trend_1d">Trend 1D</option>
+                <option value="trend_4h">Trend 4H</option>
               </select>
 
               {market === "crypto" ? (

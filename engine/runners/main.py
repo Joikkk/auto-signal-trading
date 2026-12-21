@@ -36,6 +36,7 @@ from engine.storage.supabase_repo import SupabaseRepo
 from engine.strategies.caps import apply_crypto_correlation_cap, apply_idx_sector_cap
 from engine.strategies.multi_strategy import apply_context, evaluate_strategy, passes_board_gate
 from engine.strategies.pipeline_v11 import evaluate_strategy_v11
+from engine.strategies.trend_live import evaluate_trend_signal
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
 
@@ -188,6 +189,56 @@ async def _fetch_cached_htf_candles(
     return cached
 
 
+async def _publish_trend_drafts(
+    *,
+    repo: SupabaseRepo,
+    params: dict[str, Any],
+    trend_pairs: list[tuple[str, Any, float]],
+) -> int:
+    """
+    Trend forward test publishing: one open position per (coin, strategy) like the research backtest,
+    and at most `max_new_per_day_per_direction` new signals per strategy/direction per rolling 24h
+    (most liquid coins first). A DB error (e.g. migration 20261222000001_trend.sql not applied yet)
+    is logged and never breaks the v1.1 cycle.
+    """
+    if not trend_pairs:
+        return 0
+    cap = int((params.get("trend_live") or {}).get("max_new_per_day_per_direction", 6))
+    try:
+        open_keys = {
+            (str((p.get("signals") or {}).get("asset_id")), str((p.get("signals") or {}).get("strategy_type")))
+            for p in repo.fetch_open_signal_performances()
+        }
+    except Exception as exc:
+        logger.warning("Trend: cannot read open positions (%r) - skipping trend publish this cycle", exc)
+        return 0
+    used: dict[tuple[str, str], int] = {}
+    published = 0
+    for aid, d, _vol in sorted(trend_pairs, key=lambda x: x[2], reverse=True):
+        if (aid, d.strategy_type) in open_keys:
+            logger.info("TREND skip %s %s: posisi masih terbuka", d.symbol, d.strategy_type)
+            continue
+        key = (d.strategy_type, d.direction)
+        if key not in used:
+            used[key] = repo.count_recent_signals_for_strategy("crypto", d.strategy_type, hours=24).get(d.direction, 0)
+        if used[key] >= cap:
+            logger.info("TREND_CAP [%s %s %s] batas %d/24 jam", d.symbol, d.strategy_type, d.direction, cap)
+            continue
+        try:
+            n = await _publish_drafts(repo=repo, asset_id=aid, drafts=[d], params=params)
+        except Exception as exc:
+            logger.error(
+                "Trend signal insert failed for %s %s (%r). Sudah jalankan migration "
+                "supabase/migrations/20261222000001_trend.sql di Supabase?", d.symbol, d.strategy_type, exc,
+            )
+            continue
+        if n:
+            used[key] += n
+            published += n
+            open_keys.add((aid, d.strategy_type))
+    return published
+
+
 async def run_crypto_cycle(
     params: dict[str, Any],
     cache: LocalDataCache,
@@ -228,6 +279,16 @@ async def run_crypto_cycle(
     for st in active_strategies:
         tf_cfg = params["strategies"][st]["crypto_tf"]
         needed_tfs.update((str(tf_cfg["exec"]), str(tf_cfg["confirm"]), str(tf_cfg["bias"])))
+    trend_cfg = params.get("trend_live") or {}
+    trend_strats: tuple[str, ...] = (
+        tuple(str(x) for x in trend_cfg.get("strategies", [])) if trend_cfg.get("enabled") else ()
+    )
+    for st in trend_strats:
+        tf_cfg = params["strategies"][st]["crypto_tf"]
+        needed_tfs.update((str(tf_cfg["exec"]), str(tf_cfg["bias"])))
+    # Trend 4h needs a longer 4h history (60-bar channel + ATR); v1.1 keeps seeing its usual 119 bars.
+    trend_lim = {"4h": 240} if "trend_4h" in trend_strats else {}
+    trend_pairs: list[tuple[str, Any, float]] = []
 
     sem = asyncio.Semaphore(8)
 
@@ -239,6 +300,7 @@ async def run_crypto_cycle(
         tier = classify_crypto_tier(asset.avg_daily_value, min_quote_vol)
 
         tf_dfs: dict[str, Any] = {}
+        trend_dfs: dict[str, Any] = {}
         async with sem:
             try:
                 for tf in needed_tfs:
@@ -248,10 +310,48 @@ async def run_crypto_cycle(
                         tf_dfs[tf] = candles_to_df(candles)
                     else:
                         lim = 160 if tf in {"5m", "15m", "1h"} else 120
-                        candles = await provider.fetch_ohlcv(asset.symbol, tf, limit=lim)
-                        tf_dfs[tf] = candles_to_df(candles[:-1])  # C3: drop open candle
+                        long_lim = max(lim, trend_lim.get(tf, 0))
+                        candles = await provider.fetch_ohlcv(asset.symbol, tf, limit=long_lim)
+                        full = candles_to_df(candles[:-1])  # C3: drop open candle
+                        if long_lim > lim:
+                            trend_dfs[tf] = full
+                            full = full.iloc[-(lim - 1):].reset_index(drop=True)
+                        tf_dfs[tf] = full
             except Exception:
                 return []
+
+        # Trend-following forward test (own version label; liquid coins only)
+        if trend_strats and (tier == "signal" or not trend_cfg.get("only_liquid", True)):
+            for strat in trend_strats:
+                tcfg = params["strategies"][strat]["crypto_tf"]
+                t_exec, t_bias = str(tcfg["exec"]), str(tcfg["bias"])
+                edf_t = trend_dfs.get(t_exec, tf_dfs.get(t_exec))
+                if edf_t is None or edf_t.empty:
+                    continue
+                t_key = f"last_exec_close_ts:{asset.symbol}:{strat}"
+                t_latest = int(edf_t["ts_ms"].iloc[-1])
+                if cache.get_state(t_key) == t_latest:
+                    continue
+                cache.set_state(t_key, t_latest)
+                # only fresh closes: the entry must happen right after the bar closes (like the backtest)
+                t_close_ms = t_latest + {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}.get(t_exec, 86_400_000)
+                t_age_min = (datetime.now(timezone.utc).timestamp() * 1000 - t_close_ms) / 60_000
+                if t_age_min > float(params["strategies"][strat].get("ttl_minutes_crypto", 60)):
+                    continue
+                try:
+                    td = evaluate_trend_signal(
+                        symbol=asset.symbol,
+                        strategy_type=strat,
+                        exec_df=edf_t,
+                        bias_df=trend_dfs.get(t_bias, tf_dfs.get(t_bias)),
+                        params=params,
+                        tick_size=asset.tick_size,
+                    )
+                except Exception as exc:
+                    logger.warning("Trend eval failed %s %s: %r", asset.symbol, strat, exc)
+                    td = None
+                if td is not None:
+                    trend_pairs.append((asset_id, td, float(asset.avg_daily_value or 0.0)))
 
         raw_drafts: list[Any] = []
         for strat in active_strategies:
@@ -379,6 +479,9 @@ async def run_crypto_cycle(
         aid = draft_to_asset[id(d)]
         new_signals += await _publish_drafts(repo=repo, asset_id=aid, drafts=[d], params=params)
 
+    trend_published = await _publish_trend_drafts(repo=repo, params=params, trend_pairs=trend_pairs)
+    new_signals += trend_published
+
     # C1: Hourly sentiment snapshot for top 100 liquid coins (research dataset E1)
     now_ts = int(datetime.now(timezone.utc).timestamp())
     last_snap_ts = int(cache.get_state("last_crypto_sent_snap_ts", 0) or 0)
@@ -399,10 +502,12 @@ async def run_crypto_cycle(
 
     cache.set_state("last_crypto_skipped_cap", len(skipped_drafts))
     logger.info(
-        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals, skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
+        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (trend %d of %d candidates), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
         pipeline_mode,
         len(candidates),
         new_signals,
+        trend_published,
+        len(trend_pairs),
         len(skipped_drafts),
         btc_regime_4h,
         btc_regime_1d,

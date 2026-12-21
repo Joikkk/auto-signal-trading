@@ -163,7 +163,7 @@ async def dispatch_active_trade_telegram(
 def extract_signal_outcome_event(update: dict[str, Any]) -> str | None:
     """Maps a `step_forward_test` update dict to a TP/SL/BEP notification event, or None."""
     outcome = update.get("outcome")
-    if outcome in {"SL", "TP1_BE", "TP2_BE", "TP3"}:
+    if outcome in {"SL", "TP1_BE", "TP2_BE", "TP3", "TRAIL"}:
         return str(outcome)
     if "tp2_hit_at" in update:
         return "TP2"
@@ -207,6 +207,7 @@ async def dispatch_signal_outcome_notifications(
         "TP1_BE": "BEP (TP1_BE)",
         "TP2_BE": "BEP (TP2_BE)",
         "SL": "Stop Loss (SL)",
+        "TRAIL": "Keluar Trailing Stop",
     }
     label = event_titles.get(event, event)
     r_suffix = (

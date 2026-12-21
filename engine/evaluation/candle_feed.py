@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+from engine.evaluation.trend_forward import step_trend_forward_test
 from engine.evaluation.forward_test import step_forward_test
 from engine.notifications.dispatcher import extract_signal_outcome_event
 from engine.providers.base import Candle
@@ -243,17 +244,30 @@ def evaluate_perf_on_candles(
 
     for c in eligible:
         close_dt = candle_close_dt(c, market, timeframe)
-        upd = step_forward_test(
-            signal,
-            working_perf,
-            candle_open=c.open,
-            candle_high=c.high,
-            candle_low=c.low,
-            candle_close=c.close,
-            now=close_dt,
-            fees_cfg=fees_cfg,
-            missed_ratio=missed_ratio,
-        )
+        if str(signal.get("strategy_type") or "").startswith("trend_"):
+            upd = step_trend_forward_test(
+                signal,
+                working_perf,
+                candle_open=c.open,
+                candle_high=c.high,
+                candle_low=c.low,
+                candle_close=c.close,
+                candle_close_ms=int(close_dt.timestamp() * 1000),
+                now=close_dt,
+                fees_cfg=fees_cfg,
+            )
+        else:
+            upd = step_forward_test(
+                signal,
+                working_perf,
+                candle_open=c.open,
+                candle_high=c.high,
+                candle_low=c.low,
+                candle_close=c.close,
+                now=close_dt,
+                fees_cfg=fees_cfg,
+                missed_ratio=missed_ratio,
+            )
         merged["last_eval_candle_ts"] = close_dt.isoformat()
         working_perf["last_eval_candle_ts"] = close_dt.isoformat()
 

@@ -24,6 +24,8 @@ interface SignalPerfDetail {
   highest_r_reached: number | null;
   realized_r: number | null;
   resolved_at: string | null;
+  trail_stop?: number | null;
+  exit_price?: number | null;
 }
 
 export default function SignalDetailPage() {
@@ -53,7 +55,7 @@ export default function SignalDetailPage() {
           .single(),
         supabase
           .from("signal_performance")
-          .select("outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, realized_r, resolved_at")
+          .select("*")
           .eq("signal_id", params.id)
           .maybeSingle(),
         fetchRunningAssetIds(supabase),
@@ -241,15 +243,36 @@ export default function SignalDetailPage() {
                   <div className="text-slate-500">Stop Loss</div>
                   <div className="text-rose-400">{signal.stop_loss}</div>
                 </div>
-                <div className="rounded bg-slate-900/70 p-2">
-                  <div className="text-slate-500">TP1 / TP2</div>
-                  <div className="text-emerald-400">{signal.tp1} / {signal.tp2}</div>
-                </div>
-                <div className="rounded bg-slate-900/70 p-2">
-                  <div className="text-slate-500">TP3 (Runner)</div>
-                  <div className="text-emerald-400">{signal.tp3}</div>
-                </div>
+                {signal.strategy_type.startsWith("trend_") ? (
+                  <>
+                    <div className="rounded bg-slate-900/70 p-2">
+                      <div className="text-slate-500">Trailing Stop Aktif</div>
+                      <div className="text-violet-300">{perf?.trail_stop ?? signal.stop_loss}</div>
+                    </div>
+                    <div className="rounded bg-slate-900/70 p-2">
+                      <div className="text-slate-500">Referensi 1R / 2R / 3R</div>
+                      <div className="text-slate-300">{signal.tp1} / {signal.tp2} / {signal.tp3}</div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="rounded bg-slate-900/70 p-2">
+                      <div className="text-slate-500">TP1 / TP2</div>
+                      <div className="text-emerald-400">{signal.tp1} / {signal.tp2}</div>
+                    </div>
+                    <div className="rounded bg-slate-900/70 p-2">
+                      <div className="text-slate-500">TP3 (Runner)</div>
+                      <div className="text-emerald-400">{signal.tp3}</div>
+                    </div>
+                  </>
+                )}
               </div>
+              {signal.strategy_type.startsWith("trend_") && (
+                <p className="text-[11px] text-slate-400">
+                  Trend following: tanpa TP tetap. Keluar saat harga menyentuh trailing stop yang digeser tiap
+                  close candle {signal.timeframe}. 1R/2R/3R hanya referensi.
+                </p>
+              )}
 
               <div className="flex justify-between border-t border-slate-800 pt-2.5 text-[11px] text-slate-300">
                 <span>Gabungan: <strong>Skor {Math.round(signal.confidence_score)}/100</strong></span>
@@ -287,6 +310,8 @@ export default function SignalDetailPage() {
                         ? "bg-amber-500/20 text-amber-300"
                         : perf.outcome === "SL"
                         ? "bg-rose-500/20 text-rose-300"
+                        : perf.outcome === "TRAIL"
+                        ? "bg-violet-500/20 text-violet-300"
                         : "bg-slate-800 text-slate-300"
                     }`}
                   >

@@ -112,7 +112,7 @@ class SupabaseRepo:
         since = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
         resp = (
             self.client.table("signals")
-            .select("direction, tier")
+            .select("direction, tier, strategy_type")
             .eq("market", market)
             .gte("created_at", since)
             .execute()
@@ -121,6 +121,29 @@ class SupabaseRepo:
         for r in resp.data or []:
             if r.get("tier", "signal") != "signal":
                 continue
+            if str(r.get("strategy_type") or "").startswith("trend_"):
+                continue  # trend forward test has its own daily cap
+            d = str(r.get("direction") or "LONG")
+            counts[d] = counts.get(d, 0) + 1
+        return counts
+
+    def count_recent_signals_for_strategy(
+        self, market: str, strategy_type: str, hours: int = 24
+    ) -> dict[str, int]:
+        """Trend forward test: signals of one strategy_type in the last `hours`, per direction."""
+        if not self.client:
+            return {}
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        resp = (
+            self.client.table("signals")
+            .select("direction")
+            .eq("market", market)
+            .eq("strategy_type", strategy_type)
+            .gte("created_at", since)
+            .execute()
+        )
+        counts: dict[str, int] = {}
+        for r in resp.data or []:
             d = str(r.get("direction") or "LONG")
             counts[d] = counts.get(d, 0) + 1
         return counts

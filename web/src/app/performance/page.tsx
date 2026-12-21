@@ -36,6 +36,8 @@ interface PerfJoinRow {
   realized_r: number | null;
   resolved_at: string | null;
   updated_at: string | null;
+  trail_stop?: number | null;
+  exit_price?: number | null;
   signals: {
     id: string;
     market: Market;
@@ -80,7 +82,7 @@ interface BaselineRow {
   expectancy_r: number | null;
 }
 
-const RESOLVED_OUTCOMES = new Set(["SL", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT"]);
+const RESOLVED_OUTCOMES = new Set(["SL", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT", "TRAIL"]);
 const PAGE_SIZE = 25;
 const FETCH_CHUNK = 500;
 
@@ -108,7 +110,8 @@ function isTp1Denominator(row: PerfJoinRow): boolean {
   return (
     isTp1First(row) ||
     row.outcome === "SL" ||
-    row.outcome === "TIMEOUT"
+    row.outcome === "TIMEOUT" ||
+    row.outcome === "TRAIL"
   );
 }
 
@@ -134,6 +137,7 @@ function outcomeBadgeClass(outcome: string, statusCat: StatusCategory): string {
     return "border-amber-500/40 bg-amber-500/15 text-amber-300";
   }
   if (outcome === "SL") return "border-rose-500/40 bg-rose-500/15 text-rose-300";
+  if (outcome === "TRAIL") return "border-violet-500/40 bg-violet-500/15 text-violet-300";
   return "border-slate-700 bg-slate-800 text-slate-300";
 }
 
@@ -166,9 +170,13 @@ function buildTradeMarkers(row: PerfJoinRow): TradeMarker[] {
       let label = "EXIT";
       let tone: TradeMarker["tone"] = "neutral";
       if (row.outcome === "SL") {
-        price = Number(sig.stop_loss);
+        price = row.exit_price != null ? Number(row.exit_price) : Number(sig.stop_loss);
         label = "EXIT SL";
         tone = "loss";
+      } else if (row.outcome === "TRAIL") {
+        price = row.exit_price != null ? Number(row.exit_price) : null;
+        label = "EXIT TRAIL";
+        tone = (row.realized_r ?? 0) >= 0 ? "win" : "loss";
       } else if (row.outcome === "TP3") {
         price = Number(sig.tp3);
         label = "EXIT TP3";
@@ -192,8 +200,13 @@ function exitSummaryText(row: PerfJoinRow): string {
   const sig = row.signals;
   if (!sig) return row.outcome;
   const cat = classifyStatus(row);
+  const isTrend = sig.strategy_type.startsWith("trend_");
   if (cat === "TERKUNCI") return `Terkunci TP1 (${sig.tp1}) • SL di BEP`;
+  if (cat === "BERJALAN" && isTrend) {
+    return `Berjalan (Fill ${row.fill_price ?? "—"}) • Trailing SL ${row.trail_stop ?? sig.stop_loss}`;
+  }
   if (cat === "BERJALAN") return `Berjalan (Fill ${row.fill_price ?? "—"})`;
+  if (row.outcome === "TRAIL") return `Keluar trailing stop (${row.exit_price ?? "—"})`;
   if (row.outcome === "SL") return `Kena SL (${sig.stop_loss})`;
   if (row.outcome === "TP1_BE") return `Hit TP1 (${sig.tp1}) → BEP (${row.fill_price ?? sig.entry_max})`;
   if (row.outcome === "TP2_BE") return `Hit TP1 & TP2 (${sig.tp2}) → BEP (${row.fill_price ?? sig.entry_max})`;
@@ -206,7 +219,7 @@ export default function PerformancePage() {
   const [versions, setVersions] = useState<string[]>([]);
   const [versionFilter, setVersionFilter] = useState<string>("all");
   const [marketFilter, setMarketFilter] = useState<"all" | "crypto" | "idx">("all");
-  const [strategyFilter, setStrategyFilter] = useState<"all" | "intraday" | "breakout" | "swing" | "scalping">("all");
+  const [strategyFilter, setStrategyFilter] = useState<"all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h">("all");
   const [directionFilter, setDirectionFilter] = useState<"all" | "LONG" | "SHORT">("all");
   const [tierFilter, setTierFilter] = useState<"signal" | "watchlist" | "all">("signal");
   const [minScore, setMinScore] = useState<number>(0);
@@ -276,7 +289,7 @@ export default function PerformancePage() {
 
     const buildQuery = (withTierAndV11Cols: boolean, fromIdx: number, toIdx: number) => {
       const perfCols = withTierAndV11Cols
-        ? "signal_id, outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, lowest_r_reached, r_plan, gross_r, fees_r, realized_r, resolved_at, updated_at"
+        ? "*"
         : "signal_id, outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, gross_r, fees_r, realized_r, resolved_at, updated_at";
       const sigCols = withTierAndV11Cols
         ? "id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)"
@@ -412,7 +425,7 @@ export default function PerformancePage() {
       pendingCount: pending.length,
       noFillCount: noFill.length,
       slRows,
-      tpRows: selesai.filter((r) => ["TP1_BE", "TP2_BE", "TP3"].includes(r.outcome)),
+      tpRows: selesai.filter((r) => ["TP1_BE", "TP2_BE", "TP3", "TRAIL"].includes(r.outcome)),
       nSelesai,
       expectancy,
       tp1FirstRate,
@@ -613,7 +626,7 @@ export default function PerformancePage() {
               value={strategyFilter}
               onChange={(e) =>
                 setStrategyFilter(
-                  e.target.value as "all" | "intraday" | "breakout" | "swing" | "scalping"
+                  e.target.value as "all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h"
                 )
               }
               aria-label="Filter Strategi"
@@ -624,6 +637,8 @@ export default function PerformancePage() {
               <option value="breakout">Breakout</option>
               <option value="swing">Swing</option>
               <option value="scalping">Scalping</option>
+              <option value="trend_1d">Trend 1D</option>
+              <option value="trend_4h">Trend 4H</option>
             </select>
 
             <select
@@ -852,7 +867,7 @@ export default function PerformancePage() {
                       { id: "TERKUNCI", label: `Terkunci (${stats.terkunci.length})` },
                       { id: "BERJALAN", label: `Berjalan (${stats.berjalan.length})` },
                       { id: "SL", label: `SL (${stats.slRows.length})` },
-                      { id: "TP", label: `TP/BEP (${stats.tpRows.length})` },
+                      { id: "TP", label: `TP/BEP/Trail (${stats.tpRows.length})` },
                     ].map((tab) => (
                       <button
                         key={tab.id}

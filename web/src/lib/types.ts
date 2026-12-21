@@ -1,5 +1,5 @@
 export type Market = "crypto" | "idx";
-export type StrategyType = "scalping" | "intraday" | "breakout" | "swing";
+export type StrategyType = "scalping" | "intraday" | "breakout" | "swing" | "trend_1d" | "trend_4h";
 export type ScoreMode = "combined" | "technical" | "context";
 export type ValidityStatus = "IDEAL" | "LATE" | "MISSED" | "INVALIDATED" | "EXPIRED";
 

@@ -36,6 +36,19 @@ def format_signal_telegram_message(
     reasons_block = "\n".join(reasons) if reasons else "• Setup teknikal deterministik terkonfirmasi"
     link = f"{app_base_url.rstrip('/')}/signal/{signal_id}"
 
+    if draft.strategy_type.startswith("trend_"):
+        tr = draft.rule_breakdown.get("trend") or {}
+        return (
+            f"{icon} [{mkt_label} • {draft.strategy_type.upper()} • {draft.direction}] {draft.symbol} ({draft.timeframe})\n"
+            f"📈 Trend following ({draft.strategy_version}) | Candle: {candle_wib} | Terbit: {created_wib}\n\n"
+            f"🎯 Entry      : market ~{p.entry_max}\n"
+            f"🛑 Stop awal  : {p.stop_loss} (-{p.sl_distance_pct}%)\n"
+            f"🏁 Keluar     : trailing stop {tr.get('trail_atr_mult', 3)} ATR, digeser tiap close {tr.get('trail_tf', draft.timeframe)}\n"
+            f"📏 Referensi 1R/2R/3R: {p.tp1} | {p.tp2} | {p.tp3} (bukan TP)\n\n"
+            f"📊 Alasan:\n{reasons_block}\n"
+            f"🔗 Buka Chart: {link}\n"
+            f"{DISCLAIMER}"
+        )
     return (
         f"{icon} [{mkt_label} • {draft.strategy_type.upper()} • {draft.direction}] {draft.symbol} ({draft.timeframe})\n"
         f"⭐ Skor: {round(draft.confidence_score)}/100 | Status: IDEAL\n"
@@ -92,6 +105,7 @@ def format_signal_outcome_telegram_message(
         "TP1_BE": ("🟡", "BEP SETELAH TP1"),
         "TP2_BE": ("🟡", "BEP SETELAH TP2"),
         "SL": ("🛑", "STOP LOSS (SL)"),
+        "TRAIL": ("🏁", "KELUAR TRAILING STOP"),
     }
     icon, label = labels.get(event, ("ℹ️", event))
     r_line = (
