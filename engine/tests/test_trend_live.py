@@ -165,3 +165,26 @@ def test_publish_trend_cap_and_open_position(monkeypatch):
     n = asyncio.run(m._publish_trend_drafts(repo=repo, params=params, trend_pairs=pairs))
     # B has an open position; cap 2 with 1 already today -> only the most liquid remaining (D) is published
     assert n == 1 and calls == [("a4", "D")]
+
+
+def test_illiquid_trend_samples_skip_the_daily_cap(monkeypatch):
+    from engine.runners import main as m
+
+    params = load_strategy_params()
+    assert params["trend_live"]["only_liquid"] is False
+    params["trend_live"]["max_new_per_day_per_direction"] = 0
+    calls = []
+
+    async def fake_publish(*, repo, asset_id, drafts, params, **kw):
+        calls.append(asset_id)
+        return 1
+
+    monkeypatch.setattr(m, "_publish_drafts", fake_publish)
+
+    class D:
+        def __init__(self, sym, tier):
+            self.symbol, self.strategy_type, self.direction, self.tier = sym, "trend_4h", "SHORT", tier
+
+    pairs = [("liq", D("L", "signal"), 99.0), ("ill", D("I", "watchlist"), 1.0)]
+    n = asyncio.run(m._publish_trend_drafts(repo=_FakeRepo(set(), {}), params=params, trend_pairs=pairs))
+    assert n == 1 and calls == ["ill"]   # liquid one hits the (zero) cap, illiquid sample still recorded

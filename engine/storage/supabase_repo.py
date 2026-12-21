@@ -138,7 +138,7 @@ class SupabaseRepo:
         since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         resp = (
             self.client.table("signals")
-            .select("direction")
+            .select("direction, tier")
             .eq("market", market)
             .eq("strategy_type", strategy_type)
             .gte("created_at", since)
@@ -146,6 +146,8 @@ class SupabaseRepo:
         )
         counts: dict[str, int] = {}
         for r in resp.data or []:
+            if r.get("tier", "signal") != "signal":
+                continue  # illiquid (watchlist) samples do not use the daily cap
             d = str(r.get("direction") or "LONG")
             counts[d] = counts.get(d, 0) + 1
         return counts

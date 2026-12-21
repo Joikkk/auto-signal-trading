@@ -234,6 +234,16 @@ async def _publish_trend_drafts(
             logger.info("TREND skip %s %s: posisi masih terbuka", d.symbol, d.strategy_type)
             continue
         key = (d.strategy_type, d.direction)
+        if getattr(d, "tier", "signal") == "watchlist":
+            try:
+                n = await _publish_drafts(repo=repo, asset_id=aid, drafts=[d], params=params)
+            except Exception as exc:
+                logger.error("Trend signal insert failed for %s %s (%r)", d.symbol, d.strategy_type, exc)
+                continue
+            published += n
+            if n:
+                open_keys.add((aid, d.strategy_type))
+            continue
         if key not in used:
             used[key] = repo.count_recent_signals_for_strategy("crypto", d.strategy_type, hours=24).get(d.direction, 0)
         if used[key] >= cap:
@@ -367,6 +377,10 @@ async def run_crypto_cycle(
                     logger.warning("Trend eval failed %s %s: %r", asset.symbol, strat, exc)
                     td = None
                 if td is not None:
+                    if tier == "watchlist":  # illiquid coin: kept as a sample, no Telegram, no daily cap
+                        rb = dict(td.rule_breakdown)
+                        rb["liquidity_label"] = "Likuiditas Rendah"
+                        td = dataclasses.replace(td, tier="watchlist", rule_breakdown=rb)
                     trend_pairs.append((asset_id, td, float(asset.avg_daily_value or 0.0)))
 
         raw_drafts: list[Any] = []
