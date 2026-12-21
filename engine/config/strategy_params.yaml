@@ -1,6 +1,6 @@
 # Auto-Signal Trading — Deterministic Strategy Parameters (PRD v1.1 Lampiran A)
 # Bump `strategy_version` whenever any parameter changes so forward-test metrics stay comparable.
-strategy_version: "v1.1.0-dev.2"
+strategy_version: "v1.1.0-dev.3"
 
 engine:
   pipeline: "v1_1"
@@ -156,8 +156,8 @@ strategies:
     ttl_minutes_crypto: 120
     ttl_trading_hours_idx: 3
     cooldown_minutes: 120
-    max_hold_hours_crypto: 24
-    max_hold_same_day_idx: true
+    max_hold_days_crypto: 3          # hybrid timeout (dev.3): was 24h
+    max_hold_trading_days_idx: 3     # was same-day close
     combined_weights: { crypto: [0.80, 0.20], idx: [0.80, 0.20] }
 
   breakout:
@@ -172,8 +172,8 @@ strategies:
     ttl_minutes_crypto: 240
     ttl_trading_days_idx: 1
     cooldown_minutes: 240
-    max_hold_days_crypto: 5
-    max_hold_trading_days_idx: 5
+    max_hold_days_crypto: 14         # hybrid timeout (dev.3): was 5 days
+    max_hold_trading_days_idx: 10    # 2 weeks of IDX sessions (was 5)
     combined_weights: { crypto: [0.80, 0.20], idx: [0.80, 0.20] }
 
   swing:
@@ -185,6 +185,7 @@ strategies:
     ttl_minutes_crypto: 2880
     ttl_trading_days_idx: 3
     cooldown_minutes: 1440
+    disable_timeout: true            # hybrid timeout (dev.3): runs until SL or final TP; max_hold_* below ignored
     max_hold_days_crypto: 20
     max_hold_trading_days_idx: 20
     combined_weights: { crypto: [0.70, 0.30], idx: [0.60, 0.40] }

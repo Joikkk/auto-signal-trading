@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from engine.research.calibrate_v12 import IDX_SURVIVORSHIP_WARNING, _filled_mask, assign_time_folds
+from engine.research.calibrate_v12 import IDX_SURVIVORSHIP_WARNING, _resolved_mask, assign_time_folds
 
 # feature column, direction ("max" keeps rows <= threshold, "min" keeps rows >= threshold), YAML key
 FILTER_SPECS: list[tuple[str, str, str]] = [
@@ -167,7 +167,7 @@ def study_filter(
 
 
 def run_filter_study(df: pd.DataFrame, *, market: str, min_keep: float = 0.3, min_n: int = 30) -> dict[str, Any]:
-    df = df[_filled_mask(df)].copy()
+    df = df[_resolved_mask(df)].copy()
     folded, val_folds, holdout_fold, split_mode = assign_time_folds(df, market=market)
     val_df = folded[folded["fold_id"].isin(val_folds)].copy()
     results: list[FilterStudyResult] = []

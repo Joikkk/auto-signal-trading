@@ -10,7 +10,7 @@ from engine.strategies.risk_manager import get_idx_tick_size
 
 @dataclass(frozen=True)
 class TradeOutcome:
-    outcome: str  # NO_FILL | SL | TP1_BE | TP2_BE | TP3 | TIMEOUT
+    outcome: str  # NO_FILL | SL | TP1_BE | TP2_BE | TP3 | TIMEOUT | OPEN (data ended before an exit)
     fill_price: float | None
     filled_ts_ms: int | None
     exit_ts_ms: int | None
@@ -241,13 +241,16 @@ def simulate_signal_outcome(
                 True,
             )
 
-    # Max holding timeout: close remaining legs at last bar close (M2 + M3)
+    # Max holding timeout: close remaining legs at last bar close (M2 + M3).
+    # If the candles ran out BEFORE the hold limit (or there is no limit: disable_timeout), the trade
+    # is still running -> "OPEN", marked to market at the last close (not a real TIMEOUT).
+    timed_out = max_hold_bars is not None and len(hold_slice) >= max_hold_bars
     last_close = hold_slice[-1].close
     rem_r = ((last_close - fill_price) / r_plan) if is_long else ((fill_price - last_close) / r_plan)
     gross_r = realized_legs_r + (remaining_legs / 3.0) * rem_r
     fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_plan, fees_cfg=fees_cfg) if apply_fees else 0.0
     return TradeOutcome(
-        "TIMEOUT",
+        "TIMEOUT" if timed_out else "OPEN",
         fill_price,
         filled_ts_ms,
         exit_ts,

@@ -75,8 +75,26 @@ def apply_flag_overrides(params: dict[str, Any], flag_overrides: list[str] | Non
     return out
 
 
-def _bars_for_strategy(strategy_type: str, market: str, exec_tf: str, strat_cfg: dict[str, Any]) -> tuple[int, int, int]:
+# IDX regular sessions (Mon–Thu): 09:00–11:30 and 13:30/14:00–~15:50 -> 1h bars per trading day
+IDX_SESSION_MINUTES: tuple[int, int] = (150, 110)
+
+
+def idx_bars_per_trading_day(exec_tf: str) -> int:
     tf_min = TF_MINUTES.get(exec_tf, 60)
+    if tf_min >= 1440:
+        return 1
+    return sum(-(-m // tf_min) for m in IDX_SESSION_MINUTES)
+
+
+def _bars_for_strategy(
+    strategy_type: str, market: str, exec_tf: str, strat_cfg: dict[str, Any]
+) -> tuple[int, int | None, int]:
+    """
+    Returns (ttl_bars, hold_bars, cooldown_bars) in exec-TF bars.
+    hold_bars is None when `disable_timeout: true` (no TIMEOUT; same rule as live `max_hold_until=None`).
+    """
+    tf_min = TF_MINUTES.get(exec_tf, 60)
+    hold_bars: int | None
     if market == "crypto":
         ttl_bars = max(1, int(strat_cfg.get("ttl_minutes_crypto", 120)) // tf_min)
         if "max_hold_days_crypto" in strat_cfg:
@@ -85,17 +103,19 @@ def _bars_for_strategy(strategy_type: str, market: str, exec_tf: str, strat_cfg:
             hold_bars = max(1, int(strat_cfg.get("max_hold_hours_crypto", 24)) * 60 // tf_min)
     else:
         if "ttl_trading_days_idx" in strat_cfg:
-            ttl_bars = max(1, int(strat_cfg["ttl_trading_days_idx"]))
+            ttl_bars = max(1, int(strat_cfg["ttl_trading_days_idx"]) * idx_bars_per_trading_day(exec_tf))
         elif "ttl_trading_hours_idx" in strat_cfg:
             ttl_bars = max(1, int(strat_cfg["ttl_trading_hours_idx"]))
         else:
             ttl_bars = max(1, int(strat_cfg.get("ttl_minutes_idx", 30)) // tf_min)
         if "max_hold_trading_days_idx" in strat_cfg:
-            hold_bars = max(1, int(strat_cfg["max_hold_trading_days_idx"]))
+            hold_bars = max(1, int(strat_cfg["max_hold_trading_days_idx"]) * idx_bars_per_trading_day(exec_tf))
         else:
             hold_bars = max(1, int(strat_cfg.get("max_hold_hours_idx", 6)))
 
     cooldown_bars = max(1, int(strat_cfg.get("cooldown_minutes", 120)) // tf_min)
+    if strat_cfg.get("disable_timeout"):
+        hold_bars = None
     return ttl_bars, hold_bars, cooldown_bars
 
 

@@ -334,7 +334,7 @@ class SupabaseRepo:
         draft: SignalDraft,
         data_delay_seconds: int,
         expires_at: datetime,
-        max_hold_until: datetime,
+        max_hold_until: datetime | None,
         is_next_day_plan: bool = False,
     ) -> str | None:
         if not self.client:
@@ -399,7 +399,8 @@ class SupabaseRepo:
                 "outcome": "PENDING",
                 "r_plan": draft.plan.risk_r,
                 "lowest_r_reached": 0.0,
-                "max_hold_until": max_hold_until.isoformat(),
+                # NULL = no timeout (swing, disable_timeout); column is nullable in the schema
+                "max_hold_until": max_hold_until.isoformat() if max_hold_until is not None else None,
             }
         ).execute()
         return signal_id

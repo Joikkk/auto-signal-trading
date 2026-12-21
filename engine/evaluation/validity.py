@@ -145,11 +145,18 @@ def compute_signal_deadlines(
     created_at: datetime,
     strategy_cfg: dict[str, Any],
     holiday_dates: set[str] | None = None,
-) -> tuple[datetime, datetime]:
-    """Returns `(expires_at, max_hold_until)` per PRD v1.1 Lampiran A.6."""
+) -> tuple[datetime, datetime | None]:
+    """
+    Returns `(expires_at, max_hold_until)` per PRD v1.1 Lampiran A.6.
+    `max_hold_until` is None when the strategy has `disable_timeout: true` (swing since dev.3):
+    the trade runs until SL or the final TP, never TIMEOUT.
+    """
+    no_timeout = bool(strategy_cfg.get("disable_timeout", False))
     if market == "crypto":
         ttl_min = int(strategy_cfg.get("ttl_minutes_crypto", 120))
         expires_at = created_at + timedelta(minutes=ttl_min)
+        if no_timeout:
+            return expires_at, None
         if "max_hold_days_crypto" in strategy_cfg:
             max_hold = created_at + timedelta(days=int(strategy_cfg["max_hold_days_crypto"]))
         else:
@@ -165,6 +172,8 @@ def compute_signal_deadlines(
     else:
         expires_at = created_at + timedelta(minutes=int(strategy_cfg.get("ttl_minutes_idx", 30)))
 
+    if no_timeout:
+        return expires_at, None
     if "max_hold_trading_days_idx" in strategy_cfg:
         hold_day = add_idx_trading_days(created_at, int(strategy_cfg["max_hold_trading_days_idx"]), holiday_dates)
         max_hold = hold_day.replace(hour=16, minute=0, second=0, microsecond=0)

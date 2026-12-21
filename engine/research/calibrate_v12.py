@@ -661,6 +661,14 @@ def fill_rate_by_entry_style(df: pd.DataFrame) -> list[dict[str, Any]]:
     return out
 
 
+def _resolved_mask(df: pd.DataFrame) -> pd.Series:
+    """Filled trades with a FINAL outcome (excludes OPEN = candles ran out before an exit)."""
+    m = _filled_mask(df)
+    if "outcome" in df.columns:
+        m &= df["outcome"].astype(str) != "OPEN"
+    return m
+
+
 def _filled_mask(df: pd.DataFrame) -> pd.Series:
     if "filled" in df.columns:
         return pd.to_numeric(df["filled"], errors="coerce").fillna(1).astype(int) == 1
@@ -795,7 +803,7 @@ def run_calibration_pipeline(
         raise ValueError("Dataset kosong — tidak ada baris kandidat untuk dikalibrasi.")
 
     fill_report = fill_rate_by_entry_style(df)
-    df = df[_filled_mask(df)].copy()
+    df = df[_resolved_mask(df)].copy()
     if df.empty:
         raise ValueError("Tidak ada baris yang terisi (filled=1) untuk dikalibrasi.")
 
