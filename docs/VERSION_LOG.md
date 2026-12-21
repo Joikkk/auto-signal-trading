@@ -28,3 +28,15 @@ kombinasi bisa dibandingkan di laporan; (3) paket pembanding **trend_1d / trend_
 60 bar 4H, stop 2 ATR, trailing 3 ATR). Simulator trailing & TP tetap divalidasi di random walk tanpa
 tren: hasil ≈ 0 (tidak ada bias).
 
+
+### Riset `tv-0.1` "Indikator TradingView trial" (tidak mengubah live)
+Sumber: Pine Script **Smart Money Concepts [LuxAlgo]** (© LuxAlgo, lisensi CC BY-NC-SA 4.0 — dipakai untuk
+riset pribadi non-komersial) dan strategi **"30 Days"** (Supertrend 15/5). Port Python di
+`engine/strategies/tv_trial.py`: struktur internal (5) & swing (50), BOS/CHoCH, Order Block internal &
+swing seperti indikator (hanya 5 OB terbaru yang masih hidup per jenis). Alur: OB di TF lokasi (besar) →
+harga menyentuh OB → konfirmasi BOS/CHoCH internal di TF timing (kecil) dalam 48 bar → entry. SL di bawah
+/atas titik sapuan sejak sentuhan (+0,2 ATR kecil, minimal 1 ATR kecil dan fee ≤ 0,2R). OB batal kalau
+candle **close** tembus (kolom `ob_wicked` = 1 kalau wick sudah tembus, artinya di TradingView OB itu
+sudah hilang). Supertrend, warna candle (tren internal), struktur swing & EMA dicatat sebagai kolom filter.
+Paket: `tv_1h_5m` (4H>1H>5m), `tv_4h_15m` (1D>4H>15m), `tv_1d_1h` (1W>1D>1H). Validasi random walk murni:
+hasil ≈ −fee (tidak ada bias melihat masa depan).

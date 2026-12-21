@@ -42,6 +42,7 @@ from engine.research.build_dataset import (
 )
 from engine.indicators.mtf_analyzer import get_tf_trend_status
 from engine.research.trend_follow import donchian_signals, simulate_trailing
+from engine.strategies.tv_trial import BULLISH, scan_tv_setups, supertrend_dir
 from engine.strategies.sr_reaction import (
     ema_alignment,
     plan_targets,
@@ -59,6 +60,8 @@ SR_COLUMNS = [
     "fees_r", "outcome", "filled", "label_tp1_first", "realized_r", "mfe_r", "mae_r", "bars_held",
     "outcome_be1r", "realized_r_be1r",
     "struct_trend", "struct_alignment", "outcome_trail", "realized_r_trail", "mfe_trail_r",
+    # tv_trial (SMC order block packages); empty for other packages
+    "ob_kind", "ob_tag", "ob_wicked", "supertrend_align", "internal_align",
 ]
 
 SCALP_EXCLUDE_BASES = {"BTC", "ETH"}
@@ -159,6 +162,7 @@ def build_rows_for_symbol(
             ts = int(timing[st.t_idx].ts_ms) + t_dur
             rows.append(
                 {
+                    **{k: None for k in SR_COLUMNS},
                     "market": "crypto",
                     "symbol": symbol,
                     "package": package,
@@ -284,6 +288,119 @@ def build_trend_rows(
     return rows
 
 
+def _align(direction: str, d: int) -> str:
+    if d == 0:
+        return "neutral"
+    return "with" if (d > 0) == (direction == "LONG") else "counter"
+
+
+def build_tv_rows(
+    *,
+    symbol: str,
+    package: str,
+    timing: list[Candle],
+    location: list[Candle],
+    bias: list[Candle],
+    params: dict[str, Any],
+    funnel: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    """tv_trial: HTF (location TF) SMC order blocks -> LTF (timing TF) BOS/CHoCH confirmation."""
+    tv = params["tv_trial"]
+    cfg = dict(tv["common"])
+    pk = package_cfg(params, package)
+    fees_cfg = params.get("fees") or {}
+    rt_pct = 2.0 * (float(fees_cfg.get("crypto_perp_taker_pct", 0.05)) + float(fees_cfg.get("crypto_slippage_pct", 0.02)))
+    if cfg.get("max_fees_r"):
+        cfg["min_risk_pct"] = rt_pct / float(cfg["max_fees_r"])
+    if len(timing) < 300 or len(location) < 120 or len(bias) < 60:
+        return []
+    tdf = add_core_indicators(candles_to_df(timing)).copy()
+    ldf = candles_to_df(location)
+    bdf = add_core_indicators(candles_to_df(bias)).copy()
+    t_tf, l_tf, b_tf = pk["timing"], pk["location"], pk["bias"]
+    t_dur, l_dur, b_dur = tf_duration_ms(t_tf), tf_duration_ms(l_tf), tf_duration_ms(b_tf)
+    hold_bars = _bars(pk.get("max_hold_minutes"), t_tf)
+    cooldown = max(1, _bars(int(pk.get("cooldown_minutes", 60)), t_tf) or 1)
+    after_tp1 = str(params.get("management", {}).get("after_tp1", "breakeven"))
+    missed_market = float(params["general"]["missed_progress_ratio"])
+    be_r = cfg.get("be_trigger_r")
+    st_dir = supertrend_dir(
+        ldf["high"].to_numpy(dtype=float), ldf["low"].to_numpy(dtype=float), ldf["close"].to_numpy(dtype=float),
+        int(cfg.get("supertrend_period", 15)), float(cfg.get("supertrend_mult", 5.0)),
+    )
+    b_close = bdf["ts_ms"].to_numpy(dtype=np.int64) + b_dur
+    rows: list[dict[str, Any]] = []
+    for st in scan_tv_setups(ltf=tdf, ltf_tf_ms=t_dur, htf=ldf, htf_tf_ms=l_dur, cfg=cfg,
+                             cooldown_bars=cooldown, funnel=funnel):
+        t_close = int(timing[st.t_idx].ts_ms) + t_dur
+        B = int(np.searchsorted(b_close, t_close, side="right"))
+        trend = get_tf_trend_status(bdf.iloc[max(0, B - 300): B]) if B >= 55 else "NEUTRAL"
+        ob = st.ob
+        for mode in cfg["entry_modes"]:
+            stop = st.stop
+            if mode == "market":
+                entry, ttl, missed = st.entry, int(cfg["market_ttl_bars"]), missed_market
+            else:  # limit: retest halfway between the confirmation close and the sweep stop
+                entry = st.entry - 0.5 * (st.entry - st.stop)
+                ttl, missed = int(cfg["limit_ttl_bars"]), 1.0
+                floor = max(float(cfg.get("min_sl_ltf_atr", 1.0)) * st.ltf_atr, entry * float(cfg.get("min_risk_pct", 0.0)) / 100.0)
+                stop = min(stop, entry - floor) if st.direction == "LONG" else max(stop, entry + floor)
+            risk = abs(entry - stop)
+            if risk <= 0:
+                continue
+            tp1, tp2, tp3 = plan_targets(entry, stop, st.direction, st.room_r, cfg)
+            end = None if hold_bars is None else st.t_idx + 1 + ttl + hold_bars
+            future = timing[st.t_idx + 1: end]
+            if not future:
+                continue
+            kw = dict(
+                market="crypto", direction=st.direction, entry_min=entry, entry_max=entry, stop_loss=stop,
+                tp1=tp1, tp2=tp2, tp3=tp3, future_candles=future, ttl_bars=ttl, max_hold_bars=hold_bars,
+                missed_ratio=missed, fees_cfg=fees_cfg, apply_fees=True, after_tp1=after_tp1,
+            )
+            out = simulate_signal_outcome(**kw)
+            out_be = simulate_signal_outcome(**kw, be_trigger_r=float(be_r)) if be_r is not None else out
+            tr = simulate_trailing(
+                direction=st.direction, entry=entry, stop=stop, future=future, ttl_bars=ttl, max_hold_bars=hold_bars,
+                atr=st.htf_atr, trail_atr_mult=float(cfg.get("trail_atr_mult", 1.5)),
+                activate_r=float(cfg.get("trail_activate_r", 1.0)), fees_cfg=fees_cfg,
+            )
+            filled = 0 if out.outcome == "NO_FILL" else 1
+            bars_held = 0
+            if out.exit_ts_ms is not None and out.filled_ts_ms is not None:
+                bars_held = max(1, int(round((out.exit_ts_ms - out.filled_ts_ms) / t_dur)))
+            row = {k: None for k in SR_COLUMNS}
+            row.update({
+                "market": "crypto", "symbol": symbol, "package": package, "mode": "tv_smc",
+                "sr_version": tv.get("version", "tv-0.1"), "direction": st.direction, "signal_ts_ms": t_close,
+                "signal_iso": datetime.fromtimestamp(t_close / 1000.0, tz=timezone.utc).isoformat(),
+                "entry_mode": mode, "zone_source": f"smc_{ob.kind}_ob", "zone_sources": f"smc_{ob.kind}_ob",
+                "confluence": 1, "zone_touches": st.touches, "zone_fresh": int(st.touches <= 1),
+                "zone_age_loc_bars": st.htf_idx - ob.created_idx,
+                "zone_width_atr": round((ob.top - ob.bottom) / st.htf_atr, 3), "htf_zone": 0,
+                "trend": trend, "alignment": ema_alignment(st.direction, trend),
+                "pattern": f"ltf_{st.confirm_tag.lower()}", "bars_since_touch": st.t_idx - st.touch_idx,
+                "entry": round(entry, 10), "stop": round(stop, 10),
+                "tp1": round(tp1, 10), "tp2": round(tp2, 10), "tp3": round(tp3, 10),
+                "risk_pct": round(risk / entry * 100.0, 4), "sl_loc_atr": round(risk / st.htf_atr, 3),
+                "room_r": st.room_r,
+                "fees_r": compute_round_trip_fees_r(market="crypto", fill_price=entry, r_unit=risk, fees_cfg=fees_cfg),
+                "outcome": out.outcome, "filled": filled,
+                "label_tp1_first": int(filled == 1 and (out.tp1_hit or out.outcome in {"TP1_BE", "TP2_BE", "TP3"})),
+                "realized_r": out.realized_r if filled else 0.0, "mfe_r": out.highest_r_reached,
+                "mae_r": out.lowest_r_reached, "bars_held": bars_held,
+                "outcome_be1r": out_be.outcome, "realized_r_be1r": out_be.realized_r if filled else 0.0,
+                "struct_trend": st.extra["swing_state"],
+                "struct_alignment": struct_alignment(st.direction, st.extra["swing_state"]),
+                "outcome_trail": tr.outcome, "realized_r_trail": round(tr.realized_r, 4), "mfe_trail_r": tr.mfe_r,
+                "ob_kind": ob.kind, "ob_tag": ob.tag, "ob_wicked": st.ob_wicked,
+                "supertrend_align": _align(st.direction, int(st_dir[st.htf_idx])),
+                "internal_align": _align(st.direction, st.extra["internal_bias"]),
+            })
+            rows.append(row)
+    return rows
+
+
 def _payload_candles(payload: dict[str, Any], role: str) -> list[Candle]:
     """Workers read their own coin from the disk cache (keeps memory flat: 1m data is ~0.5M candles/coin)."""
     if role in payload:
@@ -295,7 +412,13 @@ def _eval_worker(payload: dict[str, Any]) -> tuple[str, int, float, list[dict[st
     t0 = time.monotonic()
     funnel: dict[str, int] = {}
     timing = _payload_candles(payload, "timing")
-    if payload["params"]["sr_reaction"]["packages"][payload["package"]]["mode"] == "trend":
+    pk_mode = payload["params"]["sr_reaction"]["packages"][payload["package"]]["mode"]
+    if pk_mode == "tv_smc":
+        rows = build_tv_rows(symbol=payload["symbol"], package=payload["package"], timing=timing,
+                             location=_payload_candles(payload, "location"), bias=_payload_candles(payload, "bias"),
+                             params=payload["params"], funnel=funnel)
+        return payload["symbol"], len(timing), time.monotonic() - t0, rows, funnel
+    if pk_mode == "trend":
         rows = build_trend_rows(symbol=payload["symbol"], package=payload["package"], timing=timing,
                                 bias=_payload_candles(payload, "bias"), params=payload["params"])
         return payload["symbol"], len(timing), time.monotonic() - t0, rows, funnel
@@ -327,6 +450,7 @@ def fingerprint(payload: dict[str, Any]) -> str:
             "symbol": payload["symbol"],
             "package": payload["package"],
             "sr": p["sr_reaction"],
+            "tv": p.get("tv_trial"),
             "fees": p.get("fees"),
             "management": p.get("management"),
             "missed": p["general"]["missed_progress_ratio"],

@@ -244,6 +244,40 @@ sr_reaction:
     # Comparison: classic trend following (Donchian channel break + ATR trailing stop)
     trend_1d:      { mode: trend, bias: "1w", location: "1d", timing: "1d", lookback: 20, stop_atr_mult: 2.0, trail_atr_mult: 3.0, trail_activate_r: 0.0, max_hold_minutes: null, years: 4.0, top_n: 25 }
     trend_4h:      { mode: trend, bias: "1d", location: "4h", timing: "4h", lookback: 60, stop_atr_mult: 2.0, trail_atr_mult: 3.0, trail_activate_r: 0.0, max_hold_minutes: null, years: 4.0, top_n: 25 }
+    # "Indikator TradingView trial" (settings in tv_trial below): SMC order block on location TF, BOS/CHoCH confirm on timing TF
+    tv_1h_5m:      { mode: tv_smc, bias: "4h", location: "1h", timing: "5m",  max_hold_minutes: 4320,  cooldown_minutes: 30,  years: 2.0, top_n: 25 }
+    tv_4h_15m:     { mode: tv_smc, bias: "1d", location: "4h", timing: "15m", max_hold_minutes: 10080, cooldown_minutes: 60,  years: 2.0, top_n: 25 }
+    tv_1d_1h:      { mode: tv_smc, bias: "1w", location: "1d", timing: "1h",  max_hold_minutes: null,  cooldown_minutes: 240, years: 3.0, top_n: 25 }
+
+# Research only (not live): "TradingView trial" = LuxAlgo Smart Money Concepts order blocks (HTF)
+# + lower-TF BOS/CHoCH confirmation; Supertrend 15/5 from the "30 Days" script recorded as a filter column.
+tv_trial:
+  version: "tv-0.1"
+  common:
+    swing_size: 50                 # LuxAlgo swing structure length (location TF)
+    internal_size: 5               # LuxAlgo internal structure length
+    ltf_swing_size: 50
+    ltf_internal_size: 5           # confirmation = internal BOS/CHoCH on the timing TF
+    ob_kinds: ["internal", "swing"]
+    max_display_per_kind: 5        # only the newest 5 alive OBs per kind, like the indicator draws
+    invalidate_on: close           # close | high_low (LuxAlgo default; ob_wicked column = would be gone)
+    confirm_tags: ["CHOCH", "BOS"]
+    confirm_window_bars: 48        # timing bars after the touch to wait for the confirmation
+    sl_buffer_ltf_atr: 0.2         # stop beyond the sweep extreme since the touch
+    min_sl_ltf_atr: 1.0
+    max_fees_r: 0.2                # stop at least round-trip fee / 0.2 in % of price
+    max_sl_htf_atr: 2.0            # skip when the stop is wider than 2 location-TF ATR
+    min_room_r: 0.0                # room to the next opposing OB is recorded (report buckets), not filtered
+    tp_r: [1.5, 2.5, 3.5]
+    tp3_cap_r: 6.0
+    entry_modes: ["market", "limit"]   # limit = retest halfway to the stop
+    market_ttl_bars: 3
+    limit_ttl_bars: 12
+    be_trigger_r: 1.0
+    trail_atr_mult: 1.5            # trailing variant, location-TF ATR, after +1R
+    trail_activate_r: 1.0
+    supertrend_period: 15
+    supertrend_mult: 5.0
 
 scoring:
   zone_sr_touches_bonus: false   # E2: sr_touches IC -0.14 -> no more +8/+15 zone points for many touches

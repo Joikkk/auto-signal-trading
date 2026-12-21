@@ -72,6 +72,10 @@ def trend_subsets(g: pd.DataFrame) -> dict[str, pd.DataFrame]:
         out["Struktur awal (ChoCH)"] = g[g["struct_alignment"] == "early"]
         out["EMA+Struktur searah"] = g[(g["alignment"] == "with") & (g["struct_alignment"].isin(["with", "early"]))]
         out["Melawan keduanya"] = g[(g["alignment"] == "counter") & (g["struct_alignment"] == "counter")]
+    if "supertrend_align" in g.columns and g["supertrend_align"].notna().any():
+        out["Supertrend searah"] = g[g["supertrend_align"] == "with"]
+        out["Warna candle searah"] = g[g["internal_align"] == "with"]
+        out["OB utuh (wick tdk tembus)"] = g[g["ob_wicked"] == 0]
     return out
 
 
@@ -130,6 +134,10 @@ def report(path: Path, detail: bool) -> list[tuple[str, str, dict, dict, dict, d
         if detail:
             for col in ("zone_source", "confluence", "alignment", "struct_alignment", "pattern", "direction", "zone_fresh", "htf_zone"):
                 breakdown(g, col)
+            if "ob_kind" in g.columns and g["ob_kind"].notna().any():
+                for col in ("ob_kind", "ob_tag", "ob_wicked", "supertrend_align", "internal_align"):
+                    breakdown(g, col)
+                breakdown(g, "bars_since_touch", [-1, 3, 12, 24, 48])
             breakdown(g, "zone_touches", [-1, 0, 1, 2, 3, 99])
             breakdown(g, "sl_loc_atr", [0, 0.6, 0.8, 1.0, 1.5, 3])
             breakdown(g, "room_r", [0, 1.5, 2.5, 4, 100])
