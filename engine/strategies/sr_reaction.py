@@ -57,13 +57,78 @@ class Setup:
     pattern: str
     bars_since_touch: int
     trend: str
-    alignment: str  # with | neutral | counter
+    alignment: str  # EMA trend: with | neutral | counter
     htf_zone: bool
     loc_atr: float
     entry: float
     stop: float
     room_r: float
     extra: dict[str, Any] = field(default_factory=dict)
+    struct_trend: str = "NEUTRAL"
+    struct_alignment: str = "neutral"  # with | early | neutral | counter
+
+
+# ---------------------------------------------------------------------------
+# Market structure trend (bias TF): HH+HL = UP, LH+LL = DOWN, first break against it = *_EARLY (ChoCH)
+# ---------------------------------------------------------------------------
+
+def structure_state(h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray, n: int) -> str:
+    """
+    Uses only confirmed pivots inside the window.
+      UP          : last swing high > previous swing high AND last swing low > previous swing low
+      DOWN        : lower high AND lower low
+      UP_EARLY    : structure was DOWN, but the last close broke above the last swing high (ChoCH up)
+      DOWN_EARLY  : structure was UP, but the last close broke below the last swing low (ChoCH down)
+      NEUTRAL     : anything else (mixed / not enough swings)
+    """
+    piv = pivots_from_arrays(h, l, ts, n)
+    highs = [p.price for p in piv if p.kind == "HIGH"]
+    lows = [p.price for p in piv if p.kind == "LOW"]
+    if len(highs) < 2 or len(lows) < 2:
+        return "NEUTRAL"
+    last_c = float(c[-1])
+    up = highs[-1] > highs[-2] and lows[-1] > lows[-2]
+    down = highs[-1] < highs[-2] and lows[-1] < lows[-2]
+    if down:
+        return "UP_EARLY" if last_c > highs[-1] else "DOWN"
+    if up:
+        return "DOWN_EARLY" if last_c < lows[-1] else "UP"
+    if last_c > highs[-1]:
+        return "UP_EARLY"
+    if last_c < lows[-1]:
+        return "DOWN_EARLY"
+    return "NEUTRAL"
+
+
+def ema_alignment(direction: str, trend: str) -> str:
+    if (direction == "LONG" and trend == "UP") or (direction == "SHORT" and trend == "DOWN"):
+        return "with"
+    return "neutral" if trend == "NEUTRAL" else "counter"
+
+
+def struct_alignment(direction: str, state: str) -> str:
+    if state == "NEUTRAL":
+        return "neutral"
+    up = state.startswith("UP")
+    same = (direction == "LONG") == up
+    if not same:
+        return "counter"
+    return "early" if state.endswith("EARLY") else "with"
+
+
+def passes_trend_gate(gate: str, ema_al: str, st_al: str) -> bool:
+    """gate: none | ema | structure | both | either (counter on the chosen definition is rejected)."""
+    if gate == "none":
+        return True
+    if gate == "ema":
+        return ema_al != "counter"
+    if gate == "structure":
+        return st_al != "counter"
+    if gate == "both":
+        return ema_al != "counter" and st_al != "counter"
+    if gate == "either":
+        return ema_al != "counter" or st_al != "counter"
+    raise ValueError(f"unknown trend_gate {gate!r}")
 
 
 @dataclass
@@ -303,6 +368,9 @@ def scan_setups(
     flips: list[tuple[ZoneInfo, int]] = []  # (zone, expiry location index)
     cur_B = -1
     trend = "NEUTRAL"
+    st_state = "NEUTRAL"
+    gate = str(cfg.get("trend_gate", "legacy"))
+    st_n = int(cfg.get("struct_pivot_n", 3))
     bias_zones: list[tuple[float, float]] = []
     pending: list[dict[str, Any]] = []
     blocked: list[tuple[str, float, float, int]] = []  # side, lo, hi, until timing idx
@@ -342,6 +410,10 @@ def scan_setups(
         if B != cur_B:
             bwin = bias_df.iloc[max(0, B - 300) : B]
             trend = get_tf_trend_status(bwin)
+            st_state = structure_state(
+                bwin["high"].to_numpy(dtype=float), bwin["low"].to_numpy(dtype=float),
+                bwin["close"].to_numpy(dtype=float), bwin["ts_ms"].to_numpy(dtype=np.int64), st_n,
+            )
             bias_zones = [
                 (float(z.low), float(z.high))
                 for z in build_sr_zones(bwin, int(cfg["pivot_n"]), float(cfg["sr_merge_atr"]), 3, is_higher_tf=True,
@@ -394,16 +466,17 @@ def scan_setups(
                 continue
             bump("touches")
             htf = any(_overlaps(bl, bh, z.low, z.high) for bl, bh in bias_zones)
-            if (d == "LONG" and trend == "UP") or (d == "SHORT" and trend == "DOWN"):
-                align = "with"
-            elif trend == "NEUTRAL":
-                align = "neutral"
+            align = ema_alignment(d, trend)
+            st_al = struct_alignment(d, st_state)
+            if gate == "legacy":  # sr-0.1 rule: counter-trend (EMA) only at a bias-TF S/R zone
+                ok = align != "counter" or (allow_counter and htf)
             else:
-                align = "counter"
-                if not (allow_counter and htf):
-                    bump("counter_trend_skipped")
-                    continue
-            p = {"zi": zi, "dir": d, "t0": t, "expiry": t + rwin - 1, "trend": trend, "align": align, "htf": htf}
+                ok = passes_trend_gate(gate, align, st_al)
+            if not ok:
+                bump("counter_trend_skipped")
+                continue
+            p = {"zi": zi, "dir": d, "t0": t, "expiry": t + rwin - 1, "trend": trend, "align": align, "htf": htf,
+                 "st_state": st_state, "st_al": st_al}
             # the touch bar itself may already be the reaction (e.g. a pin bar)
             pat = reaction_pattern(to, th, tl, tc, t, d, patterns)
             if pat and t >= next_allowed[d]:
@@ -469,6 +542,8 @@ def _make_setup(
         entry=entry,
         stop=float(stop),
         room_r=round(float(room), 3),
+        struct_trend=p.get("st_state", "NEUTRAL"),
+        struct_alignment=p.get("st_al", "neutral"),
     )
 
 

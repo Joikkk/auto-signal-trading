@@ -197,7 +197,7 @@ strategies:
 # Packages are compared with engine/research/build_sr_dataset.py + sr_report.py.
 # ---------------------------------------------------------------------------
 sr_reaction:
-  version: "sr-0.1"
+  version: "sr-0.2"
   common:
     zone_lookback_bars: 300        # location-TF bars used to find zones
     pivot_n: 5                     # S/R pivot confirmation (location TF)
@@ -228,6 +228,10 @@ sr_reaction:
     breakout_retest_max_loc_bars: 10
     breakout_body_ratio: 0.5
     be_trigger_r: 1.0              # research variant column: stop to break-even at +1R
+    trail_atr_mult: 2.5            # research variant column: trailing stop (location ATR), no fixed TP
+    trail_activate_r: 1.0          # trailing starts after +1R
+    trend_gate: none               # none | ema | structure | both | either | legacy (sr-0.1 rule)
+    struct_pivot_n: 3              # market-structure swings on the BIAS TF (HH/HL, LH/LL, ChoCH)
   packages:
     scalping:      { mode: bounce,   bias: "1h", location: "15m", timing: "1m",  max_hold_minutes: 240,  cooldown_minutes: 15,  years: 1.0, top_n: 12, max_workers: 2 }
     intraday_5m:   { mode: bounce,   bias: "4h", location: "1h",  timing: "5m",  max_hold_minutes: 4320, cooldown_minutes: 60,  years: 2.0, top_n: 25 }
@@ -237,6 +241,9 @@ sr_reaction:
     breakout_15m:  { mode: breakout, bias: "1d", location: "4h",  timing: "15m", max_hold_minutes: 20160, cooldown_minutes: 240, years: 2.0, top_n: 25 }
     breakout_1h:   { mode: breakout, bias: "1d", location: "4h",  timing: "1h",  max_hold_minutes: 20160, cooldown_minutes: 240, years: 2.0, top_n: 25 }
     position:      { mode: bounce,   bias: "1w", location: "1d",  timing: "4h",  max_hold_minutes: null, cooldown_minutes: 1440, years: 4.0, top_n: 25 }
+    # Comparison: classic trend following (Donchian channel break + ATR trailing stop)
+    trend_1d:      { mode: trend, bias: "1w", location: "1d", timing: "1d", lookback: 20, stop_atr_mult: 2.0, trail_atr_mult: 3.0, trail_activate_r: 0.0, max_hold_minutes: null, years: 4.0, top_n: 25 }
+    trend_4h:      { mode: trend, bias: "1d", location: "4h", timing: "4h", lookback: 60, stop_atr_mult: 2.0, trail_atr_mult: 3.0, trail_activate_r: 0.0, max_hold_minutes: null, years: 4.0, top_n: 25 }
 
 scoring:
   zone_sr_touches_bonus: false   # E2: sr_touches IC -0.14 -> no more +8/+15 zone points for many touches

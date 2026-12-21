@@ -18,12 +18,16 @@ import pandas as pd
 
 from engine.research.build_dataset import DEFAULT_DATASET_DIR
 
-RESOLVED = {"SL", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT", "BE_EARLY"}
+RESOLVED = {"SL", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT", "BE_EARLY", "TRAIL"}
+VARIANTS = {"realized_r": "outcome", "realized_r_be1r": "outcome_be1r", "realized_r_trail": "outcome_trail"}
 
 
 def stats(df: pd.DataFrame, col: str = "realized_r") -> dict[str, float]:
+    out_col = VARIANTS.get(col, "outcome")
+    if col not in df.columns or out_col not in df.columns:
+        return {"n": 0}
     f = df[df["filled"] == 1]
-    f = f[f["outcome"].isin(RESOLVED)]
+    f = f[f[out_col].isin(RESOLVED)]
     if f.empty:
         return {"n": 0}
     f = f.sort_values("signal_ts_ms")
@@ -45,14 +49,30 @@ def stats(df: pd.DataFrame, col: str = "realized_r") -> dict[str, float]:
         "maxDD": round(dd, 1),
         "bln+%": round(float((monthly > 0).mean()) * 100, 0),
         "fees_r": round(float(f["fees_r"].mean()), 3),
+        "_col": col,
     }
 
 
-def split_stats(df: pd.DataFrame) -> tuple[dict, dict]:
+def split_stats(df: pd.DataFrame, col: str = "realized_r") -> tuple[dict, dict]:
     if df.empty:
         return {"n": 0}, {"n": 0}
     cut = df["signal_ts_ms"].quantile(0.75)
-    return stats(df[df["signal_ts_ms"] <= cut]), stats(df[df["signal_ts_ms"] > cut])
+    return stats(df[df["signal_ts_ms"] <= cut], col), stats(df[df["signal_ts_ms"] > cut], col)
+
+
+def trend_subsets(g: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Direction filters compared on the same trades (EMA 20/50 vs market structure on the bias TF)."""
+    out = {"semua": g}
+    if "alignment" in g.columns:
+        out["EMA searah"] = g[g["alignment"] == "with"]
+        out["EMA bukan-lawan"] = g[g["alignment"] != "counter"]
+    if "struct_alignment" in g.columns and g["struct_alignment"].notna().any():
+        out["Struktur searah"] = g[g["struct_alignment"] == "with"]
+        out["Struktur searah+awal"] = g[g["struct_alignment"].isin(["with", "early"])]
+        out["Struktur awal (ChoCH)"] = g[g["struct_alignment"] == "early"]
+        out["EMA+Struktur searah"] = g[(g["alignment"] == "with") & (g["struct_alignment"].isin(["with", "early"]))]
+        out["Melawan keduanya"] = g[(g["alignment"] == "counter") & (g["struct_alignment"] == "counter")]
+    return out
 
 
 def fmt(s: dict) -> str:
@@ -92,13 +112,23 @@ def report(path: Path, detail: bool) -> list[tuple[str, str, dict, dict, dict, d
         s_all = stats(g)
         s_be = stats(g, "realized_r_be1r")
         early, late = split_stats(g)
+        s_tr = stats(g, "realized_r_trail")
+        tr_early, tr_late = split_stats(g, "realized_r_trail")
         print(f"  [{mode:<6}] fill={fill:5.1f}%  {fmt(s_all)}")
         print(f"           BE+1R      {fmt(s_be)}")
+        print(f"           TRAILING   {fmt(s_tr)}")
         print(f"           awal 75%   {fmt(early)}")
         print(f"           akhir 25%  {fmt(late)}")
-        out.append((name, str(mode), s_all, s_be, early, late))
+        print(f"           TRAIL akhir25% {fmt(tr_late)}")
+        print("    -- filter arah (TP tetap | trailing)")
+        for lab, sub_df in trend_subsets(g).items():
+            a, b = stats(sub_df), stats(sub_df, "realized_r_trail")
+            if a.get("n", 0) >= 10:
+                print(f"      {lab:<22} n={a['n']:>5} TP: avg={a['avgR']:+.3f} PF={a['PF']:>5} | "
+                      f"TRAIL: avg={b.get('avgR', 0):+.3f} PF={b.get('PF', 0):>5} R/bln={b.get('R/bln', 0):+.2f}")
+        out.append((name, str(mode), s_all, s_be, early, late, s_tr, tr_late))
         if detail:
-            for col in ("zone_source", "confluence", "alignment", "pattern", "direction", "zone_fresh", "htf_zone"):
+            for col in ("zone_source", "confluence", "alignment", "struct_alignment", "pattern", "direction", "zone_fresh", "htf_zone"):
                 breakdown(g, col)
             breakdown(g, "zone_touches", [-1, 0, 1, 2, 3, 99])
             breakdown(g, "sl_loc_atr", [0, 0.6, 0.8, 1.0, 1.5, 3])
@@ -121,15 +151,15 @@ def main() -> None:
     rows = []
     for f in files:
         rows += report(f, args.detail)
-    print("\n=== RINGKASAN (urut R per bulan) ===")
-    rows.sort(key=lambda x: x[2].get("R/bln", -99), reverse=True)
-    for name, mode, s, be, early, late in rows:
+    print("\n=== RINGKASAN (urut hasil terbaik antara TP tetap dan trailing) ===")
+    rows.sort(key=lambda x: max(x[2].get("avgR", -9), x[6].get("avgR", -9)), reverse=True)
+    for name, mode, s, be, early, late, tr, tr_late in rows:
         if not s.get("n"):
             continue
         print(
-            f"  {name:<14} {mode:<6} n={s['n']:>4} {s['per_bln']:>5}/bln avg={s['avgR']:+.3f}R PF={s['PF']:>5} "
-            f"R/bln={s['R/bln']:+.2f} DD={s['maxDD']:>5}R | BE+1R avg={be.get('avgR', 0):+.3f} | "
-            f"awal={early.get('avgR', 0):+.3f} akhir={late.get('avgR', 0):+.3f}"
+            f"  {name:<14} {mode:<6} n={s['n']:>5} {s['per_bln']:>6}/bln | TP: avg={s['avgR']:+.3f} PF={s['PF']:>5} "
+            f"akhir={late.get('avgR', 0):+.3f} | TRAIL: avg={tr.get('avgR', 0):+.3f} PF={tr.get('PF', 0):>5} "
+            f"R/bln={tr.get('R/bln', 0):+.2f} DD={tr.get('maxDD', 0)}R akhir={tr_late.get('avgR', 0):+.3f}"
         )
     print("\nCatatan: R/bln dihitung dari koin yang diuji di riset (live memindai lebih banyak koin).")
 

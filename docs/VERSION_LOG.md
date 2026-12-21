@@ -19,3 +19,12 @@ minimal 0,5 ATR dan minimal biaya/0,2 (fee <= 0,2R). Paket: scalping 1H>15m>1m (
 volatilitas menengah tanpa BTC/ETH), intraday 4H>1H>5m & 15m, swing 1D>4H>15m & 1H, breakout
 1D>4H>15m & 1H, position 1W>1D>4H. Alat: `engine.research.build_sr_dataset` + `engine.research.sr_report`.
 
+### Riset `sr-0.2` (tidak mengubah live)
+Hasil sr-0.1: semua paket rugi; win rate 38–41% = setara masuk acak (peluang +1,5R sebelum -1R pada
+random walk = 40%), kerugian ≈ fee. Perubahan: (1) kolom varian **trailing stop** (aktif setelah +1R,
+2,5 ATR lokasi, tanpa TP tetap); (2) arah **struktur market** di TF bias (HH/HL, LH/LL, ChoCH = "awal")
+dicatat berdampingan dengan EMA 20/50, riset tidak memfilter arah (`trend_gate: none`) supaya semua
+kombinasi bisa dibandingkan di laporan; (3) paket pembanding **trend_1d / trend_4h** (Donchian 20 hari /
+60 bar 4H, stop 2 ATR, trailing 3 ATR). Simulator trailing & TP tetap divalidasi di random walk tanpa
+tren: hasil ≈ 0 (tidak ada bias).
+

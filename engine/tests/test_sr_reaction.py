@@ -104,8 +104,9 @@ def test_rows_respect_fee_floor_and_columns():
         assert r["sl_loc_atr"] >= float(cfg["min_sl_atr"]) - 1e-3
         assert r["entry_mode"] in ("market", "limit")
         assert r["alignment"] in ("with", "neutral", "counter")
-        if r["alignment"] == "counter":
-            assert r["htf_zone"] == 1  # counter-trend only at a bias-TF S/R level
+        if r["alignment"] == "counter" and cfg.get("trend_gate", "legacy") == "legacy":
+            assert r["htf_zone"] == 1  # sr-0.1 rule: counter-trend only at a bias-TF S/R level
+        assert r["struct_alignment"] in ("with", "early", "neutral", "counter")
         if r["direction"] == "LONG":
             assert r["stop"] < r["entry"] < r["tp1"] < r["tp2"] < r["tp3"]
         else:
@@ -171,3 +172,75 @@ def test_cli_end_to_end_resume_and_scalp_selection(tmp_path, monkeypatch):
     # scalping picks the MIDDLE volatility band (drops the calmest and the wildest coin)
     picked = asyncio.run(m.select_scalp_symbols(load_strategy_params(), 10, tmp_path / "c", use_cache=False))
     assert "DDDUSDT" not in picked and "AAAUSDT" not in picked and picked
+
+
+# ---------------- sr-0.2: market structure trend, trailing exit, Donchian ----------------
+
+def _zigzag(points: list[float], step: int = 3) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Piecewise-linear path through the given turning points (clear pivots)."""
+    path: list[float] = []
+    for a, b in zip(points[:-1], points[1:]):
+        path += list(np.linspace(a, b, step * 2 + 1))[:-1]
+    path.append(points[-1])
+    c = np.array(path)
+    return c + 0.05, c - 0.05, c, np.arange(len(c)) * 1000
+
+
+def test_structure_state_up_down_and_choch():
+    from engine.strategies.sr_reaction import structure_state
+
+    h, l, c, ts = _zigzag([100, 110, 104, 115, 108, 120, 112, 118])  # HH + HL
+    assert structure_state(h, l, c, ts, 3) == "UP"
+    h, l, c, ts = _zigzag([120, 110, 116, 105, 112, 100, 108, 103])  # LH + LL
+    assert structure_state(h, l, c, ts, 3) == "DOWN"
+    h, l, c, ts = _zigzag([120, 110, 116, 105, 112, 100, 108, 103, 114])  # down, then close above last LH
+    assert structure_state(h, l, c, ts, 3) == "UP_EARLY"
+
+
+def test_trend_gate_and_alignment():
+    from engine.strategies.sr_reaction import ema_alignment, passes_trend_gate, struct_alignment
+
+    assert ema_alignment("LONG", "UP") == "with" and ema_alignment("LONG", "DOWN") == "counter"
+    assert struct_alignment("LONG", "UP_EARLY") == "early" and struct_alignment("SHORT", "UP") == "counter"
+    assert passes_trend_gate("none", "counter", "counter")
+    assert not passes_trend_gate("ema", "counter", "with") and passes_trend_gate("structure", "counter", "with")
+    assert not passes_trend_gate("both", "with", "counter") and passes_trend_gate("either", "with", "counter")
+
+
+def test_trailing_stop_exits():
+    from engine.research.trend_follow import simulate_trailing
+
+    up = [Candle(i, 100 + i, 100.5 + i, 99.8 + i, 100.4 + i, 1) for i in range(1, 30)]
+    drop = up + [Candle(31, 129, 129.2, 110, 111, 1)]
+    out = simulate_trailing(direction="LONG", entry=100.0, stop=98.0, future=drop, ttl_bars=1, max_hold_bars=None,
+                            atr=2.0, trail_atr_mult=3.0, activate_r=1.0, fees_cfg={"crypto_perp_taker_pct": 0, "crypto_slippage_pct": 0},
+                            market_fill=True)
+    # fill 101 (next open), R = 3; best high 129.5 -> stop 129.5 - 6 = 123.5 -> (123.5 - 101) / 3 = 7.5R
+    assert out.outcome == "TRAIL" and out.realized_r == pytest.approx(7.5)
+    sl = [Candle(1, 100, 100.2, 97.5, 97.8, 1)]
+    out2 = simulate_trailing(direction="LONG", entry=100.0, stop=98.0, future=sl, ttl_bars=1, max_hold_bars=None, atr=2.0,
+                             trail_atr_mult=3.0, activate_r=1.0, fees_cfg={"crypto_perp_taker_pct": 0, "crypto_slippage_pct": 0},
+                             market_fill=True)
+    assert out2.outcome == "SL" and out2.realized_r == pytest.approx(-1.0)
+
+
+def test_donchian_uses_only_prior_bars():
+    from engine.research.trend_follow import donchian_signals
+
+    c = _walk(600, 86_400_000, 5)
+    full = donchian_signals(_df(c), 20)
+    part = donchian_signals(_df(c[:400]), 20)
+    assert part == [s for s in full if s[0] < 400]
+
+
+def test_trend_package_rows():
+    from engine.research.build_sr_dataset import build_trend_rows
+
+    p = load_strategy_params()
+    e = _walk(1500, 86_400_000, 4)
+    rows = build_trend_rows(symbol="X", package="trend_1d", timing=e, bias=_resample(e, 7), params=p)
+    assert rows
+    ts = [r["signal_ts_ms"] for r in rows]
+    assert ts == sorted(ts)
+    for r in rows:
+        assert set(r) == set(SR_COLUMNS) and r["outcome"] in {"SL", "TRAIL", "TIMEOUT", "OPEN"}

@@ -40,7 +40,16 @@ from engine.research.build_dataset import (
     load_candles_cache,
     ohlcv_cache_path,
 )
-from engine.strategies.sr_reaction import plan_targets, scan_setups, stop_with_floor
+from engine.indicators.mtf_analyzer import get_tf_trend_status
+from engine.research.trend_follow import donchian_signals, simulate_trailing
+from engine.strategies.sr_reaction import (
+    ema_alignment,
+    plan_targets,
+    scan_setups,
+    stop_with_floor,
+    struct_alignment,
+    structure_state,
+)
 
 SR_COLUMNS = [
     "market", "symbol", "package", "mode", "sr_version", "direction", "signal_ts_ms", "signal_iso",
@@ -49,6 +58,7 @@ SR_COLUMNS = [
     "bars_since_touch", "entry", "stop", "tp1", "tp2", "tp3", "risk_pct", "sl_loc_atr", "room_r",
     "fees_r", "outcome", "filled", "label_tp1_first", "realized_r", "mfe_r", "mae_r", "bars_held",
     "outcome_be1r", "realized_r_be1r",
+    "struct_trend", "struct_alignment", "outcome_trail", "realized_r_trail", "mfe_trail_r",
 ]
 
 SCALP_EXCLUDE_BASES = {"BTC", "ETH"}
@@ -137,6 +147,11 @@ def build_rows_for_symbol(
             )
             out = simulate_signal_outcome(**kw)
             out_be = simulate_signal_outcome(**kw, be_trigger_r=float(be_r)) if be_r is not None else out
+            tr = simulate_trailing(
+                direction=st.direction, entry=entry, stop=stop, future=future, ttl_bars=ttl, max_hold_bars=hold_bars,
+                atr=st.loc_atr, trail_atr_mult=float(cfg.get("trail_atr_mult", 2.5)),
+                activate_r=float(cfg.get("trail_activate_r", 1.0)), fees_cfg=fees_cfg,
+            )
             filled = 0 if out.outcome == "NO_FILL" else 1
             bars_held = 0
             if out.exit_ts_ms is not None and out.filled_ts_ms is not None:
@@ -183,8 +198,89 @@ def build_rows_for_symbol(
                     "bars_held": bars_held,
                     "outcome_be1r": out_be.outcome,
                     "realized_r_be1r": out_be.realized_r if filled else 0.0,
+                    "struct_trend": st.struct_trend,
+                    "struct_alignment": st.struct_alignment,
+                    "outcome_trail": tr.outcome,
+                    "realized_r_trail": round(tr.realized_r, 4),
+                    "mfe_trail_r": tr.mfe_r,
                 }
             )
+    return rows
+
+
+def build_trend_rows(
+    *,
+    symbol: str,
+    package: str,
+    timing: list[Candle],
+    bias: list[Candle],
+    params: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Donchian breakout + trailing stop, one open trade per symbol (comparison package)."""
+    pk = package_cfg(params, package)
+    cfg = params["sr_reaction"]["common"]
+    if len(timing) < 120 or len(bias) < 60:
+        return []
+    tdf = add_core_indicators(candles_to_df(timing)).copy()
+    bdf = add_core_indicators(candles_to_df(bias)).copy()
+    t_tf, b_tf = pk["timing"], pk["bias"]
+    t_dur, b_dur = tf_duration_ms(t_tf), tf_duration_ms(b_tf)
+    b_close = bdf["ts_ms"].to_numpy(dtype=np.int64) + b_dur
+    atr = tdf["atr_14"].to_numpy(dtype=float)
+    hold_bars = _bars(pk.get("max_hold_minutes"), t_tf)
+    fees_cfg = params.get("fees")
+    st_n = int(cfg.get("struct_pivot_n", 3))
+    rows: list[dict[str, Any]] = []
+    next_free = 0
+    for i, d in donchian_signals(tdf, int(pk["lookback"])):
+        if i < next_free or i + 1 >= len(timing) or not np.isfinite(atr[i]) or atr[i] <= 0:
+            continue
+        t_close = int(timing[i].ts_ms) + t_dur
+        B = int(np.searchsorted(b_close, t_close, side="right"))
+        if B < 55:
+            continue
+        bwin = bdf.iloc[max(0, B - 300) : B]
+        trend = get_tf_trend_status(bwin)
+        st_state = structure_state(
+            bwin["high"].to_numpy(dtype=float), bwin["low"].to_numpy(dtype=float),
+            bwin["close"].to_numpy(dtype=float), bwin["ts_ms"].to_numpy(dtype=np.int64), st_n,
+        )
+        entry = float(timing[i].close)
+        stop = entry - float(pk["stop_atr_mult"]) * atr[i] if d == "LONG" else entry + float(pk["stop_atr_mult"]) * atr[i]
+        future = timing[i + 1 :]
+        tr = simulate_trailing(
+            direction=d, entry=entry, stop=stop, future=future, ttl_bars=1, max_hold_bars=hold_bars, atr=float(atr[i]),
+            trail_atr_mult=float(pk["trail_atr_mult"]), activate_r=float(pk.get("trail_activate_r", 0.0)),
+            fees_cfg=fees_cfg, market_fill=True,
+        )
+        if tr.outcome == "NO_FILL":
+            continue
+        next_free = i + 1 + (tr.exit_idx if tr.exit_idx is not None else len(future)) + 1
+        risk = abs(entry - stop)
+        ts = t_close
+        row = {k: None for k in SR_COLUMNS}
+        row.update(
+            {
+                "market": "crypto", "symbol": symbol, "package": package, "mode": "trend",
+                "sr_version": params["sr_reaction"].get("version"), "direction": d, "signal_ts_ms": ts,
+                "signal_iso": datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).isoformat(),
+                "entry_mode": "market", "zone_source": "donchian", "zone_sources": "donchian", "confluence": 1,
+                "zone_touches": 0, "zone_fresh": 1, "zone_age_loc_bars": 0, "zone_width_atr": 0.0, "htf_zone": 0,
+                "trend": trend, "alignment": ema_alignment(d, trend), "pattern": "channel_break", "bars_since_touch": 0,
+                "entry": round(entry, 10), "stop": round(stop, 10), "tp1": None, "tp2": None, "tp3": None,
+                "risk_pct": round(risk / entry * 100.0, 4), "sl_loc_atr": float(pk["stop_atr_mult"]), "room_r": 99.0,
+                "fees_r": compute_round_trip_fees_r(market="crypto", fill_price=entry, r_unit=risk, fees_cfg=fees_cfg),
+                "outcome": tr.outcome, "filled": 1, "label_tp1_first": int(tr.mfe_r >= 1.5),
+                "realized_r": round(tr.realized_r, 4), "mfe_r": tr.mfe_r, "mae_r": None,
+                "bars_held": (tr.exit_idx - tr.fill_idx + 1) if tr.exit_idx is not None and tr.fill_idx is not None else None,
+                "outcome_be1r": tr.outcome, "realized_r_be1r": round(tr.realized_r, 4),
+                "struct_trend": st_state, "struct_alignment": struct_alignment(d, st_state),
+                "outcome_trail": tr.outcome, "realized_r_trail": round(tr.realized_r, 4), "mfe_trail_r": tr.mfe_r,
+            }
+        )
+        rows.append(row)
+        if tr.outcome == "OPEN":
+            break
     return rows
 
 
@@ -199,6 +295,10 @@ def _eval_worker(payload: dict[str, Any]) -> tuple[str, int, float, list[dict[st
     t0 = time.monotonic()
     funnel: dict[str, int] = {}
     timing = _payload_candles(payload, "timing")
+    if payload["params"]["sr_reaction"]["packages"][payload["package"]]["mode"] == "trend":
+        rows = build_trend_rows(symbol=payload["symbol"], package=payload["package"], timing=timing,
+                                bias=_payload_candles(payload, "bias"), params=payload["params"])
+        return payload["symbol"], len(timing), time.monotonic() - t0, rows, funnel
     rows = build_rows_for_symbol(
         symbol=payload["symbol"],
         package=payload["package"],
