@@ -188,3 +188,48 @@ def test_illiquid_trend_samples_skip_the_daily_cap(monkeypatch):
     pairs = [("liq", D("L", "signal"), 99.0), ("ill", D("I", "watchlist"), 1.0)]
     n = asyncio.run(m._publish_trend_drafts(repo=_FakeRepo(set(), {}), params=params, trend_pairs=pairs))
     assert n == 1 and calls == ["ill"]   # liquid one hits the (zero) cap, illiquid sample still recorded
+
+
+def test_no_daily_cap_by_default(monkeypatch):
+    from engine.runners import main as m
+
+    params = load_strategy_params()
+    assert params["trend_live"]["max_new_per_day_per_direction"] is None
+    calls = []
+
+    async def fake_publish(*, repo, asset_id, drafts, params, **kw):
+        calls.append(asset_id)
+        return 1
+
+    monkeypatch.setattr(m, "_publish_drafts", fake_publish)
+
+    class D:
+        def __init__(self, i):
+            self.symbol, self.strategy_type, self.direction, self.tier = f"S{i}", "trend_1d", "LONG", "signal"
+
+    pairs = [(f"a{i}", D(i), float(i)) for i in range(20)]
+    n = asyncio.run(m._publish_trend_drafts(repo=_FakeRepo(set(), {"LONG": 99}), params=params, trend_pairs=pairs))
+    assert n == 20
+
+
+def test_trend_watchlist_still_notifies():
+    from engine.notifications import dispatcher as dsp
+
+    class R:
+        def __init__(self):
+            self.prefs_called = False
+
+        def fetch_all_user_preferences(self):
+            self.prefs_called = True
+            return []
+
+    class Draft:
+        tier, strategy_type = "watchlist", "trend_4h"
+
+    r = R()
+    asyncio.run(dsp.dispatch_new_signal_notifications(repo=r, asset_id="a", signal_id="s", draft=Draft(), cooldown_minutes=60))
+    assert r.prefs_called  # did not return early for the illiquid trend sample
+    r2 = R()
+    Draft.strategy_type = "intraday"
+    asyncio.run(dsp.dispatch_new_signal_notifications(repo=r2, asset_id="a", signal_id="s", draft=Draft(), cooldown_minutes=60))
+    assert not r2.prefs_called  # v1.1 watchlist unchanged

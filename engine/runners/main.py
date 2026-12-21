@@ -218,7 +218,8 @@ async def _publish_trend_drafts(
     """
     if not trend_pairs:
         return 0
-    cap = int((params.get("trend_live") or {}).get("max_new_per_day_per_direction", 6))
+    cap_raw = (params.get("trend_live") or {}).get("max_new_per_day_per_direction")
+    cap = None if cap_raw is None else int(cap_raw)
     try:
         open_keys = {
             (str((p.get("signals") or {}).get("asset_id")), str((p.get("signals") or {}).get("strategy_type")))
@@ -244,9 +245,9 @@ async def _publish_trend_drafts(
             if n:
                 open_keys.add((aid, d.strategy_type))
             continue
-        if key not in used:
+        if cap is not None and key not in used:
             used[key] = repo.count_recent_signals_for_strategy("crypto", d.strategy_type, hours=24).get(d.direction, 0)
-        if used[key] >= cap:
+        if cap is not None and used[key] >= cap:
             logger.info("TREND_CAP [%s %s %s] batas %d/24 jam", d.symbol, d.strategy_type, d.direction, cap)
             continue
         try:
@@ -258,7 +259,8 @@ async def _publish_trend_drafts(
             )
             continue
         if n:
-            used[key] += n
+            if cap is not None:
+                used[key] += n
             published += n
             open_keys.add((aid, d.strategy_type))
     return published

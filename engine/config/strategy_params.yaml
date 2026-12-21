@@ -246,9 +246,9 @@ trend_live:
   enabled: true
   version: "trend-0.1"
   strategies: ["trend_1d", "trend_4h"]
-  only_liquid: false                 # scan ALL coins; illiquid ones (24h volume < stage-1 minimum) are tier 'watchlist':
-                                     # stored for the forward test, no Telegram/Inbox, no daily cap
-  max_new_per_day_per_direction: 6   # liquid (tier 'signal') only, per strategy, rolling 24h; most liquid first
+  only_liquid: false                 # scan ALL coins; illiquid ones (24h volume < stage-1 minimum) are tier 'watchlist'
+                                     # (labelled, still notified like every trend signal)
+  max_new_per_day_per_direction: null  # null = no daily limit (number = cap per strategy/direction/24h for liquid coins)
   display_score: 80                  # fixed board/Telegram score (trend signals are not scored)
 
 # ---------------------------------------------------------------------------

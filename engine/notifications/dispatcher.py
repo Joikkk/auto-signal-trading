@@ -34,7 +34,8 @@ async def dispatch_new_signal_notifications(
     cooldown_minutes: int,
 ) -> None:
     """Sends In-App Inbox + anti-spam Telegram alert for a newly published signal."""
-    if getattr(draft, "tier", "signal") != "signal":
+    # trend_* sends every signal (illiquid 'watchlist' coins too); users filter with their min score
+    if getattr(draft, "tier", "signal") != "signal" and not str(draft.strategy_type).startswith("trend_"):
         return
     app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
     now_utc = datetime.now(timezone.utc)
@@ -184,7 +185,7 @@ async def dispatch_signal_outcome_notifications(
     Sends In-App Inbox + Telegram notifications when a signal hits TP1/TP2/TP3, BEP, or SL.
     Telegram notifications are filtered strictly by each user's configured `telegram_min_score`.
     """
-    if signal.get("tier", "signal") != "signal":
+    if signal.get("tier", "signal") != "signal" and not str(signal.get("strategy_type") or "").startswith("trend_"):
         return
     app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
     now_utc = datetime.now(timezone.utc)
