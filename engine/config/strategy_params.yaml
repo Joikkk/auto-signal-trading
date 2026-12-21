@@ -249,6 +249,7 @@ shadow_versions:
 legacy_intraday:
   enabled: true
   version: "v1.0.0-intraday"
+  top_n_liquid: 250                # only the 250 most liquid pairs by 24h quote volume (null = all pairs)
 
 # Live trend-following forward test (crypto only). Signals are stored with strategy_version = version.
 trend_live:

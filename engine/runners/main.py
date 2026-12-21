@@ -324,6 +324,12 @@ async def run_crypto_cycle(
     shadow_labels = shadow_version_labels(params) if pipeline_mode == "v1_1" else []
     trend_pairs: list[tuple[str, Any, float]] = []
     legacy_pairs: list[tuple[str, Any]] = []
+    # Intraday v1.0 only on the N most liquid pairs (24h quote volume) to avoid thin, manipulated coins
+    legacy_top_n = legacy_cfg.get("top_n_liquid")
+    ranked = sorted(candidates, key=lambda a: float(a.avg_daily_value or 0.0), reverse=True)
+    legacy_universe = {
+        a.symbol for a in (ranked[: int(legacy_top_n)] if legacy_top_n else ranked)
+    } if legacy_on else set()
 
     sem = asyncio.Semaphore(8)
 
@@ -356,7 +362,7 @@ async def run_crypto_cycle(
                 return []
 
         # Intraday v1.0 (frozen original algorithm, own version label)
-        if legacy_on and "15m" in tf_dfs:
+        if legacy_on and "15m" in tf_dfs and asset.symbol in legacy_universe:
             l_key = f"last_exec_close_ts:{asset.symbol}:intraday_legacy"
             l_latest = int(tf_dfs["15m"]["ts_ms"].iloc[-1]) if not tf_dfs["15m"].empty else 0
             if l_latest and cache.get_state(l_key) != l_latest:

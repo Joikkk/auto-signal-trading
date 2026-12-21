@@ -85,6 +85,8 @@ banyak; performa dievaluasi bertahap.
 - Publish & forward test memakai aturan sekarang: timeout intraday **3 hari (tidak diubah)**, TTL 120 menit,
   cooldown 120 menit per versi, TP 1/3 + BE setelah TP1. Koin tidak likuid = tier `watchlist` tetapi tetap
   dikirim ke Telegram (`rule_breakdown.notify_all_tiers`).
+- Hanya **250 pair paling likuid** (volume 24 jam) yang dianalisa untuk intraday v1.0 (`top_n_liquid: 250`),
+  untuk menghindari koin tipis yang mudah dimanipulasi.
 - v1.1 intraday utama (dev.3) dimatikan; v1.1 intraday tetap dicatat lewat shadow dev.1/dev.2. Breakout & swing
   tetap v1.1 dev.3. Matikan dengan `legacy_intraday.enabled: false`.
 - Web Performance: TIMEOUT dengan `realized_r > 0` masuk tab TP/BEP/Trail, `≤ 0` masuk tab SL (label status
