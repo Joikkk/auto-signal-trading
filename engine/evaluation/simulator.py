@@ -89,8 +89,13 @@ def simulate_signal_outcome(
     fees_cfg: dict[str, Any] | None = None,
     apply_fees: bool = True,
     after_tp1: str = "breakeven",
+    be_trigger_r: float | None = None,
 ) -> TradeOutcome:
     """
+    `be_trigger_r` (research variant, default off): once price has moved this many R in favour
+    (bar high/low) before TP1, the stop moves to the fill price from the NEXT bar on. A stop-out
+    there is labelled "BE_EARLY".
+
     Shared forward-test & backtest trade simulator implementing PRD v1.1 Section 5.7:
     - Fill within `ttl_bars` before SL or MISSED boundary.
     - Staged 1/3 exits at TP1, TP2, TP3; SL moves to break-even (`fill_price`) after TP1.
@@ -155,6 +160,7 @@ def simulate_signal_outcome(
     highest_r = 0.0
     lowest_r = 0.0
     exit_ts = filled_ts_ms
+    be_armed = False
 
     hold_slice = (
         future_candles[fill_idx : fill_idx + max_hold_bars]
@@ -177,7 +183,7 @@ def simulate_signal_outcome(
         if sl_touched:
             leg_r = ((active_sl - fill_price) / r_plan) if is_long else ((fill_price - active_sl) / r_plan)
             gross_r = realized_legs_r + (remaining_legs / 3.0) * leg_r
-            outcome = "TP2_BE" if tp2_hit else ("TP1_BE" if tp1_hit else "SL")
+            outcome = "TP2_BE" if tp2_hit else ("TP1_BE" if tp1_hit else ("BE_EARLY" if be_armed else "SL"))
             fees_r = compute_round_trip_fees_r(market=market, fill_price=fill_price, r_unit=r_plan, fees_cfg=fees_cfg) if apply_fees else 0.0
             return TradeOutcome(
                 outcome,
@@ -222,6 +228,15 @@ def simulate_signal_outcome(
             leg_r = ((tp2 - fill_price) / r_plan) if is_long else ((fill_price - tp2) / r_plan)
             realized_legs_r += leg_r / 3.0
             remaining_legs -= 1
+
+        if (
+            be_trigger_r is not None
+            and not tp1_hit
+            and not be_armed
+            and highest_r >= be_trigger_r
+        ):
+            be_armed = True
+            active_sl = max(active_sl, fill_price) if is_long else min(active_sl, fill_price)
 
         if tp2_hit and tp3_touched:
             leg_r = ((tp3 - fill_price) / r_plan) if is_long else ((fill_price - tp3) / r_plan)

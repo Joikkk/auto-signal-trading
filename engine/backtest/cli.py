@@ -24,7 +24,7 @@ from engine.strategies.multi_strategy import SignalDraft, evaluate_strategy
 
 logger = logging.getLogger(__name__)
 
-TF_MINUTES = {"5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080}
+TF_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080}
 
 
 def tf_duration_ms(timeframe: str) -> int:
