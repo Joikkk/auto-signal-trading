@@ -500,6 +500,9 @@ export default function HomePage() {
               obTf: z.tf_pair,
               obEngine: z.engine ?? "SMC_OB",
             });
+            if (z.htf_ob_ts_ms != null && Number(z.htf_ob_ts_ms) > 0) {
+              qs.set("obTs", String(z.htf_ob_ts_ms));
+            }
             if (z.refined_ob_low != null && z.refined_ob_high != null) {
               qs.set("refLow", String(z.refined_ob_low));
               qs.set("refHigh", String(z.refined_ob_high));

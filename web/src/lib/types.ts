@@ -15,6 +15,8 @@ export interface ObWatchlistRow {
   ema21_flag?: "NORMAL" | "CAUTION";
   status: "WATCHLIST" | "PREPARE_FOR_ENTRY" | "SIGNAL_ENTRY";
   entry_count: number;
+  htf_ob_ts_ms?: number | null;
+  htf_bos_ts_ms?: number | null;
   refined_ob_high: number | null;
   refined_ob_low: number | null;
   refined_source: "LTF_OB" | "HTF_MID_50" | null;
@@ -41,6 +43,11 @@ export interface SmcProfileMeta {
   tp_fee_pct: number;
   sl_fee_pct: number;
   ema21_flag: "NORMAL";
+  htf_ob_low?: number;
+  htf_ob_high?: number;
+  htf_ob_ts_ms?: number | null;
+  refined_low?: number;
+  refined_high?: number;
   refined_source?: "LTF_OB" | "HTF_MID_50";
 }
 

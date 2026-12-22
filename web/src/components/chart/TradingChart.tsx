@@ -367,7 +367,7 @@ export function TradingChart({
     }
   }, [tradeMarkers, loadedRows, showMarkers]);
 
-  // 5. Shaded Order Block zones (SMC Watchlist / Prepare for Entry)
+  // 5. Shaded Order Block zones (SMC Watchlist / Prepare for Entry / Signal)
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
@@ -376,6 +376,21 @@ export function TradingChart({
 
     const firstTs = loadedRows[0].timestamp;
     const lastTs = loadedRows[loadedRows.length - 1].timestamp;
+
+    const resolveOriginTs = (startTsMs?: number | null): number => {
+      if (!startTsMs || !Number.isFinite(startTsMs) || startTsMs <= 0) return firstTs;
+      if (startTsMs <= firstTs) return firstTs;
+      if (startTsMs >= lastTs) return lastTs;
+      // Binary search for the candle whose open timestamp <= startTsMs (exact origin bar)
+      let lo = 0;
+      let hi = loadedRows.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (loadedRows[mid].timestamp <= startTsMs) lo = mid;
+        else hi = mid - 1;
+      }
+      return loadedRows[lo].timestamp;
+    };
 
     for (const z of obZones) {
       const isBull = z.direction === "BULLISH";
@@ -386,12 +401,13 @@ export function TradingChart({
         ? "rgba(16, 185, 129, 0.16)"
         : "rgba(244, 63, 94, 0.16)";
       const borderColor = isRefined ? "#f59e0b" : isBull ? "#10b981" : "#f43f5e";
+      const originTs = resolveOriginTs(z.startTsMs);
       chart.createOverlay({
         name: OB_ZONE_BOX_OVERLAY,
         groupId: "ob_zone_boxes",
         lock: true,
         points: [
-          { timestamp: firstTs, value: z.high },
+          { timestamp: originTs, value: z.high },
           { timestamp: lastTs, value: z.low },
         ],
         extendData: {

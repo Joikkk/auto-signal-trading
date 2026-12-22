@@ -205,6 +205,32 @@ export default function SignalDetailPage() {
               symbol={signal.assets?.symbol ?? ""}
               defaultTimeframe={signal.timeframe}
               onLivePrice={handleLivePrice}
+              obZones={
+                smcMeta && smcMeta.htf_ob_low != null && smcMeta.htf_ob_high != null
+                  ? [
+                      {
+                        low: Number(smcMeta.htf_ob_low),
+                        high: Number(smcMeta.htf_ob_high),
+                        direction: signal.direction === "LONG" ? "BULLISH" : "BEARISH",
+                        label: `HTF OB ${signal.direction === "LONG" ? "BUY" : "SELL"} ${smcMeta.tf_pair.replace("_", "→")}`,
+                        kind: "htf" as const,
+                        startTsMs: smcMeta.htf_ob_ts_ms ?? signal.chart_overlays?.signal_candle_ts ?? null,
+                      },
+                      ...(smcMeta.refined_low != null && smcMeta.refined_high != null
+                        ? [
+                            {
+                              low: Number(smcMeta.refined_low),
+                              high: Number(smcMeta.refined_high),
+                              direction: (signal.direction === "LONG" ? "BULLISH" : "BEARISH") as "BULLISH" | "BEARISH",
+                              label: smcMeta.refined_source === "HTF_MID_50" ? "50% HTF OB" : "REFINED LTF OB",
+                              kind: "refined" as const,
+                              startTsMs: signal.chart_overlays?.signal_candle_ts ?? smcMeta.htf_ob_ts_ms ?? null,
+                            },
+                          ]
+                        : []),
+                    ]
+                  : undefined
+              }
               signalOverlay={{
                 entryMin: Number(signal.entry_min),
                 entryMax: Number(signal.entry_max),

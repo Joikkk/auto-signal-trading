@@ -23,6 +23,8 @@ export interface ObZoneOverlay {
   direction: "BULLISH" | "BEARISH";
   label: string;
   kind: "htf" | "refined";
+  /** Origin candle open timestamp (ms). Box starts at this candle and extends to the right edge. */
+  startTsMs?: number | null;
 }
 
 const TONE_COLORS: Record<TradeMarker["tone"], string> = {
@@ -37,7 +39,7 @@ let registered = false;
 /**
  * Registers custom chart overlays:
  * 1) `tradeMarker`: small arrow + label pinned to one candle.
- * 2) `obZoneBox`: full-width shaded Order Block rectangle with right-aligned label badge.
+ * 2) `obZoneBox`: shaded Order Block rectangle starting at the origin candle and extending right.
  */
 export function ensureTradeMarkerOverlay(): void {
   if (registered) return;
@@ -101,7 +103,11 @@ export function ensureTradeMarkerOverlay(): void {
       const yTop = Math.min(coordinates[0].y, coordinates[1].y);
       const yBottom = Math.max(coordinates[0].y, coordinates[1].y);
       const height = Math.max(2, yBottom - yTop);
-      const width = Math.max(40, bounding.width);
+      const rawStartX = coordinates[0].x;
+      // If origin candle is scrolled off to the right of the viewport, don't draw a box.
+      if (rawStartX > bounding.width) return [];
+      const startX = Math.max(0, rawStartX);
+      const width = Math.max(24, bounding.width - startX);
       const data = (overlay.extendData ?? {}) as {
         label?: string;
         fillColor?: string;
@@ -113,7 +119,7 @@ export function ensureTradeMarkerOverlay(): void {
       const badgeColor = data.badgeColor ?? borderColor;
       const box: OverlayFigure = {
         type: "rect",
-        attrs: { x: 0, y: yTop, width, height },
+        attrs: { x: startX, y: yTop, width, height },
         styles: {
           style: "stroke_fill",
           color: fillColor,
@@ -125,7 +131,7 @@ export function ensureTradeMarkerOverlay(): void {
       const text: OverlayFigure = {
         type: "text",
         attrs: {
-          x: width - 8,
+          x: bounding.width - 8,
           y: yTop + 4,
           text: data.label ?? "OB ZONE",
           align: "right",

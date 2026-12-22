@@ -27,6 +27,8 @@ function AssetChartContent() {
     const refLow = Number(search.get("refLow"));
     const refHigh = Number(search.get("refHigh"));
     const hasRef = Number.isFinite(refLow) && Number.isFinite(refHigh) && refLow > 0 && refHigh > 0;
+    const rawTs = Number(search.get("obTs"));
+    const startTsMs = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : null;
     return {
       low: Math.min(low, high),
       high: Math.max(low, high),
@@ -36,6 +38,7 @@ function AssetChartContent() {
         | "WATCHLIST",
       tfPair: search.get("obTf") || "",
       engine: search.get("obEngine") || "",
+      startTsMs,
       refinedLow: hasRef ? Math.min(refLow, refHigh) : null,
       refinedHigh: hasRef ? Math.max(refLow, refHigh) : null,
       refinedSource: search.get("refSrc") || null,
@@ -141,6 +144,7 @@ function AssetChartContent() {
         direction: urlObInfo.direction,
         label: `HTF OB ${dirLabel}${tag}`,
         kind: "htf",
+        startTsMs: urlObInfo.startTsMs,
       });
       if (urlObInfo.refinedLow != null && urlObInfo.refinedHigh != null) {
         out.push({
@@ -149,18 +153,21 @@ function AssetChartContent() {
           direction: urlObInfo.direction,
           label: urlObInfo.refinedSource === "HTF_MID_50" ? "50% HTF OB" : "REFINED LTF OB",
           kind: "refined",
+          startTsMs: urlObInfo.startTsMs,
         });
       }
       return out;
     }
     for (const z of dbObZones.slice(0, 2)) {
       const dirLabel = z.direction === "BULLISH" ? "BUY" : "SELL";
+      const originTs = z.htf_ob_ts_ms != null && Number(z.htf_ob_ts_ms) > 0 ? Number(z.htf_ob_ts_ms) : null;
       out.push({
         low: Number(z.htf_ob_low),
         high: Number(z.htf_ob_high),
         direction: z.direction,
         label: `HTF OB ${dirLabel} ${z.tf_pair.replace("_", "→")}`,
         kind: "htf",
+        startTsMs: originTs,
       });
       if (z.refined_ob_low != null && z.refined_ob_high != null) {
         out.push({
@@ -169,6 +176,7 @@ function AssetChartContent() {
           direction: z.direction,
           label: z.refined_source === "HTF_MID_50" ? "50% HTF OB" : "REFINED LTF OB",
           kind: "refined",
+          startTsMs: originTs,
         });
       }
     }
