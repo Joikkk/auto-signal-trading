@@ -38,6 +38,11 @@ drop policy if exists "smc_watchlist_read" on public.smc_watchlist;
 create policy "smc_watchlist_read"
   on public.smc_watchlist for select to authenticated using (true);
 
+grant select on table public.smc_watchlist to authenticated;
+grant all on table public.smc_watchlist to service_role;
+grant select on table public.ob_watchlist to authenticated;
+grant all on table public.ob_watchlist to service_role;
+
 -- Add 'BEP' to signal_performance.outcome check constraint (keeping all existing outcomes)
 do $$
 declare

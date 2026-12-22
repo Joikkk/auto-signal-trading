@@ -851,7 +851,7 @@ class SupabaseRepo:
             self.client.table("smc_watchlist").upsert(payload, on_conflict="zone_key").execute()
             return len(payload)
         except Exception as exc:
-            logger.debug("smc_watchlist upsert skipped (%r) — run 20261223000002_smc_3profile.sql if needed", exc)
+            logger.warning("smc_watchlist upsert skipped (%r) — run 20261223000002_smc_3profile.sql if needed", exc)
             return 0
 
     def delete_smc_watchlist_keys(self, zone_keys: list[str]) -> int:
