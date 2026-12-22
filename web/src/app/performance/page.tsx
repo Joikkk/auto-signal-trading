@@ -219,7 +219,7 @@ export default function PerformancePage() {
   const [versions, setVersions] = useState<string[]>([]);
   const [versionFilter, setVersionFilter] = useState<string>("all");
   const [marketFilter, setMarketFilter] = useState<"all" | "crypto" | "idx">("all");
-  const [strategyFilter, setStrategyFilter] = useState<"all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h">("all");
+  const [strategyFilter, setStrategyFilter] = useState<"all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h" | "smc_ob">("all");
   const [directionFilter, setDirectionFilter] = useState<"all" | "LONG" | "SHORT">("all");
   const [tierFilter, setTierFilter] = useState<"signal" | "watchlist" | "all">("signal");
   const [minScore, setMinScore] = useState<number>(0);
@@ -630,7 +630,7 @@ export default function PerformancePage() {
               value={strategyFilter}
               onChange={(e) =>
                 setStrategyFilter(
-                  e.target.value as "all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h"
+                  e.target.value as "all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h" | "smc_ob"
                 )
               }
               aria-label="Filter Strategi"
@@ -643,6 +643,7 @@ export default function PerformancePage() {
               <option value="scalping">Scalping</option>
               <option value="trend_1d">Trend 1D</option>
               <option value="trend_4h">Trend 4H</option>
+              <option value="smc_ob">SMC OB</option>
             </select>
 
             <select

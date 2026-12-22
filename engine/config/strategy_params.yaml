@@ -217,6 +217,13 @@ strategies:
     disable_timeout: true
     combined_weights: { crypto: [1.0, 0.0], idx: [1.0, 0.0] }
 
+  smc_ob:
+    crypto_tf: { exec: "15m", confirm: "4h", bias: "1d" }
+    ttl_minutes_crypto: 225          # ~15 bars on 15m (overridden per LTF in live rule_breakdown)
+    cooldown_minutes: 60
+    disable_timeout: true
+    combined_weights: { crypto: [1.0, 0.0], idx: [1.0, 0.0] }
+
 # Shadow versions: the SAME engine re-evaluates every new crypto candle with older v1.1 rule sets
 # (one data download, a few extra rule checks). Their signals are stored with their own
 # strategy_version, never sent to Telegram/Inbox and hidden from the board (rule_breakdown.shadow).
@@ -260,6 +267,27 @@ trend_live:
                                      # (labelled, still notified like every trend signal)
   max_new_per_day_per_direction: null  # null = no daily limit (number = cap per strategy/direction/24h for liquid coins)
   display_score: 80                  # fixed board/Telegram score (trend signals are not scored)
+
+# SMC Order Block + Engulfing (Track A) / CHoCH + LTF OB (Track B) — 3-Stage Live Scanner & 16-Combo Matrix
+# Own version label (`smc-ob-0.1`) so existing v1.1 / v1.0 intraday / trend-0.1 strategies remain untouched.
+smc_ob:
+  enabled: true
+  version: "smc-ob-0.1"
+  tf_pairs: ["D1_H1", "H4_M15", "H1_M5"]   # strictly 3 Cross-TF pairs (never M15->M1)
+  htf_pivot_n: 5                           # 5 left / 5 right for HTF BOS & swing TP
+  ltf_pivot_n: 3                           # 3 left / 3 right for LTF CHoCH & Swing SL
+  max_ob_lookback_bars: 15
+  min_htf_ema_bars: 200
+  max_entries_per_htf_ob: 2                # max re-entry per valid HTF OB
+  abnormal_candle_atr_mult: 2.0            # Track A: body > 2.0x ATR -> Limit at Fib 50% instead of Market
+  limit_ttl_bars: 15                       # Limit order expires -> CANCELED after 15 LTF bars
+  touch_memory_bars: 24
+  score_normal: 85.0                       # EMA21/50/200 Full Alignment
+  score_caution: 70.0                      # EMA50/200 aligned, EMA21 Caution
+  live_track: "A"                          # A (Engulfing) | B (CHoCH + OB) — update after 16-combo matrix test
+  live_sl_mode: "SL_50_ATR"                # SL_50_ATR | SL_100_ATR
+  live_tp_mode: "TP_RR_2"                  # TP_RR_2 | TP_RR_3 | TP_RR_5 | TP_FIBO_786
+  live_publish_signals: true               # Stage 3 SIGNAL_ENTRY publish (requires migration 20261223000001_smc_ob.sql)
 
 # ---------------------------------------------------------------------------
 # S/R Reaction engine (RESEARCH ONLY — not used by the live runner yet).

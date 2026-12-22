@@ -8,7 +8,7 @@ import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase";
-import type { AssetRow, Market, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
+import type { AssetRow, Market, ObWatchlistRow, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
 export default function HomePage() {
@@ -28,6 +28,7 @@ export default function HomePage() {
   const [watchlistIds, setWatchlistIds] = useState<Set<string>>(new Set());
   const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
   const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
+  const [prepareZones, setPrepareZones] = useState<ObWatchlistRow[]>([]);
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -89,12 +90,31 @@ export default function HomePage() {
         calData = [];
       }
 
+      // Stage 2 SMC OB: ONLY fetch PREPARE_FOR_ENTRY rows (Stage 1 WATCHLIST stays hidden in DB)
+      let prepData: ObWatchlistRow[] = [];
+      if (market === "crypto") {
+        try {
+          const prepResp = await supabase
+            .from("ob_watchlist")
+            .select("*")
+            .eq("status", "PREPARE_FOR_ENTRY")
+            .order("updated_at", { ascending: false })
+            .limit(25);
+          if (!prepResp.error && Array.isArray(prepResp.data)) {
+            prepData = prepResp.data as ObWatchlistRow[];
+          }
+        } catch {
+          prepData = [];
+        }
+      }
+
       if (!cancelled) {
         setSignals((sigResp.data as SignalRow[]) ?? []);
         setAssets((assetResp.data as AssetRow[]) ?? []);
         setWatchlistIds(new Set((wlResp.data ?? []).map((r: { asset_id: string }) => r.asset_id)));
         setActiveTradeAssetIds(runningIds);
         setCalibrationRows(calData);
+        setPrepareZones(prepData);
         setLoading(false);
       }
     };
@@ -307,6 +327,7 @@ export default function HomePage() {
                 <option value="swing">Swing / Hold</option>
                 <option value="trend_1d">Trend 1D</option>
                 <option value="trend_4h">Trend 4H</option>
+                <option value="smc_ob">SMC OB</option>
               </select>
 
               {market === "crypto" ? (
@@ -368,6 +389,66 @@ export default function HomePage() {
                   className="h-2 w-32 accent-emerald-500 md:w-24"
                 />
               </label>
+            </div>
+          </section>
+        )}
+
+        {/* Stage 2 SMC OB: PREPARE_FOR_ENTRY (harga masuk zona HTF OB -> Refined LTF OB, menunggu konfirmasi) */}
+        {market === "crypto" && viewTab === "signals" && !loading && !authRequired && prepareZones.length > 0 && (
+          <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 md:p-4">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-300">
+                  PREPARE FOR ENTRY
+                </span>
+                <h2 className="text-xs font-semibold text-slate-100">
+                  SMC OB — Harga Masuk Zona ({prepareZones.length})
+                </h2>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                Menunggu konfirmasi LTF otomatis (bisa pantau manual)
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {prepareZones.map((z) => (
+                <div
+                  key={z.zone_key}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#121826] p-2.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-slate-100">{z.symbol.replace(/USDT$/, "")}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          z.direction === "BULLISH"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-rose-500/20 text-rose-300"
+                        }`}
+                      >
+                        {z.direction === "BULLISH" ? "BUY OB" : "SELL OB"}
+                      </span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                        {z.tf_pair.replace("_", "→")}
+                      </span>
+                      {z.ema21_flag === "CAUTION" && (
+                        <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                          EMA21 CAUTION
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-[11px] text-sky-300">
+                      Zona {z.refined_source === "HTF_MID_50" ? "50% HTF" : "Refined LTF"}:{" "}
+                      {z.refined_ob_low ?? z.htf_ob_low} – {z.refined_ob_high ?? z.htf_ob_high}
+                    </div>
+                  </div>
+                  <Link
+                    href={`/chart/${encodeURIComponent(z.symbol)}?market=crypto`}
+                    className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800 md:min-h-0 md:py-1.5"
+                  >
+                    <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Chart
+                  </Link>
+                </div>
+              ))}
             </div>
           </section>
         )}

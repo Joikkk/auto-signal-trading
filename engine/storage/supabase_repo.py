@@ -773,4 +773,50 @@ class SupabaseRepo:
         ).execute()
         return len(payload)
 
+    def upsert_ob_watchlist(self, rows: list[dict[str, Any]]) -> int:
+        """Upserts SMC OB Stage 1/2 watchlist rows to public.ob_watchlist (safe if migration not applied)."""
+        if not self.client or not rows:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = [
+            {
+                "zone_key": str(r["zone_key"]),
+                "symbol": str(r["symbol"]),
+                "tf_pair": str(r["tf_pair"]),
+                "direction": str(r["direction"]),
+                "htf_ob_high": float(r["htf_ob_high"]),
+                "htf_ob_low": float(r["htf_ob_low"]),
+                "htf_bos_swing": float(r["htf_bos_swing"]),
+                "ema21_flag": str(r["ema21_flag"]),
+                "status": str(r["status"]),
+                "entry_count": int(r.get("entry_count", 0)),
+                "htf_ob_ts_ms": int(r.get("htf_ob_ts_ms", 0)),
+                "htf_bos_ts_ms": int(r.get("htf_bos_ts_ms", 0)),
+                "refined_ob_high": float(r["refined_ob_high"]) if r.get("refined_ob_high") is not None else None,
+                "refined_ob_low": float(r["refined_ob_low"]) if r.get("refined_ob_low") is not None else None,
+                "refined_source": r.get("refined_source"),
+                "last_price": float(r["last_price"]) if r.get("last_price") is not None else None,
+                "created_at": str(r.get("created_at") or now_iso),
+                "updated_at": now_iso,
+            }
+            for r in rows
+        ]
+        try:
+            self.client.table("ob_watchlist").upsert(payload, on_conflict="zone_key").execute()
+            return len(payload)
+        except Exception as exc:
+            logger.debug("ob_watchlist upsert skipped (%r) — run 20261223000001_smc_ob.sql if needed", exc)
+            return 0
+
+    def delete_ob_watchlist_keys(self, zone_keys: list[str]) -> int:
+        """Deletes pruned SMC OB watchlist rows from public.ob_watchlist."""
+        if not self.client or not zone_keys:
+            return 0
+        try:
+            self.client.table("ob_watchlist").delete().in_("zone_key", zone_keys).execute()
+            return len(zone_keys)
+        except Exception as exc:
+            logger.debug("ob_watchlist delete skipped (%r)", exc)
+            return 0
+
 

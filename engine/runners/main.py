@@ -45,6 +45,13 @@ from engine.strategies.shadow_versions import (
 )
 from engine.strategies.trend_live import evaluate_trend_signal
 from engine.strategies.legacy_intraday import evaluate_legacy_intraday
+from engine.strategies.smc_ob import (
+    TF_PAIRS as SMC_TF_PAIRS,
+    WatchlistZone,
+    price_touches_zone,
+    stage1_update_htf_watchlist,
+    stage2_and_3_evaluate_zone_live,
+)
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
 
@@ -319,11 +326,28 @@ async def run_crypto_cycle(
     for st in trend_strats:
         tf_cfg = params["strategies"][st]["crypto_tf"]
         needed_tfs.update((str(tf_cfg["exec"]), str(tf_cfg["bias"])))
-    # Trend 4h needs a longer 4h history (60-bar channel + ATR); v1.1 keeps seeing its usual 119 bars.
-    trend_lim = {"4h": 240} if "trend_4h" in trend_strats else {}
+    smc_cfg = params.get("smc_ob") or {}
+    smc_on = bool(smc_cfg.get("enabled", False))
+    smc_tf_pairs: tuple[str, ...] = (
+        tuple(str(p) for p in smc_cfg.get("tf_pairs", list(SMC_TF_PAIRS.keys())) if str(p) in SMC_TF_PAIRS)
+        if smc_on
+        else ()
+    )
+    # Trend 4h & SMC OB HTFs need >=220 bars for EMA 200 / 60-bar channel; v1.1 keeps its usual window.
+    extra_lim: dict[str, int] = {}
+    if "trend_4h" in trend_strats:
+        extra_lim["4h"] = max(extra_lim.get("4h", 0), 240)
+    if smc_on:
+        for tp in smc_tf_pairs:
+            htf_name = SMC_TF_PAIRS[tp][0]
+            if htf_name in {"1h", "4h"}:
+                extra_lim[htf_name] = max(extra_lim.get(htf_name, 0), 240)
     shadow_labels = shadow_version_labels(params) if pipeline_mode == "v1_1" else []
     trend_pairs: list[tuple[str, Any, float]] = []
     legacy_pairs: list[tuple[str, Any]] = []
+    smc_ob_pairs: list[tuple[str, Any]] = []
+    smc_sync_upserts: list[dict[str, Any]] = []
+    smc_sync_deletes: list[str] = []
     # Intraday v1.0 only on the N most liquid pairs (24h quote volume) to avoid thin, manipulated coins
     legacy_top_n = legacy_cfg.get("top_n_liquid")
     ranked = sorted(candidates, key=lambda a: float(a.avg_daily_value or 0.0), reverse=True)
@@ -351,7 +375,7 @@ async def run_crypto_cycle(
                         tf_dfs[tf] = candles_to_df(candles)
                     else:
                         lim = 160 if tf in {"5m", "15m", "1h"} else 120
-                        long_lim = max(lim, trend_lim.get(tf, 0))
+                        long_lim = max(lim, extra_lim.get(tf, 0))
                         candles = await provider.fetch_ohlcv(asset.symbol, tf, limit=long_lim)
                         full = candles_to_df(candles[:-1])  # C3: drop open candle
                         if long_lim > lim:
@@ -360,6 +384,98 @@ async def run_crypto_cycle(
                         tf_dfs[tf] = full
             except Exception:
                 return []
+
+        # SMC OB 3-Stage Lightweight Pipeline (Stage 1 HTF close -> Stage 2 Watchlist Touch -> Stage 3 Entry)
+        if smc_on and smc_tf_pairs:
+            try:
+                cur_px = float(asset.last_price) if asset.last_price is not None else None
+                for tp in smc_tf_pairs:
+                    htf_tf, ltf_tf = SMC_TF_PAIRS[tp]
+                    hdf_s = trend_dfs.get(htf_tf, tf_dfs.get(htf_tf))
+                    if hdf_s is None or hdf_s.empty:
+                        continue
+
+                    existing_rows = cache.list_ob_watchlist(symbol=asset.symbol, tf_pair=tp)
+                    zones = [WatchlistZone.from_storage_dict(r) for r in existing_rows]
+
+                    # Stage 1: ONLY run HTF scan & pruning when a new HTF candle closes
+                    htf_latest_ts = int(hdf_s["ts_ms"].iloc[-1])
+                    htf_state_key = f"smc_ob_htf_ts:{asset.symbol}:{tp}"
+                    if cache.get_state(htf_state_key) != htf_latest_ts:
+                        cache.set_state(htf_state_key, htf_latest_ts)
+                        zones, pruned_keys = stage1_update_htf_watchlist(
+                            symbol=asset.symbol,
+                            tf_pair=tp,
+                            htf_df=hdf_s,
+                            existing_zones=zones,
+                            cfg=smc_cfg,
+                        )
+                        if pruned_keys:
+                            cache.delete_ob_watchlist(pruned_keys)
+                            smc_sync_deletes.extend(pruned_keys)
+                        for z in zones:
+                            d_row = {**z.to_storage_dict(), "zone_key": z.zone_key}
+                            cache.upsert_ob_watchlist(z.zone_key, d_row)
+                            smc_sync_upserts.append(d_row)
+
+                    if not zones:
+                        continue
+
+                    # Stage 2: Monitor ONLY coins already in WATCHLIST; trigger LTF only when price enters HTF OB
+                    touched_zones: list[WatchlistZone] = []
+                    h_last_lo = float(hdf_s["low"].iloc[-1])
+                    h_last_hi = float(hdf_s["high"].iloc[-1])
+                    for z in zones:
+                        if cur_px is not None:
+                            z.last_price = cur_px
+                        hit_live = cur_px is not None and (z.htf_ob_low <= cur_px <= z.htf_ob_high)
+                        hit_bar = price_touches_zone(h_last_lo, h_last_hi, z.htf_ob_low, z.htf_ob_high)
+                        if hit_live or hit_bar or z.status == "PREPARE_FOR_ENTRY":
+                            touched_zones.append(z)
+
+                    if not touched_zones:
+                        continue
+
+                    ldf_s = tf_dfs.get(ltf_tf)
+                    if ldf_s is None or ldf_s.empty:
+                        # Lazy fetch 5m ONLY for watched H1_M5 coins whose price entered the HTF OB
+                        async with sem:
+                            raw_ltf = await provider.fetch_ohlcv(asset.symbol, ltf_tf, limit=180)
+                        if raw_ltf and len(raw_ltf) > 25:
+                            ldf_s = candles_to_df(raw_ltf[:-1])
+                    if ldf_s is None or ldf_s.empty:
+                        continue
+
+                    ltf_latest_ts = int(ldf_s["ts_ms"].iloc[-1])
+                    ltf_state_key = f"smc_ob_ltf_ts:{asset.symbol}:{tp}"
+                    is_new_ltf_bar = cache.get_state(ltf_state_key) != ltf_latest_ts
+                    if is_new_ltf_bar:
+                        cache.set_state(ltf_state_key, ltf_latest_ts)
+
+                    for z in touched_zones:
+                        if not is_new_ltf_bar and z.status == "PREPARE_FOR_ENTRY":
+                            continue
+                        z_upd, smc_draft = stage2_and_3_evaluate_zone_live(
+                            zone=z,
+                            ltf_df=ldf_s,
+                            params=params,
+                            tick_size=asset.tick_size,
+                        )
+                        if z_upd.entry_count >= int(smc_cfg.get("max_entries_per_htf_ob", 2)):
+                            cache.delete_ob_watchlist([z_upd.zone_key])
+                            smc_sync_deletes.append(z_upd.zone_key)
+                        else:
+                            d_row = {**z_upd.to_storage_dict(), "zone_key": z_upd.zone_key}
+                            cache.upsert_ob_watchlist(z_upd.zone_key, d_row)
+                            smc_sync_upserts.append(d_row)
+                        if smc_draft is not None and bool(smc_cfg.get("live_publish_signals", True)):
+                            if tier == "watchlist":
+                                rb = dict(smc_draft.rule_breakdown)
+                                rb["liquidity_label"] = "Likuiditas Rendah"
+                                smc_draft = dataclasses.replace(smc_draft, tier="watchlist", rule_breakdown=rb)
+                            smc_ob_pairs.append((asset_id, smc_draft))
+            except Exception as exc:
+                logger.warning("SMC OB scan failed %s: %r", asset.symbol, exc)
 
         # Intraday v1.0 (frozen original algorithm, own version label)
         if legacy_on and "15m" in tf_dfs and asset.symbol in legacy_universe:
@@ -595,6 +711,25 @@ async def run_crypto_cycle(
             logger.warning("Intraday v1.0 insert failed %s: %r", ld.symbol, exc)
     new_signals += legacy_published
 
+    # SMC OB 3-Stage sync (WATCHLIST + PREPARE_FOR_ENTRY) & Stage 3 SIGNAL_ENTRY publish
+    smc_published = 0
+    if smc_on:
+        if smc_sync_deletes:
+            repo.delete_ob_watchlist_keys(list(dict.fromkeys(smc_sync_deletes)))
+        if smc_sync_upserts:
+            dedup_upserts = {str(r["zone_key"]): r for r in smc_sync_upserts}
+            repo.upsert_ob_watchlist(list(dedup_upserts.values()))
+        for aid, sd in smc_ob_pairs:
+            try:
+                smc_published += await _publish_drafts(repo=repo, asset_id=aid, drafts=[sd], params=params)
+            except Exception as exc:
+                logger.warning(
+                    "SMC OB signal insert failed %s (%r) — jalankan migration 20261223000001_smc_ob.sql di Supabase",
+                    sd.symbol,
+                    exc,
+                )
+    new_signals += smc_published
+
     # Shadow versions AFTER the main version (so the main signal always wins the per-candle slot),
     # each with its own correlation cap count; no Telegram / Inbox.
     shadow_published = 0
@@ -638,13 +773,14 @@ async def run_crypto_cycle(
 
     cache.set_state("last_crypto_skipped_cap", len(skipped_drafts))
     logger.info(
-        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (intraday v1.0 %d, trend %d of %d candidates, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
+        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (intraday v1.0 %d, trend %d of %d candidates, smc_ob %d, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
         pipeline_mode,
         len(candidates),
         new_signals,
         legacy_published,
         trend_published,
         len(trend_pairs),
+        smc_published,
         shadow_published,
         len(skipped_drafts),
         btc_regime_4h,

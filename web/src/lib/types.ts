@@ -1,7 +1,26 @@
 export type Market = "crypto" | "idx";
-export type StrategyType = "scalping" | "intraday" | "breakout" | "swing" | "trend_1d" | "trend_4h";
+export type StrategyType = "scalping" | "intraday" | "breakout" | "swing" | "trend_1d" | "trend_4h" | "smc_ob";
 export type ScoreMode = "combined" | "technical" | "context";
 export type ValidityStatus = "IDEAL" | "LATE" | "MISSED" | "INVALIDATED" | "EXPIRED";
+
+export interface ObWatchlistRow {
+  zone_key: string;
+  symbol: string;
+  tf_pair: "D1_H1" | "H4_M15" | "H1_M5";
+  direction: "BULLISH" | "BEARISH";
+  htf_ob_high: number;
+  htf_ob_low: number;
+  htf_bos_swing: number;
+  ema21_flag: "NORMAL" | "CAUTION";
+  status: "WATCHLIST" | "PREPARE_FOR_ENTRY" | "SIGNAL_ENTRY";
+  entry_count: number;
+  refined_ob_high: number | null;
+  refined_ob_low: number | null;
+  refined_source: "LTF_OB" | "HTF_MID_50" | null;
+  last_price: number | null;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface AssetRow {
   id: string;

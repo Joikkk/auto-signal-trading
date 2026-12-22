@@ -91,3 +91,12 @@ banyak; performa dievaluasi bertahap.
   tetap v1.1 dev.3. Matikan dengan `legacy_intraday.enabled: false`.
 - Web Performance: TIMEOUT dengan `realized_r > 0` masuk tab TP/BEP/Trail, `≤ 0` masuk tab SL (label status
   tetap "Tutup Timeout"). Win rate memang sudah dihitung dari tanda `realized_r` (TIMEOUT ikut).
+
+### Modul Baru `smc-ob-0.1` — SMC Order Block + Engulfing / CHoCH & Matrix 16 Kombinasi (22 Des 2026)
+Strategi deterministik baru khusus kripto (berjalan berdampingan tanpa mengubah `v1.1.0-dev.3`, `v1.0.0-intraday`, maupun `trend-0.1`):
+- **Arsitektur 3-Stage ringan:**
+  - Stage 1 (`WATCHLIST` di SQLite + `public.ob_watchlist`, **tidak ditampilkan di UI**): scan HTF hanya saat candle HTF tutup (`D1_H1`, `H4_M15`, `H1_M5`; tanpa `M15->M1`), wajib searah `EMA 50/200`, flag `EMA 21` (`NORMAL`/`CAUTION`), OB + FVG + BOS Pivot-5. Pruning otomatis jika body close HTF tembus batas luar OB (wick tidak membatalkan), EMA 50/200 berbalik, atau `entry_count >= 2`.
+  - Stage 2 (`PREPARE_FOR_ENTRY`, **ditampilkan di UI papan utama**): hanya memantau koin di `WATCHLIST`; saat harga masuk zona HTF OB, memicu refinement LTF OB + FVG terbuka (fallback 50% HTF OB).
+  - Stage 3 (`SIGNAL_ENTRY`): konfirmasi Track A (Strong/Weak Engulfing + filter candle abnormal `> 2.0x ATR` jadi Limit Fibo 50%) atau Track B (LTF CHoCH Pivot-3 + LTF OB+FVG Limit Order), TTL Limit 15 candle LTF (`CANCELED`), anti-retest LTF OB sama, maks 2 entry/HTF OB.
+- **Matrix Backtest 16 Kombinasi:** `engine/research/backtest_smc_matrix.py` menguji `2 Track (A/B) × 2 SL (SL_50_ATR, SL_100_ATR) × 4 TP (TP_RR_2, TP_RR_3, TP_RR_5, TP_FIBO_786)` tanpa spread, dengan fee standar kripto, dan breakdown `NORMAL` vs `CAUTION`.
+- **Migration (opsional untuk live Stage 2 UI & Stage 3 DB):** `supabase/migrations/20261223000001_smc_ob.sql` (idempoten; membuat tabel `public.ob_watchlist` & menambah tipe `smc_ob`).
