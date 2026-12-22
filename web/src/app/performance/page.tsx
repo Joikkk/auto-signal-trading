@@ -247,16 +247,23 @@ export default function PerformancePage() {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) return;
     const loadMeta = async () => {
-      const { data: verData } = await supabase
-        .from("signals")
-        .select("strategy_version, created_at")
-        .order("created_at", { ascending: false })
-        .limit(200);
+      // Discover every distinct strategy_version newest-first (never truncated by newer signals)
       const seen: string[] = [];
-      for (const r of (verData ?? []) as Array<{ strategy_version?: string }>) {
-        if (r.strategy_version && !seen.includes(r.strategy_version)) {
-          seen.push(r.strategy_version);
+      for (let i = 0; i < 50; i++) {
+        let q = supabase
+          .from("signals")
+          .select("strategy_version, created_at")
+          .not("strategy_version", "is", null)
+          .order("created_at", { ascending: false })
+          .limit(1);
+        for (const v of seen) {
+          q = q.neq("strategy_version", v);
         }
+        const { data: verData, error: verErr } = await q;
+        if (verErr || !verData || verData.length === 0) break;
+        const ver = (verData[0] as { strategy_version?: string }).strategy_version;
+        if (!ver || seen.includes(ver)) break;
+        seen.push(ver);
       }
       setVersions(seen);
       if (seen.length > 0) {
