@@ -36,6 +36,7 @@ export default function HomePage() {
   const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
   const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
   const [prepareZones, setPrepareZones] = useState<ObWatchlistRow[]>([]);
+  const [obMonitorFilter, setObMonitorFilter] = useState<"all" | "PREPARE_FOR_ENTRY" | "WATCHLIST">("all");
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -97,8 +98,7 @@ export default function HomePage() {
         calData = [];
       }
 
-      // Stage 2 SMC: ONLY fetch PREPARE_FOR_ENTRY rows (Stage 1 WATCHLIST stays hidden in DB)
-      // Prefer 3-profile `smc_watchlist` (with engine V1_Pivot / V2_LuxAlgo) and also include `ob_watchlist` if any.
+      // Stage 1 (WATCHLIST) & Stage 2 (PREPARE_FOR_ENTRY) SMC OB zones for manual monitoring
       let prepData: ObWatchlistRow[] = [];
       if (market === "crypto") {
         const seenZones = new Set<string>();
@@ -106,9 +106,9 @@ export default function HomePage() {
           const smc3Resp = await supabase
             .from("smc_watchlist")
             .select("*")
-            .eq("status", "PREPARE_FOR_ENTRY")
+            .in("status", ["PREPARE_FOR_ENTRY", "WATCHLIST"])
             .order("updated_at", { ascending: false })
-            .limit(25);
+            .limit(60);
           if (!smc3Resp.error && Array.isArray(smc3Resp.data)) {
             for (const r of smc3Resp.data as ObWatchlistRow[]) {
               seenZones.add(r.zone_key);
@@ -122,9 +122,9 @@ export default function HomePage() {
           const prepResp = await supabase
             .from("ob_watchlist")
             .select("*")
-            .eq("status", "PREPARE_FOR_ENTRY")
+            .in("status", ["PREPARE_FOR_ENTRY", "WATCHLIST"])
             .order("updated_at", { ascending: false })
-            .limit(20);
+            .limit(60);
           if (!prepResp.error && Array.isArray(prepResp.data)) {
             for (const r of prepResp.data as ObWatchlistRow[]) {
               if (!seenZones.has(r.zone_key)) {
@@ -135,6 +135,12 @@ export default function HomePage() {
         } catch {
           // ignore
         }
+        prepData.sort((a, b) => {
+          const rank = (s: string) => (s === "PREPARE_FOR_ENTRY" ? 0 : 1);
+          const diff = rank(a.status) - rank(b.status);
+          if (diff !== 0) return diff;
+          return Date.parse(b.updated_at) - Date.parse(a.updated_at);
+        });
       }
 
       if (!cancelled) {
@@ -462,76 +468,161 @@ export default function HomePage() {
           </section>
         )}
 
-        {/* Stage 2 SMC OB: PREPARE_FOR_ENTRY (harga masuk zona HTF OB -> Refined LTF OB, menunggu konfirmasi) */}
-        {market === "crypto" && viewTab === "signals" && !loading && !authRequired && prepareZones.length > 0 && (
-          <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 md:p-4">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-300">
-                  PREPARE FOR ENTRY
-                </span>
-                <h2 className="text-xs font-semibold text-slate-100">
-                  SMC OB — Harga Masuk Zona ({prepareZones.length})
-                </h2>
+        {/* Stage 1 (WATCHLIST) & Stage 2 (PREPARE_FOR_ENTRY) SMC OB Monitor */}
+        {market === "crypto" && viewTab === "signals" && !loading && !authRequired && prepareZones.length > 0 && (() => {
+          const prepareCount = prepareZones.filter((z) => z.status === "PREPARE_FOR_ENTRY").length;
+          const watchCount = prepareZones.filter((z) => z.status === "WATCHLIST").length;
+          const visibleZones =
+            obMonitorFilter === "all"
+              ? prepareZones
+              : prepareZones.filter((z) => z.status === obMonitorFilter);
+
+          const buildObChartHref = (z: ObWatchlistRow): string => {
+            const defaultTf =
+              z.status === "PREPARE_FOR_ENTRY"
+                ? z.tf_pair === "D1_H1"
+                  ? "1h"
+                  : z.tf_pair === "H1_M5"
+                  ? "5m"
+                  : "15m"
+                : z.tf_pair === "D1_H1"
+                ? "1d"
+                : z.tf_pair === "H1_M5"
+                ? "1h"
+                : "4h";
+            const qs = new URLSearchParams({
+              market: "crypto",
+              tf: defaultTf,
+              obLow: String(z.htf_ob_low),
+              obHigh: String(z.htf_ob_high),
+              obDir: z.direction,
+              obStatus: z.status,
+              obTf: z.tf_pair,
+              obEngine: z.engine ?? "SMC_OB",
+            });
+            if (z.refined_ob_low != null && z.refined_ob_high != null) {
+              qs.set("refLow", String(z.refined_ob_low));
+              qs.set("refHigh", String(z.refined_ob_high));
+              if (z.refined_source) qs.set("refSrc", z.refined_source);
+            }
+            return `/chart/${encodeURIComponent(z.symbol)}?${qs.toString()}`;
+          };
+
+          return (
+            <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 md:p-4">
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-300">
+                    RADAR SMC OB
+                  </span>
+                  <h2 className="text-xs font-semibold text-slate-100">
+                    Siap-Siap Entry ({prepareCount}) • Dalam Pemantauan ({watchCount})
+                  </h2>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {(
+                    [
+                      { id: "all", label: `Semua (${prepareZones.length})` },
+                      { id: "PREPARE_FOR_ENTRY", label: `Siap-Siap (${prepareCount})` },
+                      { id: "WATCHLIST", label: `Pemantauan (${watchCount})` },
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => setObMonitorFilter(chip.id)}
+                      className={`min-h-[36px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition md:min-h-0 ${
+                        obMonitorFilter === chip.id
+                          ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
+                          : "border-slate-700 bg-slate-900/80 text-slate-300 hover:bg-slate-800"
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <span className="text-[11px] text-slate-400">
-                Menunggu konfirmasi LTF otomatis (bisa pantau manual)
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {prepareZones.map((z) => (
-                <div
-                  key={z.zone_key}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#121826] p-2.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-bold text-slate-100">{z.symbol.replace(/USDT$/, "")}</span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                          z.direction === "BULLISH"
-                            ? "bg-emerald-500/20 text-emerald-300"
-                            : "bg-rose-500/20 text-rose-300"
+
+              {visibleZones.length === 0 ? (
+                <div className="rounded-lg border border-slate-800 bg-[#121826] p-3 text-center text-xs text-slate-400">
+                  Tidak ada zona pada status ini.
+                </div>
+              ) : (
+                <div className="grid max-h-[360px] grid-cols-1 gap-2 overflow-y-auto pr-0.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {visibleZones.map((z) => {
+                    const isPrepare = z.status === "PREPARE_FOR_ENTRY";
+                    return (
+                      <div
+                        key={z.zone_key}
+                        className={`flex items-center justify-between gap-2 rounded-lg border bg-[#121826] p-2.5 text-xs ${
+                          isPrepare ? "border-amber-500/40" : "border-slate-800"
                         }`}
                       >
-                        {z.direction === "BULLISH" ? "BUY OB" : "SELL OB"}
-                      </span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                        {z.tf_pair.replace("_", "→")}
-                      </span>
-                      {z.engine && (
-                        <span
-                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                            z.engine === "V2_LuxAlgo"
-                              ? "border-violet-500/40 bg-violet-500/15 text-violet-300"
-                              : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                          }`}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-slate-100">{z.symbol.replace(/USDT$/, "")}</span>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                isPrepare
+                                  ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
+                                  : "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                              }`}
+                            >
+                              {isPrepare ? "SIAP-SIAP ENTRY" : "DALAM PEMANTAUAN"}
+                            </span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                z.direction === "BULLISH"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-rose-500/20 text-rose-300"
+                              }`}
+                            >
+                              {z.direction === "BULLISH" ? "BUY OB" : "SELL OB"}
+                            </span>
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                              {z.tf_pair.replace("_", "→")}
+                            </span>
+                            {z.engine && (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                  z.engine === "V2_LuxAlgo"
+                                    ? "border-violet-500/40 bg-violet-500/15 text-violet-300"
+                                    : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                }`}
+                              >
+                                {z.engine}
+                              </span>
+                            )}
+                            {z.ema21_flag === "CAUTION" && (
+                              <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                EMA21 CAUTION
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] text-slate-300">
+                            HTF OB: <span className="text-sky-300">{z.htf_ob_low} – {z.htf_ob_high}</span>
+                          </div>
+                          {z.refined_ob_low != null && z.refined_ob_high != null && (
+                            <div className="font-mono text-[10px] text-amber-300">
+                              {z.refined_source === "HTF_MID_50" ? "50% HTF" : "Refined LTF"}:{" "}
+                              {z.refined_ob_low} – {z.refined_ob_high}
+                            </div>
+                          )}
+                        </div>
+                        <Link
+                          href={buildObChartHref(z)}
+                          className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-amber-500/40 hover:bg-slate-800 md:min-h-0 md:py-1.5"
                         >
-                          {z.engine}
-                        </span>
-                      )}
-                      {z.ema21_flag === "CAUTION" && (
-                        <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                          EMA21 CAUTION
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 font-mono text-[11px] text-sky-300">
-                      Zona {z.refined_source === "HTF_MID_50" ? "50% HTF" : "Refined LTF"}:{" "}
-                      {z.refined_ob_low ?? z.htf_ob_low} – {z.refined_ob_high ?? z.htf_ob_high}
-                    </div>
-                  </div>
-                  <Link
-                    href={`/chart/${encodeURIComponent(z.symbol)}?market=crypto`}
-                    className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800 md:min-h-0 md:py-1.5"
-                  >
-                    <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Chart
-                  </Link>
+                          <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Chart
+                        </Link>
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
-          </section>
-        )}
+              )}
+            </section>
+          );
+        })()}
 
         {!configured ? (
           <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 text-sm text-amber-200 md:p-5">

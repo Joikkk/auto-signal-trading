@@ -15,6 +15,15 @@ export interface TradeMarker {
 }
 
 export const TRADE_MARKER_OVERLAY = "tradeMarker";
+export const OB_ZONE_BOX_OVERLAY = "obZoneBox";
+
+export interface ObZoneOverlay {
+  low: number;
+  high: number;
+  direction: "BULLISH" | "BEARISH";
+  label: string;
+  kind: "htf" | "refined";
+}
 
 const TONE_COLORS: Record<TradeMarker["tone"], string> = {
   entry: "#38bdf8",
@@ -26,8 +35,9 @@ const TONE_COLORS: Record<TradeMarker["tone"], string> = {
 let registered = false;
 
 /**
- * Small arrow + label pinned to one candle. `extendData` = { text, color, below }:
- * below=true draws the arrow under the price pointing up (LONG entry / SHORT exit), otherwise above pointing down.
+ * Registers custom chart overlays:
+ * 1) `tradeMarker`: small arrow + label pinned to one candle.
+ * 2) `obZoneBox`: full-width shaded Order Block rectangle with right-aligned label badge.
  */
 export function ensureTradeMarkerOverlay(): void {
   if (registered) return;
@@ -77,6 +87,64 @@ export function ensureTradeMarkerOverlay(): void {
         ignoreEvent: true,
       };
       return [arrow, label];
+    },
+  });
+
+  registerOverlay({
+    name: OB_ZONE_BOX_OVERLAY,
+    totalStep: 3,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ overlay, coordinates, bounding }): OverlayFigure[] => {
+      if (coordinates.length < 2) return [];
+      const yTop = Math.min(coordinates[0].y, coordinates[1].y);
+      const yBottom = Math.max(coordinates[0].y, coordinates[1].y);
+      const height = Math.max(2, yBottom - yTop);
+      const width = Math.max(40, bounding.width);
+      const data = (overlay.extendData ?? {}) as {
+        label?: string;
+        fillColor?: string;
+        borderColor?: string;
+        badgeColor?: string;
+      };
+      const fillColor = data.fillColor ?? "rgba(16, 185, 129, 0.14)";
+      const borderColor = data.borderColor ?? "#10b981";
+      const badgeColor = data.badgeColor ?? borderColor;
+      const box: OverlayFigure = {
+        type: "rect",
+        attrs: { x: 0, y: yTop, width, height },
+        styles: {
+          style: "stroke_fill",
+          color: fillColor,
+          borderColor,
+          borderSize: 1.5,
+        },
+        ignoreEvent: true,
+      };
+      const text: OverlayFigure = {
+        type: "text",
+        attrs: {
+          x: width - 8,
+          y: yTop + 4,
+          text: data.label ?? "OB ZONE",
+          align: "right",
+          baseline: "top",
+        },
+        styles: {
+          color: "#0b0f17",
+          size: 10,
+          weight: "bold",
+          backgroundColor: badgeColor,
+          borderRadius: 3,
+          paddingLeft: 5,
+          paddingRight: 5,
+          paddingTop: 2,
+          paddingBottom: 2,
+        },
+        ignoreEvent: true,
+      };
+      return [box, text];
     },
   });
 }

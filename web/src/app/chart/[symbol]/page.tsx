@@ -6,25 +6,49 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import type { KLineData } from "klinecharts";
 import { ArrowLeft, CheckCircle2, Lock, Sparkles, XCircle } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
-import { TradingChart } from "@/components/chart/TradingChart";
+import { TradingChart, type ObZoneOverlay } from "@/components/chart/TradingChart";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { analyzeCandlesOnDemand, type OnDemandAnalysis } from "@/lib/chart-analyzer";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
-import type { AssetRow, IdxFundamentalRow, Market, SignalRow } from "@/lib/types";
+import type { AssetRow, IdxFundamentalRow, Market, ObWatchlistRow, SignalRow } from "@/lib/types";
 
 function AssetChartContent() {
   const params = useParams<{ symbol: string }>();
   const search = useSearchParams();
   const symbol = decodeURIComponent(params?.symbol ?? "BTCUSDT");
   const market = (search.get("market") === "idx" ? "idx" : "crypto") as Market;
+  const requestedTf = search.get("tf") || undefined;
+
+  const urlObInfo = useMemo(() => {
+    const low = Number(search.get("obLow"));
+    const high = Number(search.get("obHigh"));
+    if (!Number.isFinite(low) || !Number.isFinite(high) || low <= 0 || high <= 0) return null;
+    const refLow = Number(search.get("refLow"));
+    const refHigh = Number(search.get("refHigh"));
+    const hasRef = Number.isFinite(refLow) && Number.isFinite(refHigh) && refLow > 0 && refHigh > 0;
+    return {
+      low: Math.min(low, high),
+      high: Math.max(low, high),
+      direction: (search.get("obDir") === "BEARISH" ? "BEARISH" : "BULLISH") as "BULLISH" | "BEARISH",
+      status: (search.get("obStatus") === "PREPARE_FOR_ENTRY" ? "PREPARE_FOR_ENTRY" : "WATCHLIST") as
+        | "PREPARE_FOR_ENTRY"
+        | "WATCHLIST",
+      tfPair: search.get("obTf") || "",
+      engine: search.get("obEngine") || "",
+      refinedLow: hasRef ? Math.min(refLow, refHigh) : null,
+      refinedHigh: hasRef ? Math.max(refLow, refHigh) : null,
+      refinedSource: search.get("refSrc") || null,
+    };
+  }, [search]);
 
   const [livePrice, setLivePrice] = useState<number | null>(null);
-  const [activeTf, setActiveTf] = useState<string>(market === "crypto" ? "1h" : "1d");
+  const [activeTf, setActiveTf] = useState<string>(requestedTf ?? (market === "crypto" ? "1h" : "1d"));
   const [analysis, setAnalysis] = useState<OnDemandAnalysis | null>(null);
   const [asset, setAsset] = useState<AssetRow | null>(null);
   const [fundamental, setFundamental] = useState<IdxFundamentalRow | null>(null);
   const [activeSignalId, setActiveSignalId] = useState<string | null>(null);
+  const [dbObZones, setDbObZones] = useState<ObWatchlistRow[]>([]);
   const [alreadyTaken, setAlreadyTaken] = useState(false);
   const [showTradeModal, setShowTradeModal] = useState(false);
 
@@ -74,9 +98,82 @@ function AssetChartContent() {
           setFundamental((fData as IdxFundamentalRow) ?? null);
         }
       }
+
+      // If opened without URL OB params on crypto, fetch any active WATCHLIST/PREPARE zones for this symbol
+      if (market === "crypto" && !urlObInfo) {
+        const found: ObWatchlistRow[] = [];
+        const seen = new Set<string>();
+        for (const tbl of ["smc_watchlist", "ob_watchlist"] as const) {
+          try {
+            const resp = await supabase
+              .from(tbl)
+              .select("*")
+              .eq("symbol", symbol)
+              .in("status", ["PREPARE_FOR_ENTRY", "WATCHLIST"])
+              .order("updated_at", { ascending: false })
+              .limit(3);
+            if (!resp.error && Array.isArray(resp.data)) {
+              for (const r of resp.data as ObWatchlistRow[]) {
+                if (!seen.has(r.zone_key)) {
+                  seen.add(r.zone_key);
+                  found.push(r);
+                }
+              }
+            }
+          } catch {
+            // ignore if table not created yet
+          }
+        }
+        setDbObZones(found);
+      }
     };
     void loadMeta();
-  }, [market, symbol]);
+  }, [market, symbol, urlObInfo]);
+
+  const obOverlayZones: ObZoneOverlay[] = useMemo(() => {
+    const out: ObZoneOverlay[] = [];
+    if (urlObInfo) {
+      const dirLabel = urlObInfo.direction === "BULLISH" ? "BUY" : "SELL";
+      const tag = urlObInfo.tfPair ? ` ${urlObInfo.tfPair.replace("_", "→")}` : "";
+      out.push({
+        low: urlObInfo.low,
+        high: urlObInfo.high,
+        direction: urlObInfo.direction,
+        label: `HTF OB ${dirLabel}${tag}`,
+        kind: "htf",
+      });
+      if (urlObInfo.refinedLow != null && urlObInfo.refinedHigh != null) {
+        out.push({
+          low: urlObInfo.refinedLow,
+          high: urlObInfo.refinedHigh,
+          direction: urlObInfo.direction,
+          label: urlObInfo.refinedSource === "HTF_MID_50" ? "50% HTF OB" : "REFINED LTF OB",
+          kind: "refined",
+        });
+      }
+      return out;
+    }
+    for (const z of dbObZones.slice(0, 2)) {
+      const dirLabel = z.direction === "BULLISH" ? "BUY" : "SELL";
+      out.push({
+        low: Number(z.htf_ob_low),
+        high: Number(z.htf_ob_high),
+        direction: z.direction,
+        label: `HTF OB ${dirLabel} ${z.tf_pair.replace("_", "→")}`,
+        kind: "htf",
+      });
+      if (z.refined_ob_low != null && z.refined_ob_high != null) {
+        out.push({
+          low: Number(z.refined_ob_low),
+          high: Number(z.refined_ob_high),
+          direction: z.direction,
+          label: z.refined_source === "HTF_MID_50" ? "50% HTF OB" : "REFINED LTF OB",
+          kind: "refined",
+        });
+      }
+    }
+    return out;
+  }, [urlObInfo, dbObZones]);
 
   // Build synthetic SignalRow so TakeTradeModal can lock on-demand analysis too
   const modalSignal: SignalRow | null = useMemo(() => {
@@ -188,11 +285,85 @@ function AssetChartContent() {
         )}
       </div>
 
+      {/* Monitored SMC OB Zone Banner */}
+      {(urlObInfo || dbObZones.length > 0) && (() => {
+        const info = urlObInfo ?? {
+          low: Number(dbObZones[0].htf_ob_low),
+          high: Number(dbObZones[0].htf_ob_high),
+          direction: dbObZones[0].direction,
+          status: dbObZones[0].status === "PREPARE_FOR_ENTRY" ? "PREPARE_FOR_ENTRY" : "WATCHLIST",
+          tfPair: dbObZones[0].tf_pair,
+          engine: dbObZones[0].engine ?? "SMC_OB",
+          refinedLow: dbObZones[0].refined_ob_low != null ? Number(dbObZones[0].refined_ob_low) : null,
+          refinedHigh: dbObZones[0].refined_ob_high != null ? Number(dbObZones[0].refined_ob_high) : null,
+          refinedSource: dbObZones[0].refined_source ?? null,
+        };
+        const isPrep = info.status === "PREPARE_FOR_ENTRY";
+        return (
+          <section
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+              isPrep
+                ? "border-amber-500/40 bg-amber-500/10"
+                : "border-sky-500/30 bg-sky-500/5"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`rounded border px-2 py-0.5 text-[10px] font-bold uppercase ${
+                  isPrep
+                    ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
+                    : "border-sky-500/40 bg-sky-500/15 text-sky-300"
+                }`}
+              >
+                {isPrep ? "SIAP-SIAP ENTRY" : "DALAM PEMANTAUAN"}
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                  info.direction === "BULLISH"
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-rose-500/20 text-rose-300"
+                }`}
+              >
+                {info.direction === "BULLISH" ? "BUY OB" : "SELL OB"}
+              </span>
+              {info.tfPair && (
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+                  {info.tfPair.replace("_", "→")}
+                </span>
+              )}
+              {info.engine && (
+                <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {info.engine}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+              <span className="text-slate-200">
+                Area HTF OB:{" "}
+                <strong className={info.direction === "BULLISH" ? "text-emerald-300" : "text-rose-300"}>
+                  {info.low} – {info.high}
+                </strong>
+              </span>
+              {info.refinedLow != null && info.refinedHigh != null && (
+                <span className="text-amber-300">
+                  {info.refinedSource === "HTF_MID_50" ? "50% HTF" : "Refined LTF"}:{" "}
+                  <strong>
+                    {info.refinedLow} – {info.refinedHigh}
+                  </strong>
+                </span>
+              )}
+            </div>
+          </section>
+        );
+      })()}
+
       <div className="grid gap-3 md:gap-4 lg:grid-cols-3">
         <div className="min-w-0 lg:col-span-2">
           <TradingChart
             market={market}
             symbol={symbol}
+            defaultTimeframe={requestedTf}
+            obZones={obOverlayZones}
             onLivePrice={handleLivePrice}
             onCandlesLoaded={handleCandlesLoaded}
             signalOverlay={

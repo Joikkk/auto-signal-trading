@@ -6,15 +6,17 @@ import { Trash2 } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { ChartZoneOverlay, Market } from "@/lib/types";
 import {
+  OB_ZONE_BOX_OVERLAY,
   TRADE_MARKER_OVERLAY,
   ensureTradeMarkerOverlay,
   findCandleIndex,
   markerBelow,
   markerColor,
+  type ObZoneOverlay,
   type TradeMarker,
 } from "./tradeMarkers";
 
-export type { TradeMarker } from "./tradeMarkers";
+export type { ObZoneOverlay, TradeMarker } from "./tradeMarkers";
 
 export interface SignalOverlayProps {
   entryMin: number;
@@ -80,6 +82,7 @@ export function TradingChart({
   symbol,
   defaultTimeframe,
   signalOverlay,
+  obZones,
   onLivePrice,
   onCandlesLoaded,
   tradeMarkers,
@@ -89,6 +92,8 @@ export function TradingChart({
   symbol: string;
   defaultTimeframe?: string;
   signalOverlay?: SignalOverlayProps;
+  /** Shaded Order Block zones (HTF OB / Refined LTF OB) for Watchlist & Prepare monitoring. */
+  obZones?: ObZoneOverlay[];
   onLivePrice?: (price: number) => void;
   onCandlesLoaded?: (candles: KLineData[], timeframe: string) => void;
   /** Entry / TP / exit arrows on the exact candles (Performance evaluation). */
@@ -361,6 +366,43 @@ export function TradingChart({
       chart.scrollToTimestamp(loadedRows[target].timestamp, 0);
     }
   }, [tradeMarkers, loadedRows, showMarkers]);
+
+  // 5. Shaded Order Block zones (SMC Watchlist / Prepare for Entry)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.removeOverlay({ groupId: "ob_zone_boxes" });
+    if (!obZones?.length || loadedRows.length === 0) return;
+
+    const firstTs = loadedRows[0].timestamp;
+    const lastTs = loadedRows[loadedRows.length - 1].timestamp;
+
+    for (const z of obZones) {
+      const isBull = z.direction === "BULLISH";
+      const isRefined = z.kind === "refined";
+      const fillColor = isRefined
+        ? "rgba(245, 158, 11, 0.22)"
+        : isBull
+        ? "rgba(16, 185, 129, 0.16)"
+        : "rgba(244, 63, 94, 0.16)";
+      const borderColor = isRefined ? "#f59e0b" : isBull ? "#10b981" : "#f43f5e";
+      chart.createOverlay({
+        name: OB_ZONE_BOX_OVERLAY,
+        groupId: "ob_zone_boxes",
+        lock: true,
+        points: [
+          { timestamp: firstTs, value: z.high },
+          { timestamp: lastTs, value: z.low },
+        ],
+        extendData: {
+          label: `${z.label} (${formatPrice(z.low)} – ${formatPrice(z.high)})`,
+          fillColor,
+          borderColor,
+          badgeColor: borderColor,
+        },
+      });
+    }
+  }, [obZones, loadedRows]);
 
   const toggleIndicator = (name: string) => {
     const chart = chartRef.current;
