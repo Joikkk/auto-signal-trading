@@ -289,6 +289,26 @@ smc_ob:
   live_tp_mode: "TP_RR_2"                  # TP_RR_2 | TP_RR_3 | TP_RR_5 | TP_FIBO_786
   live_publish_signals: true               # Stage 3 SIGNAL_ENTRY publish (requires migration 20261223000001_smc_ob.sql)
 
+# 3-Profile SMC Track B Live Monitor & Forward-Test (Paper Trading — V3 Backtest Winners)
+# Runs in parallel alongside all existing active strategies without altering their ON/OFF status.
+# Profiles: PIVOT_50_BEP (V1_Pivot, SL 0.5x ATR, BEP ON), LUX_100_OFF (V2_LuxAlgo, SL 1.0x ATR, BEP OFF),
+#           LUX_50_BEP (V2_LuxAlgo, SL 0.5x ATR, BEP ON). All Track B CHoCH+OB Limit, TP 1:5, EMA21 NORMAL only.
+smc_3profile:
+  enabled: true
+  tf_pairs: ["D1_H1", "H4_M15"]            # ONLY D1_H1 and H4_M15 (never H1_M5 or M15_M1)
+  profiles: ["PIVOT_50_BEP", "LUX_100_OFF", "LUX_50_BEP"]
+  htf_pivot_n: 5
+  ltf_pivot_n: 3
+  luxalgo_swing_length: 50                 # locked at 50 per V3 brief
+  luxalgo_internal_length: 5
+  max_ob_lookback_bars: 15
+  min_htf_ema_bars: 200
+  max_entries_per_htf_ob: 2
+  limit_ttl_bars: 15                       # CANCELED (NO_FILL) after 15 LTF bars
+  touch_memory_bars: 24
+  display_score: 85.0
+  live_publish_signals: true               # requires migration 20261223000002_smc_3profile.sql
+
 # ---------------------------------------------------------------------------
 # S/R Reaction engine (RESEARCH ONLY — not used by the live runner yet).
 # Direction on the BIAS TF, zones (S/R, FVG, Order Block, Fib, breakout flips) on the LOCATION TF,

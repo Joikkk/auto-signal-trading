@@ -74,6 +74,19 @@ class LocalDataCache:
                 );
                 CREATE INDEX IF NOT EXISTS idx_ob_wl_sym_tf
                     ON ob_watchlist (symbol, tf_pair);
+
+                CREATE TABLE IF NOT EXISTS smc_watchlist (
+                    zone_key TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    tf_pair TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_smc_wl_sym_tf_eng
+                    ON smc_watchlist (symbol, tf_pair, engine);
                 """
             )
 
@@ -133,6 +146,73 @@ class LocalDataCache:
             return 0
         with self._connect() as conn:
             conn.executemany("DELETE FROM ob_watchlist WHERE zone_key = ?", [(k,) for k in zone_keys])
+        return len(zone_keys)
+
+    def upsert_smc_watchlist(self, zone_key: str, payload: dict[str, Any]) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO smc_watchlist (zone_key, symbol, tf_pair, engine, direction, status, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(zone_key) DO UPDATE SET
+                    status = excluded.status,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    zone_key,
+                    str(payload["symbol"]),
+                    str(payload["tf_pair"]),
+                    str(payload.get("engine", "V1_Pivot")),
+                    str(payload["direction"]),
+                    str(payload.get("status", "WATCHLIST")),
+                    json.dumps(payload),
+                    now_iso,
+                ),
+            )
+
+    def list_smc_watchlist(
+        self,
+        *,
+        symbol: str | None = None,
+        tf_pair: str | None = None,
+        engine: str | None = None,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        args: list[Any] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            args.append(symbol)
+        if tf_pair:
+            clauses.append("tf_pair = ?")
+            args.append(tf_pair)
+        if engine:
+            clauses.append("engine = ?")
+            args.append(engine)
+        if status:
+            clauses.append("status = ?")
+            args.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM smc_watchlist {where} ORDER BY updated_at DESC",
+                tuple(args),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for (raw,) in rows:
+            try:
+                out.append(json.loads(raw))
+            except Exception:
+                continue
+        return out
+
+    def delete_smc_watchlist(self, zone_keys: list[str]) -> int:
+        if not zone_keys:
+            return 0
+        with self._connect() as conn:
+            conn.executemany("DELETE FROM smc_watchlist WHERE zone_key = ?", [(k,) for k in zone_keys])
         return len(zone_keys)
 
     def get_state(self, key: str, default: Any = None) -> Any:

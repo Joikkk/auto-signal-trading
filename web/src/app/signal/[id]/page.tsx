@@ -10,6 +10,7 @@ import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
+import { formatSmcTtlCountdown, getSourceModeBadge } from "@/lib/smc-profiles";
 import type { IdxFundamentalRow, ScoreCalibrationRow, SignalRow } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
@@ -127,6 +128,8 @@ export default function SignalDetailPage() {
   });
   const calBucket = findCalibrationBucket(calibrationRows, signal);
   const isLimitWatch = isWatchZoneLimit(signal);
+  const sourceBadge = getSourceModeBadge(signal.strategy_version, signal.strategy_type);
+  const smcMeta = signal.rule_breakdown?.smc_profile;
 
   return (
     <div className="min-h-dvh">
@@ -146,7 +149,20 @@ export default function SignalDetailPage() {
                   {signal.assets?.display_name ?? signal.assets?.symbol} —{" "}
                   <span className="capitalize">{signal.strategy_type}</span> ({signal.timeframe})
                 </h1>
-                {isLimitWatch && (
+                <span className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${sourceBadge.className}`}>
+                  {sourceBadge.label}
+                </span>
+                {smcMeta && (
+                  <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                    TTL: {formatSmcTtlCountdown(signal.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars)}
+                  </span>
+                )}
+                {smcMeta && (
+                  <span className={`rounded border px-2 py-0.5 font-mono text-[10px] ${smcMeta.bep_enabled ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-300" : "border-slate-700 bg-slate-900 text-slate-400"}`}>
+                    BEP +1.5R: {smcMeta.bep_enabled && smcMeta.bep_trigger_price != null ? `ON @ ${smcMeta.bep_trigger_price}` : "OFF"}
+                  </span>
+                )}
+                {isLimitWatch && !smcMeta && (
                   <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-300">
                     Tunggu di limit order
                   </span>

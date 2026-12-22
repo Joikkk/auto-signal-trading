@@ -52,6 +52,12 @@ from engine.strategies.smc_ob import (
     stage1_update_htf_watchlist,
     stage2_and_3_evaluate_zone_live,
 )
+from engine.strategies.smc_profiles_live import (
+    LIVE_SMC_TF_PAIRS,
+    SmcWatchlistItem,
+    stage1_scan_htf_both_engines,
+    stage2_and_3_evaluate_live_item,
+)
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
 
@@ -100,11 +106,15 @@ async def _publish_drafts(
             continue
         candle_dt = datetime.fromtimestamp(draft.candle_ts_ms / 1000.0, tz=timezone.utc)
         delay_sec = max(0, int((now - candle_dt).total_seconds()))
+        eff_strat_cfg = strat_cfg
+        smc_prof_meta = (getattr(draft, "rule_breakdown", None) or {}).get("smc_profile")
+        if isinstance(smc_prof_meta, dict) and smc_prof_meta.get("limit_ttl_minutes"):
+            eff_strat_cfg = {**strat_cfg, "ttl_minutes_crypto": int(smc_prof_meta["limit_ttl_minutes"])}
         expires_at, max_hold = compute_signal_deadlines(
             market=draft.market,
             strategy_type=draft.strategy_type,
             created_at=now,
-            strategy_cfg=strat_cfg,
+            strategy_cfg=eff_strat_cfg,
             holiday_dates=holiday_dates,
         )
         sig_id = repo.insert_signal_with_perf(
@@ -333,6 +343,13 @@ async def run_crypto_cycle(
         if smc_on
         else ()
     )
+    smc3_cfg = params.get("smc_3profile") or {}
+    smc3_on = bool(smc3_cfg.get("enabled", False))
+    smc3_tf_pairs: tuple[str, ...] = (
+        tuple(str(p) for p in smc3_cfg.get("tf_pairs", list(LIVE_SMC_TF_PAIRS)) if str(p) in LIVE_SMC_TF_PAIRS)
+        if smc3_on
+        else ()
+    )
     # Trend 4h & SMC OB HTFs need >=220 bars for EMA 200 / 60-bar channel; v1.1 keeps its usual window.
     extra_lim: dict[str, int] = {}
     if "trend_4h" in trend_strats:
@@ -342,12 +359,21 @@ async def run_crypto_cycle(
             htf_name = SMC_TF_PAIRS[tp][0]
             if htf_name in {"1h", "4h"}:
                 extra_lim[htf_name] = max(extra_lim.get(htf_name, 0), 240)
+    if smc3_on:
+        for tp in smc3_tf_pairs:
+            htf_name, ltf_name = SMC_TF_PAIRS[tp]
+            needed_tfs.update((htf_name, ltf_name))
+            if htf_name == "4h":
+                extra_lim["4h"] = max(extra_lim.get("4h", 0), 240)
     shadow_labels = shadow_version_labels(params) if pipeline_mode == "v1_1" else []
     trend_pairs: list[tuple[str, Any, float]] = []
     legacy_pairs: list[tuple[str, Any]] = []
     smc_ob_pairs: list[tuple[str, Any]] = []
     smc_sync_upserts: list[dict[str, Any]] = []
     smc_sync_deletes: list[str] = []
+    smc3_pairs: list[tuple[str, Any]] = []
+    smc3_sync_upserts: list[dict[str, Any]] = []
+    smc3_sync_deletes: list[str] = []
     # Intraday v1.0 only on the N most liquid pairs (24h quote volume) to avoid thin, manipulated coins
     legacy_top_n = legacy_cfg.get("top_n_liquid")
     ranked = sorted(candidates, key=lambda a: float(a.avg_daily_value or 0.0), reverse=True)
@@ -476,6 +502,94 @@ async def run_crypto_cycle(
                             smc_ob_pairs.append((asset_id, smc_draft))
             except Exception as exc:
                 logger.warning("SMC OB scan failed %s: %r", asset.symbol, exc)
+
+        # 3-Profile SMC Track B Live Monitor (PIVOT_50_BEP, LUX_100_OFF, LUX_50_BEP)
+        # Reuses already-fetched 1d/4h/1h/15m DataFrames (0 extra API calls); D1_H1 & H4_M15 only; EMA21 NORMAL only.
+        if smc3_on and smc3_tf_pairs:
+            try:
+                cur_px = float(asset.last_price) if asset.last_price is not None else None
+                for tp in smc3_tf_pairs:
+                    htf_tf, ltf_tf = SMC_TF_PAIRS[tp]
+                    hdf_3 = trend_dfs.get(htf_tf, tf_dfs.get(htf_tf))
+                    if hdf_3 is None or hdf_3.empty:
+                        continue
+
+                    existing_3 = cache.list_smc_watchlist(symbol=asset.symbol, tf_pair=tp)
+                    items_3 = [SmcWatchlistItem.from_storage_dict(r) for r in existing_3]
+
+                    # Stage 1: scan BOTH V1_Pivot & V2_LuxAlgo only on new HTF close (4H / 1D)
+                    htf_latest_ts3 = int(hdf_3["ts_ms"].iloc[-1])
+                    htf_key3 = f"smc3_htf_ts:{asset.symbol}:{tp}"
+                    if cache.get_state(htf_key3) != htf_latest_ts3:
+                        cache.set_state(htf_key3, htf_latest_ts3)
+                        items_3, pruned_3 = stage1_scan_htf_both_engines(
+                            symbol=asset.symbol,
+                            tf_pair=tp,
+                            htf_df=hdf_3,
+                            existing_items=items_3,
+                            cfg=smc3_cfg,
+                        )
+                        if pruned_3:
+                            cache.delete_smc_watchlist(pruned_3)
+                            smc3_sync_deletes.extend(pruned_3)
+                        for it in items_3:
+                            d3 = {**it.to_storage_dict(), "zone_key": it.zone_key}
+                            cache.upsert_smc_watchlist(it.zone_key, d3)
+                            smc3_sync_upserts.append(d3)
+
+                    if not items_3:
+                        continue
+
+                    # Stage 2: monitor ONLY watched coins; trigger LTF refinement when price enters HTF OB
+                    touched_3: list[SmcWatchlistItem] = []
+                    h3_lo = float(hdf_3["low"].iloc[-1])
+                    h3_hi = float(hdf_3["high"].iloc[-1])
+                    for it in items_3:
+                        if cur_px is not None:
+                            it.last_price = cur_px
+                        hit_live = cur_px is not None and (it.htf_ob_low <= cur_px <= it.htf_ob_high)
+                        hit_bar = price_touches_zone(h3_lo, h3_hi, it.htf_ob_low, it.htf_ob_high)
+                        if hit_live or hit_bar or it.status == "PREPARE_FOR_ENTRY":
+                            touched_3.append(it)
+
+                    if not touched_3:
+                        continue
+
+                    ldf_3 = tf_dfs.get(ltf_tf)
+                    if ldf_3 is None or ldf_3.empty:
+                        continue
+
+                    ltf_latest_ts3 = int(ldf_3["ts_ms"].iloc[-1])
+                    ltf_key3 = f"smc3_ltf_ts:{asset.symbol}:{tp}"
+                    is_new_ltf3 = cache.get_state(ltf_key3) != ltf_latest_ts3
+                    if is_new_ltf3:
+                        cache.set_state(ltf_key3, ltf_latest_ts3)
+
+                    for it in touched_3:
+                        if not is_new_ltf3 and it.status == "PREPARE_FOR_ENTRY":
+                            continue
+                        it_upd, prof_drafts = stage2_and_3_evaluate_live_item(
+                            item=it,
+                            ltf_df=ldf_3,
+                            params=params,
+                            tick_size=asset.tick_size,
+                        )
+                        if it_upd.entry_count >= int(smc3_cfg.get("max_entries_per_htf_ob", 2)):
+                            cache.delete_smc_watchlist([it_upd.zone_key])
+                            smc3_sync_deletes.append(it_upd.zone_key)
+                        else:
+                            d3 = {**it_upd.to_storage_dict(), "zone_key": it_upd.zone_key}
+                            cache.upsert_smc_watchlist(it_upd.zone_key, d3)
+                            smc3_sync_upserts.append(d3)
+                        if prof_drafts and bool(smc3_cfg.get("live_publish_signals", True)):
+                            for pdraft in prof_drafts:
+                                if tier == "watchlist":
+                                    rb = dict(pdraft.rule_breakdown)
+                                    rb["liquidity_label"] = "Likuiditas Rendah"
+                                    pdraft = dataclasses.replace(pdraft, tier="watchlist", rule_breakdown=rb)
+                                smc3_pairs.append((asset_id, pdraft))
+            except Exception as exc:
+                logger.warning("SMC 3-profile scan failed %s: %r", asset.symbol, exc)
 
         # Intraday v1.0 (frozen original algorithm, own version label)
         if legacy_on and "15m" in tf_dfs and asset.symbol in legacy_universe:
@@ -730,6 +844,27 @@ async def run_crypto_cycle(
                 )
     new_signals += smc_published
 
+    # 3-Profile SMC Track B sync (WATCHLIST + PREPARE_FOR_ENTRY) & Stage 3 SIGNAL_ENTRY publish
+    # No global cross-profile dedupe: PIVOT_50_BEP, LUX_100_OFF, and LUX_50_BEP publish independently.
+    smc3_published = 0
+    if smc3_on:
+        if smc3_sync_deletes:
+            repo.delete_smc_watchlist_keys(list(dict.fromkeys(smc3_sync_deletes)))
+        if smc3_sync_upserts:
+            dedup_3 = {str(r["zone_key"]): r for r in smc3_sync_upserts}
+            repo.upsert_smc_watchlist(list(dedup_3.values()))
+        for aid, sd3 in smc3_pairs:
+            try:
+                smc3_published += await _publish_drafts(repo=repo, asset_id=aid, drafts=[sd3], params=params)
+            except Exception as exc:
+                logger.warning(
+                    "SMC 3-profile insert failed %s [%s] (%r) — jalankan migration 20261223000002_smc_3profile.sql di Supabase",
+                    sd3.symbol,
+                    sd3.strategy_version,
+                    exc,
+                )
+    new_signals += smc3_published
+
     # Shadow versions AFTER the main version (so the main signal always wins the per-candle slot),
     # each with its own correlation cap count; no Telegram / Inbox.
     shadow_published = 0
@@ -773,7 +908,7 @@ async def run_crypto_cycle(
 
     cache.set_state("last_crypto_skipped_cap", len(skipped_drafts))
     logger.info(
-        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (intraday v1.0 %d, trend %d of %d candidates, smc_ob %d, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
+        "Crypto FULL scan (%s) analyzed %d pairs, published %d signals (intraday v1.0 %d, trend %d of %d candidates, smc_ob %d, smc_3profile %d, shadow %d), skipped_cap=%d (BTC 4h=%s, 1d=%s, F&G=%s)",
         pipeline_mode,
         len(candidates),
         new_signals,
@@ -781,6 +916,7 @@ async def run_crypto_cycle(
         trend_published,
         len(trend_pairs),
         smc_published,
+        smc3_published,
         shadow_published,
         len(skipped_drafts),
         btc_regime_4h,

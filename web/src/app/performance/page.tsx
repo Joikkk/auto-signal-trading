@@ -17,6 +17,7 @@ import {
 import { TopBar } from "@/components/TopBar";
 import { TradingChart, type TradeMarker } from "@/components/chart/TradingChart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
+import { getSourceModeBadge, isSmc3ProfileVersion, SMC_3PROFILE_IDS } from "@/lib/smc-profiles";
 import type { ChartZoneOverlay, Market } from "@/lib/types";
 
 interface PerfJoinRow {
@@ -82,7 +83,7 @@ interface BaselineRow {
   expectancy_r: number | null;
 }
 
-const RESOLVED_OUTCOMES = new Set(["SL", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT", "TRAIL"]);
+const RESOLVED_OUTCOMES = new Set(["SL", "BEP", "TP1_BE", "TP2_BE", "TP3", "TIMEOUT", "TRAIL"]);
 const PAGE_SIZE = 25;
 const FETCH_CHUNK = 500;
 
@@ -99,6 +100,7 @@ function classifyStatus(row: PerfJoinRow): StatusCategory {
 
 function isTp1First(row: PerfJoinRow): boolean {
   return (
+    row.outcome === "BEP" ||
     row.outcome === "TP1_BE" ||
     row.outcome === "TP2_BE" ||
     row.outcome === "TP3" ||
@@ -133,6 +135,7 @@ function outcomeBadgeClass(outcome: string, statusCat: StatusCategory): string {
     return "border-sky-500/40 bg-sky-500/15 text-sky-300";
   }
   if (outcome === "TP3") return "border-emerald-500/40 bg-emerald-500/20 text-emerald-300";
+  if (outcome === "BEP") return "border-cyan-500/40 bg-cyan-500/15 text-cyan-300";
   if (outcome === "TP1_BE" || outcome === "TP2_BE") {
     return "border-amber-500/40 bg-amber-500/15 text-amber-300";
   }
@@ -159,7 +162,16 @@ function buildTradeMarkers(row: PerfJoinRow): TradeMarker[] {
     { timeMs: fillMs, price: fill, kind: "entry", label: dir === "LONG" ? "▲ ENTRY" : "▼ ENTRY", direction: dir, tone: "entry" },
   ];
   const tp1Ms = parseMs(row.tp1_hit_at);
-  if (tp1Ms !== null) markers.push({ timeMs: tp1Ms, price: Number(sig.tp1), kind: "tp", label: "TP1", direction: dir, tone: "win" });
+  if (tp1Ms !== null) {
+    markers.push({
+      timeMs: tp1Ms,
+      price: Number(sig.tp1),
+      kind: "tp",
+      label: isSmc3ProfileVersion(sig.strategy_version) ? "BEP +1.5R" : "TP1",
+      direction: dir,
+      tone: "win",
+    });
+  }
   const tp2Ms = parseMs(row.tp2_hit_at);
   if (tp2Ms !== null) markers.push({ timeMs: tp2Ms, price: Number(sig.tp2), kind: "tp", label: "TP2", direction: dir, tone: "win" });
 
@@ -173,13 +185,17 @@ function buildTradeMarkers(row: PerfJoinRow): TradeMarker[] {
         price = row.exit_price != null ? Number(row.exit_price) : Number(sig.stop_loss);
         label = "EXIT SL";
         tone = "loss";
+      } else if (row.outcome === "BEP") {
+        price = row.exit_price != null ? Number(row.exit_price) : row.trail_stop != null ? Number(row.trail_stop) : fill;
+        label = "EXIT BEP";
+        tone = "neutral";
       } else if (row.outcome === "TRAIL") {
         price = row.exit_price != null ? Number(row.exit_price) : null;
         label = "EXIT TRAIL";
         tone = (row.realized_r ?? 0) >= 0 ? "win" : "loss";
       } else if (row.outcome === "TP3") {
         price = Number(sig.tp3);
-        label = "EXIT TP3";
+        label = isSmc3ProfileVersion(sig.strategy_version) ? "EXIT TP 5R" : "EXIT TP3";
         tone = "win";
       } else if (row.outcome === "TP1_BE" || row.outcome === "TP2_BE") {
         price = fill;
@@ -201,18 +217,43 @@ function exitSummaryText(row: PerfJoinRow): string {
   if (!sig) return row.outcome;
   const cat = classifyStatus(row);
   const isTrend = sig.strategy_type.startsWith("trend_");
-  if (cat === "TERKUNCI") return `Terkunci TP1 (${sig.tp1}) • SL di BEP`;
+  const isSmc3 = isSmc3ProfileVersion(sig.strategy_version);
+  if (cat === "TERKUNCI") {
+    return isSmc3
+      ? `BEP_ACTIVE (+1.5R) • SL di ${row.trail_stop ?? sig.entry_min}`
+      : `Terkunci TP1 (${sig.tp1}) • SL di BEP`;
+  }
   if (cat === "BERJALAN" && isTrend) {
     return `Berjalan (Fill ${row.fill_price ?? "—"}) • Trailing SL ${row.trail_stop ?? sig.stop_loss}`;
   }
   if (cat === "BERJALAN") return `Berjalan (Fill ${row.fill_price ?? "—"})`;
+  if (row.outcome === "BEP") return `Kena BEP +1.5R (${row.exit_price ?? row.trail_stop ?? "—"} • 0.00R)`;
   if (row.outcome === "TRAIL") return `Keluar trailing stop (${row.exit_price ?? "—"})`;
   if (row.outcome === "SL") return `Kena SL (${sig.stop_loss})`;
   if (row.outcome === "TP1_BE") return `Hit TP1 (${sig.tp1}) → BEP (${row.fill_price ?? sig.entry_max})`;
   if (row.outcome === "TP2_BE") return `Hit TP1 & TP2 (${sig.tp2}) → BEP (${row.fill_price ?? sig.entry_max})`;
-  if (row.outcome === "TP3") return `Full Target TP3 (${sig.tp3})`;
+  if (row.outcome === "TP3") return isSmc3 ? `Full Target TP 5R (${sig.tp3})` : `Full Target TP3 (${sig.tp3})`;
   if (row.outcome === "TIMEOUT") return "Tutup Timeout";
   return row.outcome;
+}
+
+function computeMaxDrawdownPct(resolvedRows: PerfJoinRow[]): number {
+  const ordered = [...resolvedRows].sort((a, b) => {
+    const ta = parseMs(a.exit_at ?? a.resolved_at ?? a.updated_at) ?? 0;
+    const tb = parseMs(b.exit_at ?? b.resolved_at ?? b.updated_at) ?? 0;
+    return ta - tb;
+  });
+  let eq = 100.0;
+  let peak = 100.0;
+  let maxDd = 0.0;
+  for (const r of ordered) {
+    const rr = Number(r.realized_r ?? 0);
+    eq *= 1 + rr * 0.01;
+    if (eq > peak) peak = eq;
+    const dd = peak > 0 ? ((peak - eq) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+  }
+  return maxDd;
 }
 
 export default function PerformancePage() {
@@ -227,6 +268,7 @@ export default function PerformancePage() {
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const [rows, setRows] = useState<PerfJoinRow[]>([]);
+  const [smc3Rows, setSmc3Rows] = useState<PerfJoinRow[]>([]);
   const [baselines, setBaselines] = useState<BaselineRow[]>([]);
   const [page, setPage] = useState(1);
   const [selectedRow, setSelectedRow] = useState<PerfJoinRow | null>(null);
@@ -242,7 +284,7 @@ export default function PerformancePage() {
   }, [selectedRow]);
   const [loading, setLoading] = useState(true);
 
-  // Discover available strategy_versions & default to latest
+  // Discover available strategy_versions & load isolated 3-profile SMC paper-trade rows
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) return;
@@ -265,9 +307,30 @@ export default function PerformancePage() {
         if (!ver || seen.includes(ver)) break;
         seen.push(ver);
       }
+      // Ensure the 3 SMC live profiles always appear in the selector
+      for (const pid of SMC_3PROFILE_IDS) {
+        if (!seen.includes(pid)) seen.push(pid);
+      }
       setVersions(seen);
       if (seen.length > 0) {
         setVersionFilter(seen[0]);
+      }
+
+      // Isolated fetch for the 3-Profile SMC Paper-Trade Comparison panel
+      try {
+        const { data: s3Data, error: s3Err } = await supabase
+          .from("signal_performance")
+          .select(
+            "*, signals!inner(id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price))"
+          )
+          .in("signals.strategy_version", [...SMC_3PROFILE_IDS])
+          .order("updated_at", { ascending: false })
+          .limit(1000);
+        if (!s3Err && Array.isArray(s3Data)) {
+          setSmc3Rows(s3Data as unknown as PerfJoinRow[]);
+        }
+      } catch {
+        setSmc3Rows([]);
       }
 
       // Optional M5 research_baselines table (gracefully ignored if not migrated yet)
@@ -308,7 +371,13 @@ export default function PerformancePage() {
         .order("updated_at", { ascending: false })
         .range(fromIdx, toIdx);
 
-      if (versionFilter !== "all") q = q.eq("signals.strategy_version", versionFilter);
+      if (versionFilter === "legacy_only") {
+        for (const pid of SMC_3PROFILE_IDS) {
+          q = q.neq("signals.strategy_version", pid);
+        }
+      } else if (versionFilter !== "all") {
+        q = q.eq("signals.strategy_version", versionFilter);
+      }
       if (marketFilter !== "all") q = q.eq("signals.market", marketFilter);
       if (strategyFilter !== "all") q = q.eq("signals.strategy_type", strategyFilter);
       if (directionFilter !== "all") q = q.eq("signals.direction", directionFilter);
@@ -344,6 +413,39 @@ export default function PerformancePage() {
     void fetchAllFiltered();
   }, [fetchAllFiltered]);
 
+  const smc3ProfileSummaries = useMemo(() => {
+    return SMC_3PROFILE_IDS.map((pid) => {
+      const pRows = smc3Rows.filter((r) => r.signals?.strategy_version === pid);
+      const resolved = pRows.filter((r) => classifyStatus(r) === "SELESAI" && r.realized_r != null);
+      const openCnt = pRows.filter((r) => r.outcome === "OPEN").length;
+      const pendingCnt = pRows.filter((r) => r.outcome === "PENDING").length;
+      const canceledCnt = pRows.filter((r) => r.outcome === "NO_FILL").length;
+      const bepCount = resolved.filter((r) => r.outcome === "BEP").length;
+      const wins = resolved.filter((r) => Number(r.realized_r) > 0);
+      const losses = resolved.filter((r) => Number(r.realized_r) < 0);
+      const grossWin = wins.reduce((a, r) => a + Number(r.realized_r), 0);
+      const grossLoss = Math.abs(losses.reduce((a, r) => a + Number(r.realized_r), 0));
+      const netR = resolved.reduce((a, r) => a + Number(r.realized_r), 0);
+      const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
+      const winRate = resolved.length > 0 ? (wins.length / resolved.length) * 100 : 0;
+      const maxDdPct = computeMaxDrawdownPct(resolved);
+      return {
+        profileId: pid,
+        engine: pid === "PIVOT_50_BEP" ? "V1_Pivot" : "V2_LuxAlgo",
+        slLabel: pid === "LUX_100_OFF" ? "SL 1.0x ATR • BEP OFF" : "SL 0.5x ATR • BEP +1.5R",
+        totalTrades: resolved.length,
+        openCnt,
+        pendingCnt,
+        canceledCnt,
+        bepCount,
+        winRate,
+        netR,
+        maxDdPct,
+        profitFactor: pf,
+      };
+    });
+  }, [smc3Rows]);
+
   const stats = useMemo(() => {
     const selesai = rows.filter((r) => classifyStatus(r) === "SELESAI" && r.realized_r != null);
     const terkunci = rows.filter((r) => classifyStatus(r) === "TERKUNCI");
@@ -353,12 +455,14 @@ export default function PerformancePage() {
 
     const nSelesai = selesai.length;
     const wins = selesai.filter((r) => Number(r.realized_r) > 0);
-    const losses = selesai.filter((r) => Number(r.realized_r) <= 0);
+    const losses = selesai.filter((r) => Number(r.realized_r) < 0);
+    const bepCount = selesai.filter((r) => r.outcome === "BEP" || r.outcome === "TP1_BE" || r.outcome === "TP2_BE").length;
     const grossWin = wins.reduce((acc, r) => acc + Number(r.realized_r), 0);
     const grossLoss = Math.abs(losses.reduce((acc, r) => acc + Number(r.realized_r), 0));
     const totalR = selesai.reduce((acc, r) => acc + Number(r.realized_r), 0);
     const expectancy = nSelesai > 0 ? totalR / nSelesai : 0;
     const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
+    const maxDdPct = computeMaxDrawdownPct(selesai);
 
     // TP1-first rate (TERKUNCI ikut dihitung, PLAN_V1.1.md §1 & M4)
     const tp1DenomRows = rows.filter(isTp1Denominator);
@@ -435,8 +539,10 @@ export default function PerformancePage() {
       berjalan,
       pendingCount: pending.length,
       noFillCount: noFill.length,
+      bepCount,
+      maxDdPct,
       slRows,
-      tpRows: selesai.filter((r) => ["TP1_BE", "TP2_BE", "TP3", "TRAIL"].includes(r.outcome) || isTimeoutWin(r)),
+      tpRows: selesai.filter((r) => ["BEP", "TP1_BE", "TP2_BE", "TP3", "TRAIL"].includes(r.outcome) || isTimeoutWin(r)),
       nSelesai,
       expectancy,
       tp1FirstRate,
@@ -581,6 +687,91 @@ export default function PerformancePage() {
           </div>
         </div>
 
+        {/* Isolated 3-Profile SMC Track B Paper-Trade Comparison (separate from legacy metrics) */}
+        <section className="rounded-xl border border-cyan-500/25 bg-[#121826] p-3 md:p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold text-slate-100 md:text-sm">
+                Forward-Test Terisolasi — 3 Profil SMC Track B (Paper Trading • Risk 1% / Trade)
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                Metrik dipisahkan dari strategi lama. Klik kartu profil untuk memfilter detail riwayat di bawah.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVersionFilter("legacy_only")}
+              className={`min-h-[36px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition md:min-h-0 ${
+                versionFilter === "legacy_only"
+                  ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-300"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Lihat Strategi Lama Saja
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {smc3ProfileSummaries.map((p) => {
+              const badge = getSourceModeBadge(p.profileId, "smc_ob");
+              const selected = versionFilter === p.profileId;
+              return (
+                <button
+                  key={p.profileId}
+                  type="button"
+                  onClick={() => setVersionFilter(selected ? "all" : p.profileId)}
+                  className={`rounded-xl border p-3 text-left transition ${
+                    selected
+                      ? "border-emerald-400/60 bg-slate-900/90 ring-1 ring-emerald-400/30"
+                      : "border-slate-800 bg-slate-900/50 hover:border-slate-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${badge.className}`}>
+                      {p.profileId}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400">{p.engine}</span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-slate-400">{p.slLabel} • TP 1:5</div>
+                  <div className="mt-2.5 grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+                    <div>
+                      <div className="text-[10px] text-slate-500">Trades</div>
+                      <div className="font-semibold text-slate-100">{p.totalTrades}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Win Rate</div>
+                      <div className="font-semibold text-sky-300">{p.winRate.toFixed(1)}%</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">BEP</div>
+                      <div className="font-semibold text-cyan-300">{p.bepCount}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Net R</div>
+                      <div className={`font-semibold ${p.netR >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {p.netR >= 0 ? "+" : ""}
+                        {p.netR.toFixed(2)}R
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Max DD</div>
+                      <div className="font-semibold text-amber-300">{p.maxDdPct.toFixed(1)}%</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">PF</div>
+                      <div className="font-semibold text-slate-100">
+                        {p.profitFactor >= 99 ? "∞" : p.profitFactor.toFixed(2)}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-2 border-t border-slate-800/80 pt-1.5 font-mono text-[10px] text-slate-500">
+                    Open: {p.openCnt} • Pending: {p.pendingCnt} • Canceled: {p.canceledCnt}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
         {/* Server-side Filter Bar (collapsible on mobile) */}
         <section className="rounded-xl border border-slate-800 bg-[#121826] p-2.5 md:p-3.5">
           <div className="flex items-center justify-between gap-2 md:hidden">
@@ -595,7 +786,11 @@ export default function PerformancePage() {
             </button>
             <div className="flex items-center gap-1.5 font-mono text-[11px] text-slate-400">
               <span className="rounded border border-slate-800 bg-slate-900/70 px-2 py-1">
-                {versionFilter === "all" ? "Semua Versi" : versionFilter}
+                {versionFilter === "all"
+                  ? "Semua Versi"
+                  : versionFilter === "legacy_only"
+                  ? "Strategi Lama"
+                  : versionFilter}
               </span>
               <span className="rounded border border-slate-800 bg-slate-900/70 px-2 py-1 uppercase">
                 {marketFilter}
@@ -614,10 +809,11 @@ export default function PerformancePage() {
               aria-label="Filter Versi Strategi"
               className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
             >
-              <option value="all">Versi: Semua</option>
+              <option value="all">Mode: All Active Modes</option>
+              <option value="legacy_only">Mode: Strategi Lama Saja (Terisolasi)</option>
               {versions.map((v) => (
                 <option key={v} value={v}>
-                  Versi: {v}
+                  {isSmc3ProfileVersion(v) ? `Profil SMC: ${v}` : `Versi: ${v}`}
                 </option>
               ))}
             </select>
@@ -924,6 +1120,7 @@ export default function PerformancePage() {
                       if (!s) return null;
                       const cat = classifyStatus(r);
                       const realized = r.realized_r != null ? Number(r.realized_r) : null;
+                      const sourceBadge = getSourceModeBadge(s.strategy_version, s.strategy_type);
                       return (
                         <article
                           key={r.signal_id}
@@ -944,8 +1141,11 @@ export default function PerformancePage() {
                                 >
                                   {s.direction}
                                 </span>
+                                <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sourceBadge.className}`}>
+                                  {sourceBadge.shortLabel}
+                                </span>
                                 <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${outcomeBadgeClass(r.outcome, cat)}`}>
-                                  {cat === "TERKUNCI" ? "TERKUNCI (TP1)" : r.outcome}
+                                  {cat === "TERKUNCI" ? (isSmc3ProfileVersion(s.strategy_version) ? "BEP_ACTIVE" : "TERKUNCI (TP1)") : r.outcome}
                                 </span>
                               </div>
                               <div className="mt-0.5 text-[11px] text-slate-400">
@@ -1035,10 +1235,11 @@ export default function PerformancePage() {
                           if (!s) return null;
                           const cat = classifyStatus(r);
                           const realized = r.realized_r != null ? Number(r.realized_r) : null;
+                          const sourceBadge = getSourceModeBadge(s.strategy_version, s.strategy_type);
                           return (
                             <tr key={r.signal_id} className="hover:bg-slate-800/40">
                               <td className="px-3 py-2.5">
-                                <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+                                <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-100">
                                   <span>{s.assets?.base_code ?? s.assets?.symbol ?? r.signal_id.slice(0, 6)}</span>
                                   <span
                                     className={`rounded px-1.5 py-0.5 text-[10px] ${
@@ -1048,6 +1249,9 @@ export default function PerformancePage() {
                                     }`}
                                   >
                                     {s.direction}
+                                  </span>
+                                  <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sourceBadge.className}`}>
+                                    {sourceBadge.shortLabel}
                                   </span>
                                 </div>
                                 <div className="text-[11px] text-slate-400 capitalize">

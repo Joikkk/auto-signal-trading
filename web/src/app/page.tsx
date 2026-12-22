@@ -8,6 +8,12 @@ import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase";
+import {
+  formatSmcTtlCountdown,
+  getSourceModeBadge,
+  isSmc3ProfileVersion,
+  SMC_3PROFILE_IDS,
+} from "@/lib/smc-profiles";
 import type { AssetRow, Market, ObWatchlistRow, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
@@ -15,6 +21,7 @@ export default function HomePage() {
   const [market, setMarket] = useState<Market>("crypto");
   const [viewTab, setViewTab] = useState<"signals" | "watchlist" | "universe">("signals");
   const [scoreMode, setScoreMode] = useState<ScoreMode>("combined");
+  const [modeFilter, setModeFilter] = useState<string>("all");
   const [strategyFilter, setStrategyFilter] = useState<"all" | StrategyType>("all");
   const [directionFilter, setDirectionFilter] = useState<"ALL" | "LONG">("ALL");
   const [syariahOnly, setSyariahOnly] = useState(false);
@@ -65,7 +72,7 @@ export default function HomePage() {
           .eq("market", market)
           .is("rule_breakdown->>shadow", null)
           .order("created_at", { ascending: false })
-          .limit(200),
+          .limit(300),
         supabase
           .from("assets")
           .select("id, market, symbol, base_code, display_name, sector, tick_size, is_liquid, is_syariah, is_fca, last_price, price_change_24h_pct, avg_daily_value")
@@ -90,21 +97,43 @@ export default function HomePage() {
         calData = [];
       }
 
-      // Stage 2 SMC OB: ONLY fetch PREPARE_FOR_ENTRY rows (Stage 1 WATCHLIST stays hidden in DB)
+      // Stage 2 SMC: ONLY fetch PREPARE_FOR_ENTRY rows (Stage 1 WATCHLIST stays hidden in DB)
+      // Prefer 3-profile `smc_watchlist` (with engine V1_Pivot / V2_LuxAlgo) and also include `ob_watchlist` if any.
       let prepData: ObWatchlistRow[] = [];
       if (market === "crypto") {
+        const seenZones = new Set<string>();
+        try {
+          const smc3Resp = await supabase
+            .from("smc_watchlist")
+            .select("*")
+            .eq("status", "PREPARE_FOR_ENTRY")
+            .order("updated_at", { ascending: false })
+            .limit(25);
+          if (!smc3Resp.error && Array.isArray(smc3Resp.data)) {
+            for (const r of smc3Resp.data as ObWatchlistRow[]) {
+              seenZones.add(r.zone_key);
+              prepData.push(r);
+            }
+          }
+        } catch {
+          // migration not applied yet
+        }
         try {
           const prepResp = await supabase
             .from("ob_watchlist")
             .select("*")
             .eq("status", "PREPARE_FOR_ENTRY")
             .order("updated_at", { ascending: false })
-            .limit(25);
+            .limit(20);
           if (!prepResp.error && Array.isArray(prepResp.data)) {
-            prepData = prepResp.data as ObWatchlistRow[];
+            for (const r of prepResp.data as ObWatchlistRow[]) {
+              if (!seenZones.has(r.zone_key)) {
+                prepData.push(r);
+              }
+            }
           }
         } catch {
-          prepData = [];
+          // ignore
         }
       }
 
@@ -158,11 +187,28 @@ export default function HomePage() {
       ? Number(s.context_score)
       : Number(s.confidence_score);
 
-  // PRD v1.1 Sec 5.1 + B8: Dynamic Top 50, strictly 1 asset = 1 row (highest score in selected mode)
+  const legacyActiveVersions = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of signals) {
+      if (s.strategy_version && !isSmc3ProfileVersion(s.strategy_version)) {
+        set.add(s.strategy_version);
+      }
+    }
+    return Array.from(set).sort();
+  }, [signals]);
+
+  // Allow double signals across distinct SMC 3-profile modes + legacy (dedupe strictly per asset+profile bucket)
   const top50Signals = useMemo(() => {
     const filtered = signals.filter((s) => {
       if (!showWatchlistTier && s.tier === "watchlist") return false;
       if (scoreMode === "context" && s.context_available === false) return false;
+      if (modeFilter !== "all") {
+        if (modeFilter === "legacy") {
+          if (isSmc3ProfileVersion(s.strategy_version)) return false;
+        } else if (s.strategy_version !== modeFilter) {
+          return false;
+        }
+      }
       if (strategyFilter !== "all" && s.strategy_type !== strategyFilter) return false;
       if (market === "crypto" && directionFilter === "LONG" && s.direction !== "LONG") return false;
       if (market === "idx" && syariahOnly && !s.assets?.is_syariah) return false;
@@ -172,17 +218,19 @@ export default function HomePage() {
       return true;
     });
 
-    const bestByAsset = new Map<string, SignalRow>();
+    const bestByBucket = new Map<string, SignalRow>();
     for (const s of filtered) {
-      const existing = bestByAsset.get(s.asset_id);
+      const bucket = isSmc3ProfileVersion(s.strategy_version) ? s.strategy_version : "legacy";
+      const key = `${s.asset_id}::${bucket}`;
+      const existing = bestByBucket.get(key);
       if (!existing || scoreFor(s) > scoreFor(existing)) {
-        bestByAsset.set(s.asset_id, s);
+        bestByBucket.set(key, s);
       }
     }
-    return Array.from(bestByAsset.values())
+    return Array.from(bestByBucket.values())
       .sort((a, b) => scoreFor(b) - scoreFor(a))
       .slice(0, 50);
-  }, [signals, strategyFilter, directionFilter, syariahOnly, validityFilter, minScore, scoreMode, market, showWatchlistTier]);
+  }, [signals, modeFilter, strategyFilter, directionFilter, syariahOnly, validityFilter, minScore, scoreMode, market, showWatchlistTier]);
 
   const watchlistAssets = useMemo(
     () => assets.filter((a) => watchlistIds.has(a.id)),
@@ -199,6 +247,7 @@ export default function HomePage() {
 
   const activeFilterCount =
     (scoreMode !== "combined" ? 1 : 0) +
+    (modeFilter !== "all" ? 1 : 0) +
     (strategyFilter !== "all" ? 1 : 0) +
     (market === "crypto" && directionFilter !== "ALL" ? 1 : 0) +
     (market === "idx" && syariahOnly ? 1 : 0) +
@@ -313,6 +362,26 @@ export default function HomePage() {
                   Metode: {market === "crypto" ? "Sentimen" : "Fundamental"}
                 </option>
               </select>
+
+              {market === "crypto" && (
+                <select
+                  value={modeFilter}
+                  onChange={(e) => setModeFilter(e.target.value)}
+                  aria-label="Filter Mode / Profil"
+                  className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
+                >
+                  <option value="all">Mode: All Active Modes</option>
+                  <option value="PIVOT_50_BEP">Profil: PIVOT_50_BEP (V1 Pivot)</option>
+                  <option value="LUX_100_OFF">Profil: LUX_100_OFF (V2 LuxAlgo)</option>
+                  <option value="LUX_50_BEP">Profil: LUX_50_BEP (V2 LuxAlgo)</option>
+                  <option value="legacy">Strategi Lama (Semua)</option>
+                  {legacyActiveVersions.map((v) => (
+                    <option key={v} value={v}>
+                      Mode Lama: {v}
+                    </option>
+                  ))}
+                </select>
+              )}
 
               <select
                 value={strategyFilter}
@@ -430,6 +499,17 @@ export default function HomePage() {
                       <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                         {z.tf_pair.replace("_", "→")}
                       </span>
+                      {z.engine && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            z.engine === "V2_LuxAlgo"
+                              ? "border-violet-500/40 bg-violet-500/15 text-violet-300"
+                              : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          }`}
+                        >
+                          {z.engine}
+                        </span>
+                      )}
                       {z.ema21_flag === "CAUTION" && (
                         <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
                           EMA21 CAUTION
@@ -508,6 +588,8 @@ export default function HomePage() {
                   });
                   const calBucket = findCalibrationBucket(calibrationRows, s);
                   const isLimitWatch = isWatchZoneLimit(s);
+                  const sourceBadge = getSourceModeBadge(s.strategy_version, s.strategy_type);
+                  const smcMeta = s.rule_breakdown?.smc_profile;
                   const badgeClass =
                     live.status === "IDEAL"
                       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
@@ -557,6 +639,11 @@ export default function HomePage() {
                               >
                                 {s.direction}
                               </span>
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sourceBadge.className}`}
+                              >
+                                {sourceBadge.shortLabel}
+                              </span>
                               {activeTradeAssetIds.has(s.asset_id) && (
                                 <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
                                   Di-Trade
@@ -565,7 +652,9 @@ export default function HomePage() {
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
                               <span className="capitalize">
-                                {s.strategy_type} ({s.timeframe})
+                                {smcMeta
+                                  ? `${smcMeta.engine} • ${smcMeta.tf_pair.replace("_", "→")} Limit`
+                                  : `${s.strategy_type} (${s.timeframe})`}
                               </span>
                               {s.is_delayed_beta && (
                                 <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-300">
@@ -577,7 +666,7 @@ export default function HomePage() {
                                   Likuiditas Rendah
                                 </span>
                               )}
-                              {isLimitWatch && (
+                              {isLimitWatch && !smcMeta && (
                                 <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300">
                                   Tunggu di limit order
                                 </span>
@@ -621,6 +710,11 @@ export default function HomePage() {
                               Dekat SL
                             </span>
                           )}
+                          {smcMeta && (
+                            <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                              TTL: {formatSmcTtlCountdown(s.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars)}
+                            </span>
+                          )}
                         </div>
                         <span className="text-slate-500">
                           {formatRelativeAge(s.created_at)}
@@ -628,12 +722,12 @@ export default function HomePage() {
                         </span>
                       </div>
 
-                      {/* Entry / SL / TP1 compact grid */}
+                      {/* Entry / SL / TP compact grid */}
                       <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/70 p-2 font-mono text-[11px]">
                         <div className="min-w-0">
-                          <div className="text-[10px] text-slate-500">Entry</div>
+                          <div className="text-[10px] text-slate-500">{smcMeta ? "Limit Entry" : "Entry"}</div>
                           <div className="truncate text-sky-300">
-                            {s.entry_min}–{s.entry_max}
+                            {smcMeta ? s.entry_min : `${s.entry_min}–${s.entry_max}`}
                           </div>
                         </div>
                         <div className="min-w-0">
@@ -641,9 +735,24 @@ export default function HomePage() {
                           <div className="truncate text-rose-400">{s.stop_loss}</div>
                         </div>
                         <div className="min-w-0 text-right">
-                          <div className="text-[10px] text-slate-500">TP1 (1:{s.initial_rr})</div>
-                          <div className="truncate text-emerald-400">{s.tp1}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {smcMeta ? "TP (5R)" : `TP1 (1:${s.initial_rr})`}
+                          </div>
+                          <div className="truncate text-emerald-400">{smcMeta ? s.tp3 : s.tp1}</div>
                         </div>
+                        {smcMeta && (
+                          <div className="col-span-3 flex items-center justify-between border-t border-slate-800 pt-1.5 text-[10px] text-slate-400">
+                            <span>
+                              BEP (+1.5R):{" "}
+                              <strong className={smcMeta.bep_enabled ? "text-cyan-300" : "text-slate-500"}>
+                                {smcMeta.bep_enabled && smcMeta.bep_trigger_price != null
+                                  ? `ON @ ${smcMeta.bep_trigger_price}`
+                                  : "OFF"}
+                              </strong>
+                            </span>
+                            <span>{smcMeta.sl_mode}</span>
+                          </div>
+                        )}
                       </div>
 
                       {/* Actions */}
@@ -711,6 +820,8 @@ export default function HomePage() {
                       });
                       const calBucket = findCalibrationBucket(calibrationRows, s);
                       const isLimitWatch = isWatchZoneLimit(s);
+                      const sourceBadge = getSourceModeBadge(s.strategy_version, s.strategy_type);
+                      const smcMeta = s.rule_breakdown?.smc_profile;
                       const badgeClass =
                         live.status === "IDEAL"
                           ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
@@ -764,8 +875,17 @@ export default function HomePage() {
                             </div>
                           </td>
                           <td className="px-3 py-3">
-                            <div className="capitalize text-slate-200">
-                              {s.strategy_type} ({s.timeframe})
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sourceBadge.className}`}
+                              >
+                                {sourceBadge.label}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 capitalize text-slate-300">
+                              {smcMeta
+                                ? `${smcMeta.tf_pair.replace("_", "→")} Limit • ${smcMeta.sl_mode}`
+                                : `${s.strategy_type} (${s.timeframe})`}
                             </div>
                             {s.is_delayed_beta && (
                               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
@@ -777,7 +897,7 @@ export default function HomePage() {
                                 Likuiditas Rendah
                               </span>
                             )}
-                            {isLimitWatch && (
+                            {isLimitWatch && !smcMeta && (
                               <span className="mt-0.5 inline-block rounded border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300">
                                 Tunggu di limit order
                               </span>
@@ -790,6 +910,11 @@ export default function HomePage() {
                             </span>
                             {live.nearSlWarning && (
                               <div className="mt-0.5 text-[10px] text-amber-400">Dekat SL</div>
+                            )}
+                            {smcMeta && (
+                              <div className="mt-0.5 font-mono text-[10px] text-slate-300">
+                                TTL: {formatSmcTtlCountdown(s.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars)}
+                              </div>
                             )}
                             <div className="mt-0.5 text-[10px] text-slate-500">
                               {formatRelativeAge(s.created_at)}
@@ -816,12 +941,24 @@ export default function HomePage() {
                           </td>
                           <td className="px-3 py-3 font-mono text-[11px]">
                             <div className="text-sky-300">
-                              Entry: {s.entry_min} – {s.entry_max}
+                              {smcMeta ? `Limit: ${s.entry_min}` : `Entry: ${s.entry_min} – ${s.entry_max}`}
                             </div>
                             <div className="text-rose-400">SL: {s.stop_loss}</div>
-                            <div className="text-emerald-400">
-                              TP1: {s.tp1} (1:{s.initial_rr})
-                            </div>
+                            {smcMeta ? (
+                              <>
+                                <div className="text-emerald-400">TP (5R): {s.tp3}</div>
+                                <div className={smcMeta.bep_enabled ? "text-[10px] text-cyan-300" : "text-[10px] text-slate-500"}>
+                                  BEP +1.5R:{" "}
+                                  {smcMeta.bep_enabled && smcMeta.bep_trigger_price != null
+                                    ? smcMeta.bep_trigger_price
+                                    : "OFF"}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="text-emerald-400">
+                                TP1: {s.tp1} (1:{s.initial_rr})
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 py-3 text-right">
                             <div className="inline-flex items-center gap-1.5">

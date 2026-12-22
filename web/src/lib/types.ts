@@ -7,11 +7,12 @@ export interface ObWatchlistRow {
   zone_key: string;
   symbol: string;
   tf_pair: "D1_H1" | "H4_M15" | "H1_M5";
+  engine?: "V1_Pivot" | "V2_LuxAlgo";
   direction: "BULLISH" | "BEARISH";
   htf_ob_high: number;
   htf_ob_low: number;
   htf_bos_swing: number;
-  ema21_flag: "NORMAL" | "CAUTION";
+  ema21_flag?: "NORMAL" | "CAUTION";
   status: "WATCHLIST" | "PREPARE_FOR_ENTRY" | "SIGNAL_ENTRY";
   entry_count: number;
   refined_ob_high: number | null;
@@ -20,6 +21,27 @@ export interface ObWatchlistRow {
   last_price: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface SmcProfileMeta {
+  profile_id: "PIVOT_50_BEP" | "LUX_100_OFF" | "LUX_50_BEP";
+  engine: "V1_Pivot" | "V2_LuxAlgo";
+  tf_pair: "D1_H1" | "H4_M15";
+  track: "B";
+  order_type: "LIMIT";
+  sl_mode: "SL_50_ATR" | "SL_100_ATR";
+  tp_mode: "TP_RR_5";
+  bep_enabled: boolean;
+  bep_trigger_r: number | null;
+  bep_trigger_price: number | null;
+  bep_sl_price: number | null;
+  limit_ttl_bars: number;
+  limit_ttl_minutes: number;
+  ltf_minutes: number;
+  tp_fee_pct: number;
+  sl_fee_pct: number;
+  ema21_flag: "NORMAL";
+  refined_source?: "LTF_OB" | "HTF_MID_50";
 }
 
 export interface AssetRow {
@@ -92,6 +114,7 @@ export interface SignalRow {
       headroom_r?: number | null;
       rr_net?: number | null;
     };
+    smc_profile?: SmcProfileMeta;
     checks?: RuleCheck[];
   };
   chart_overlays: {

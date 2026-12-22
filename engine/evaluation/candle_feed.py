@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+from engine.evaluation.smc_forward import is_smc_3profile_signal, step_smc_forward_test
 from engine.evaluation.trend_forward import step_trend_forward_test
 from engine.evaluation.forward_test import step_forward_test
 from engine.notifications.dispatcher import extract_signal_outcome_event
@@ -255,6 +256,16 @@ def evaluate_perf_on_candles(
                 candle_close_ms=int(close_dt.timestamp() * 1000),
                 now=close_dt,
                 fees_cfg=fees_cfg,
+            )
+        elif is_smc_3profile_signal(signal):
+            upd = step_smc_forward_test(
+                signal,
+                working_perf,
+                candle_open=c.open,
+                candle_high=c.high,
+                candle_low=c.low,
+                candle_close=c.close,
+                now=close_dt,
             )
         else:
             upd = step_forward_test(
