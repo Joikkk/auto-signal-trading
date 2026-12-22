@@ -12,7 +12,7 @@ import {
   formatSmcTtlCountdown,
   getSourceModeBadge,
   isSmc3ProfileVersion,
-  SMC_3PROFILE_IDS,
+  isSmcV4LVersion,
 } from "@/lib/smc-profiles";
 import type { AssetRow, Market, ObWatchlistRow, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
@@ -98,42 +98,24 @@ export default function HomePage() {
         calData = [];
       }
 
-      // Stage 1 (WATCHLIST) & Stage 2 (PREPARE_FOR_ENTRY) SMC OB zones for manual monitoring
+      // Radar SMC OB (Allowlist 6 Profil: PIVOT_50_BEP, LUX_100_OFF, LUX_50_BEP, LUX_50_BEP_V4L, LUX_50_RR3_OFF_V4L, LUX_100_RR3_ON_V4L)
+      // Strictly reads `smc_watchlist` (D1_H1 & H4_M15 only). `SMCOB 0.1` (`ob_watchlist`) is excluded from Radar only,
+      // while its published signals still appear in the main signals board & history below.
       let prepData: ObWatchlistRow[] = [];
       if (market === "crypto") {
-        const seenZones = new Set<string>();
         try {
           const smc3Resp = await supabase
             .from("smc_watchlist")
             .select("*")
             .in("status", ["PREPARE_FOR_ENTRY", "WATCHLIST"])
+            .in("tf_pair", ["D1_H1", "H4_M15"])
             .order("updated_at", { ascending: false })
-            .limit(60);
+            .limit(80);
           if (!smc3Resp.error && Array.isArray(smc3Resp.data)) {
-            for (const r of smc3Resp.data as ObWatchlistRow[]) {
-              seenZones.add(r.zone_key);
-              prepData.push(r);
-            }
+            prepData = smc3Resp.data as ObWatchlistRow[];
           }
         } catch {
           // migration not applied yet
-        }
-        try {
-          const prepResp = await supabase
-            .from("ob_watchlist")
-            .select("*")
-            .in("status", ["PREPARE_FOR_ENTRY", "WATCHLIST"])
-            .order("updated_at", { ascending: false })
-            .limit(60);
-          if (!prepResp.error && Array.isArray(prepResp.data)) {
-            for (const r of prepResp.data as ObWatchlistRow[]) {
-              if (!seenZones.has(r.zone_key)) {
-                prepData.push(r);
-              }
-            }
-          }
-        } catch {
-          // ignore
         }
         prepData.sort((a, b) => {
           const rank = (s: string) => (s === "PREPARE_FOR_ENTRY" ? 0 : 1);
@@ -203,7 +185,7 @@ export default function HomePage() {
     return Array.from(set).sort();
   }, [signals]);
 
-  // Allow double signals across distinct SMC 3-profile modes + legacy (dedupe strictly per asset+profile bucket)
+  // Allow double signals across all 6 SMC profiles + legacy (and multi-layer stacking for V4L profiles)
   const top50Signals = useMemo(() => {
     const filtered = signals.filter((s) => {
       if (!showWatchlistTier && s.tier === "watchlist") return false;
@@ -226,8 +208,9 @@ export default function HomePage() {
 
     const bestByBucket = new Map<string, SignalRow>();
     for (const s of filtered) {
-      const bucket = isSmc3ProfileVersion(s.strategy_version) ? s.strategy_version : "legacy";
-      const key = `${s.asset_id}::${bucket}`;
+      const key = isSmcV4LVersion(s.strategy_version)
+        ? `${s.asset_id}::${s.strategy_version}::${s.id}`
+        : `${s.asset_id}::${isSmc3ProfileVersion(s.strategy_version) ? s.strategy_version : "legacy"}`;
       const existing = bestByBucket.get(key);
       if (!existing || scoreFor(s) > scoreFor(existing)) {
         bestByBucket.set(key, s);
@@ -377,9 +360,12 @@ export default function HomePage() {
                   className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
                 >
                   <option value="all">Mode: All Active Modes</option>
-                  <option value="PIVOT_50_BEP">Profil: PIVOT_50_BEP (V1 Pivot)</option>
-                  <option value="LUX_100_OFF">Profil: LUX_100_OFF (V2 LuxAlgo)</option>
-                  <option value="LUX_50_BEP">Profil: LUX_50_BEP (V2 LuxAlgo)</option>
+                  <option value="PIVOT_50_BEP">Profil: PIVOT_50_BEP (V1 Pivot • TTL)</option>
+                  <option value="LUX_100_OFF">Profil: LUX_100_OFF (V2 LuxAlgo • TTL)</option>
+                  <option value="LUX_50_BEP">Profil: LUX_50_BEP (V2 LuxAlgo • TTL)</option>
+                  <option value="LUX_50_BEP_V4L">Profil: LUX_50_BEP_V4L (V2 • V4L RR5)</option>
+                  <option value="LUX_50_RR3_OFF_V4L">Profil: LUX_50_RR3_OFF_V4L (V2 • V4L RR3)</option>
+                  <option value="LUX_100_RR3_ON_V4L">Profil: LUX_100_RR3_ON_V4L (V2 • V4L RR3)</option>
                   <option value="legacy">Strategi Lama (Semua)</option>
                   {legacyActiveVersions.map((v) => (
                     <option key={v} value={v}>
@@ -806,7 +792,9 @@ export default function HomePage() {
                           )}
                           {smcMeta && (
                             <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                              TTL: {formatSmcTtlCountdown(s.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars)}
+                              {smcMeta.cancel_mode === "conditional"
+                                ? "V4L: Cancel TP/OB • Multi-Layer"
+                                : `TTL: ${formatSmcTtlCountdown(s.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars ?? 15)}`}
                             </span>
                           )}
                         </div>
@@ -830,7 +818,11 @@ export default function HomePage() {
                         </div>
                         <div className="min-w-0 text-right">
                           <div className="text-[10px] text-slate-500">
-                            {smcMeta ? "TP (5R)" : `TP1 (1:${s.initial_rr})`}
+                            {smcMeta
+                              ? smcMeta.tp_mode === "TP_RR_3"
+                                ? "TP (3R)"
+                                : "TP (5R)"
+                              : `TP1 (1:${s.initial_rr})`}
                           </div>
                           <div className="truncate text-emerald-400">{smcMeta ? s.tp3 : s.tp1}</div>
                         </div>
@@ -1007,7 +999,9 @@ export default function HomePage() {
                             )}
                             {smcMeta && (
                               <div className="mt-0.5 font-mono text-[10px] text-slate-300">
-                                TTL: {formatSmcTtlCountdown(s.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars)}
+                                {smcMeta.cancel_mode === "conditional"
+                                  ? "V4L: Cancel TP/OB • Multi-Layer"
+                                  : `TTL: ${formatSmcTtlCountdown(s.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars ?? 15)}`}
                               </div>
                             )}
                             <div className="mt-0.5 text-[10px] text-slate-500">
@@ -1040,7 +1034,9 @@ export default function HomePage() {
                             <div className="text-rose-400">SL: {s.stop_loss}</div>
                             {smcMeta ? (
                               <>
-                                <div className="text-emerald-400">TP (5R): {s.tp3}</div>
+                                <div className="text-emerald-400">
+                                  {smcMeta.tp_mode === "TP_RR_3" ? "TP (3R)" : "TP (5R)"}: {s.tp3}
+                                </div>
                                 <div className={smcMeta.bep_enabled ? "text-[10px] text-cyan-300" : "text-[10px] text-slate-500"}>
                                   BEP +1.5R:{" "}
                                   {smcMeta.bep_enabled && smcMeta.bep_trigger_price != null

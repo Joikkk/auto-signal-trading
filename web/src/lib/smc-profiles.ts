@@ -1,4 +1,12 @@
-export const SMC_3PROFILE_IDS = ["PIVOT_50_BEP", "LUX_100_OFF", "LUX_50_BEP"] as const;
+export const SMC_3PROFILE_IDS = [
+  "PIVOT_50_BEP",
+  "LUX_100_OFF",
+  "LUX_50_BEP",
+  "LUX_50_BEP_V4L",
+  "LUX_50_RR3_OFF_V4L",
+  "LUX_100_RR3_ON_V4L",
+] as const;
+
 export type Smc3ProfileId = (typeof SMC_3PROFILE_IDS)[number];
 
 export interface SourceBadgeInfo {
@@ -8,10 +16,86 @@ export interface SourceBadgeInfo {
   engineLabel?: string;
   className: string;
   isSmc3Profile: boolean;
+  isV4L?: boolean;
 }
 
+export interface SmcProfileDescriptor {
+  profileId: Smc3ProfileId;
+  engine: "V1_Pivot" | "V2_LuxAlgo";
+  slLabel: string;
+  tpLabel: string;
+  cancelLabel: string;
+  isV4L: boolean;
+}
+
+export const SMC_PROFILE_DESCRIPTORS: Record<Smc3ProfileId, SmcProfileDescriptor> = {
+  PIVOT_50_BEP: {
+    profileId: "PIVOT_50_BEP",
+    engine: "V1_Pivot",
+    slLabel: "SL 0.5x ATR • BEP +1.5R",
+    tpLabel: "TP 1:5",
+    cancelLabel: "TTL 15 bar",
+    isV4L: false,
+  },
+  LUX_100_OFF: {
+    profileId: "LUX_100_OFF",
+    engine: "V2_LuxAlgo",
+    slLabel: "SL 1.0x ATR • BEP OFF",
+    tpLabel: "TP 1:5",
+    cancelLabel: "TTL 15 bar",
+    isV4L: false,
+  },
+  LUX_50_BEP: {
+    profileId: "LUX_50_BEP",
+    engine: "V2_LuxAlgo",
+    slLabel: "SL 0.5x ATR • BEP +1.5R",
+    tpLabel: "TP 1:5",
+    cancelLabel: "TTL 15 bar",
+    isV4L: false,
+  },
+  LUX_50_BEP_V4L: {
+    profileId: "LUX_50_BEP_V4L",
+    engine: "V2_LuxAlgo",
+    slLabel: "SL 0.5x ATR • BEP +1.5R",
+    tpLabel: "TP 1:5",
+    cancelLabel: "V4L Cond + Multi-Layer",
+    isV4L: true,
+  },
+  LUX_50_RR3_OFF_V4L: {
+    profileId: "LUX_50_RR3_OFF_V4L",
+    engine: "V2_LuxAlgo",
+    slLabel: "SL 0.5x ATR • BEP OFF",
+    tpLabel: "TP 1:3",
+    cancelLabel: "V4L Cond + Multi-Layer",
+    isV4L: true,
+  },
+  LUX_100_RR3_ON_V4L: {
+    profileId: "LUX_100_RR3_ON_V4L",
+    engine: "V2_LuxAlgo",
+    slLabel: "SL 1.0x ATR • BEP +1.5R",
+    tpLabel: "TP 1:3",
+    cancelLabel: "V4L Cond + Multi-Layer",
+    isV4L: true,
+  },
+};
+
 export function isSmc3ProfileVersion(version: string | null | undefined): version is Smc3ProfileId {
-  return version === "PIVOT_50_BEP" || version === "LUX_100_OFF" || version === "LUX_50_BEP";
+  return (
+    version === "PIVOT_50_BEP" ||
+    version === "LUX_100_OFF" ||
+    version === "LUX_50_BEP" ||
+    version === "LUX_50_BEP_V4L" ||
+    version === "LUX_50_RR3_OFF_V4L" ||
+    version === "LUX_100_RR3_ON_V4L"
+  );
+}
+
+export function isSmcV4LVersion(version: string | null | undefined): boolean {
+  return (
+    version === "LUX_50_BEP_V4L" ||
+    version === "LUX_50_RR3_OFF_V4L" ||
+    version === "LUX_100_RR3_ON_V4L"
+  );
 }
 
 export function getSourceModeBadge(
@@ -27,6 +111,7 @@ export function getSourceModeBadge(
       engineLabel: "V1_Pivot",
       className: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
       isSmc3Profile: true,
+      isV4L: false,
     };
   }
   if (v === "LUX_100_OFF") {
@@ -37,6 +122,7 @@ export function getSourceModeBadge(
       engineLabel: "V2_LuxAlgo",
       className: "border-violet-500/40 bg-violet-500/15 text-violet-300",
       isSmc3Profile: true,
+      isV4L: false,
     };
   }
   if (v === "LUX_50_BEP") {
@@ -47,6 +133,40 @@ export function getSourceModeBadge(
       engineLabel: "V2_LuxAlgo",
       className: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
       isSmc3Profile: true,
+      isV4L: false,
+    };
+  }
+  if (v === "LUX_50_BEP_V4L") {
+    return {
+      id: "LUX_50_BEP_V4L",
+      label: "LUX_50_BEP_V4L (V2 • V4L)",
+      shortLabel: "LUX_50_BEP_V4L",
+      engineLabel: "V2_LuxAlgo",
+      className: "border-amber-500/50 bg-amber-500/15 text-amber-300",
+      isSmc3Profile: true,
+      isV4L: true,
+    };
+  }
+  if (v === "LUX_50_RR3_OFF_V4L") {
+    return {
+      id: "LUX_50_RR3_OFF_V4L",
+      label: "LUX_50_RR3_OFF_V4L (V2 • V4L)",
+      shortLabel: "LUX_50_RR3_OFF_V4L",
+      engineLabel: "V2_LuxAlgo",
+      className: "border-fuchsia-500/45 bg-fuchsia-500/15 text-fuchsia-300",
+      isSmc3Profile: true,
+      isV4L: true,
+    };
+  }
+  if (v === "LUX_100_RR3_ON_V4L") {
+    return {
+      id: "LUX_100_RR3_ON_V4L",
+      label: "LUX_100_RR3_ON_V4L (V2 • V4L)",
+      shortLabel: "LUX_100_RR3_ON_V4L",
+      engineLabel: "V2_LuxAlgo",
+      className: "border-sky-500/50 bg-sky-500/15 text-sky-300",
+      isSmc3Profile: true,
+      isV4L: true,
     };
   }
   if (v === "trend-0.1" || (strategyType ?? "").startsWith("trend_")) {

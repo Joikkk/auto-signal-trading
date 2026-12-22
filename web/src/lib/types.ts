@@ -26,18 +26,27 @@ export interface ObWatchlistRow {
 }
 
 export interface SmcProfileMeta {
-  profile_id: "PIVOT_50_BEP" | "LUX_100_OFF" | "LUX_50_BEP";
+  profile_id:
+    | "PIVOT_50_BEP"
+    | "LUX_100_OFF"
+    | "LUX_50_BEP"
+    | "LUX_50_BEP_V4L"
+    | "LUX_50_RR3_OFF_V4L"
+    | "LUX_100_RR3_ON_V4L";
+  layer_id?: string;
   engine: "V1_Pivot" | "V2_LuxAlgo";
   tf_pair: "D1_H1" | "H4_M15";
   track: "B";
   order_type: "LIMIT";
   sl_mode: "SL_50_ATR" | "SL_100_ATR";
-  tp_mode: "TP_RR_5";
+  tp_mode: "TP_RR_3" | "TP_RR_5";
+  cancel_mode?: "ttl" | "conditional";
+  multi_layer?: boolean;
   bep_enabled: boolean;
   bep_trigger_r: number | null;
   bep_trigger_price: number | null;
   bep_sl_price: number | null;
-  limit_ttl_bars: number;
+  limit_ttl_bars: number | null;
   limit_ttl_minutes: number;
   ltf_minutes: number;
   tp_fee_pct: number;

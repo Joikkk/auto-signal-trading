@@ -95,6 +95,8 @@ async def _publish_drafts(
             continue
         strat_cfg = params["strategies"][draft.strategy_type]
         cd_min = int(strat_cfg.get("cooldown_minutes", 120))
+        smc_prof_meta = (getattr(draft, "rule_breakdown", None) or {}).get("smc_profile")
+        is_multi_layer = isinstance(smc_prof_meta, dict) and bool(smc_prof_meta.get("multi_layer", False))
         if repo.has_active_or_cooldown_signal(
             asset_id,
             draft.strategy_type,
@@ -102,12 +104,12 @@ async def _publish_drafts(
             cd_min,
             candle_ts_ms=draft.candle_ts_ms,
             strategy_version=draft.strategy_version,
+            multi_layer=is_multi_layer,
         ):
             continue
         candle_dt = datetime.fromtimestamp(draft.candle_ts_ms / 1000.0, tz=timezone.utc)
         delay_sec = max(0, int((now - candle_dt).total_seconds()))
         eff_strat_cfg = strat_cfg
-        smc_prof_meta = (getattr(draft, "rule_breakdown", None) or {}).get("smc_profile")
         if isinstance(smc_prof_meta, dict) and smc_prof_meta.get("limit_ttl_minutes"):
             eff_strat_cfg = {**strat_cfg, "ttl_minutes_crypto": int(smc_prof_meta["limit_ttl_minutes"])}
         expires_at, max_hold = compute_signal_deadlines(

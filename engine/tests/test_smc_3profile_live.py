@@ -53,7 +53,14 @@ def test_config_coexistence_and_3profile_spec() -> None:
     assert cfg3["luxalgo_swing_length"] == 50
     assert cfg3["luxalgo_internal_length"] == 5
     assert cfg3["limit_ttl_bars"] == 15
-    assert set(SMC_LIVE_PROFILES.keys()) == {"PIVOT_50_BEP", "LUX_100_OFF", "LUX_50_BEP"}
+    assert set(SMC_LIVE_PROFILES.keys()) == {
+        "PIVOT_50_BEP",
+        "LUX_100_OFF",
+        "LUX_50_BEP",
+        "LUX_50_BEP_V4L",
+        "LUX_50_RR3_OFF_V4L",
+        "LUX_100_RR3_ON_V4L",
+    }
 
 
 def test_ema21_normal_hard_filter_blocks_caution() -> None:
@@ -276,3 +283,75 @@ def test_local_cache_smc_watchlist_crud(tmp_path: Path) -> None:
     deleted = cache.delete_smc_watchlist([row["zone_key"]])
     assert deleted == 1
     assert cache.list_smc_watchlist(symbol="BTCUSDT") == []
+
+
+def test_v4l_conditional_cancel_tp_hit_and_htf_invalidation() -> None:
+    t0 = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    sig_v4l = {
+        "id": "sig-v4l-1",
+        "market": "crypto",
+        "strategy_type": "smc_ob",
+        "strategy_version": "LUX_50_RR3_OFF_V4L",
+        "direction": "LONG",
+        "entry_min": 100.0,
+        "entry_max": 100.0,
+        "stop_loss": 98.0,   # 1R = 2.0
+        "tp1": 106.0,        # 3R TP
+        "tp2": 106.0,
+        "tp3": 106.0,
+        "created_at": t0.isoformat(),
+        "expires_at": (t0 + timedelta(minutes=225)).isoformat(),
+        "rule_breakdown": {
+            "smc_profile": {
+                "profile_id": "LUX_50_RR3_OFF_V4L",
+                "tf_pair": "H4_M15",
+                "cancel_mode": "conditional",
+                "multi_layer": True,
+                "bep_enabled": False,
+                "htf_ob_low": 97.0,
+                "htf_ob_high": 102.0,
+                "tp_fee_pct": 0.04,
+                "sl_fee_pct": 0.08,
+            }
+        },
+    }
+    # 1) After 24h (well past old 15-bar TTL), untouched -> stays PENDING (None)
+    upd_wait = step_smc_forward_test(
+        sig_v4l,
+        {"outcome": "PENDING"},
+        candle_open=101.0,
+        candle_high=102.0,
+        candle_low=100.5,
+        candle_close=101.5,
+        now=t0 + timedelta(hours=24, minutes=5),
+    )
+    assert upd_wait is None
+
+    # 2) Price hits TP (106.0) before touching entry (100.0) -> NO_FILL at exit_price = 106.0
+    upd_tp_cancel = step_smc_forward_test(
+        sig_v4l,
+        {"outcome": "PENDING"},
+        candle_open=103.0,
+        candle_high=106.5,
+        candle_low=102.5,
+        candle_close=106.0,
+        now=t0 + timedelta(hours=25, minutes=5),
+    )
+    assert upd_tp_cancel is not None
+    assert upd_tp_cancel["outcome"] == "NO_FILL"
+    assert upd_tp_cancel["exit_price"] == 106.0
+
+    # 3) On 4H boundary close (04:00 UTC), body closes below htf_ob_low (97.0) -> NO_FILL
+    upd_htf_inv = step_smc_forward_test(
+        sig_v4l,
+        {"outcome": "PENDING"},
+        candle_open=101.0,
+        candle_high=101.0,
+        candle_low=96.0,
+        candle_close=96.5,
+        now=datetime(2026, 12, 20, 4, 0, tzinfo=timezone.utc),
+    )
+    assert upd_htf_inv is not None
+    assert upd_htf_inv["outcome"] == "NO_FILL"
+    assert upd_htf_inv["exit_price"] == 96.5
+

@@ -310,9 +310,11 @@ class SupabaseRepo:
         cooldown_minutes: int,
         candle_ts_ms: int | None = None,
         strategy_version: str | None = None,
+        multi_layer: bool = False,
     ) -> bool:
         """PRD v1.1 Sec 5.6 + B7: block new signal if IDEAL/LATE exists, same candle_time exists, or within cooldown.
-        With `strategy_version`, only signals of that version count (shadow versions run side by side)."""
+        With `strategy_version`, only signals of that version count (shadow/profile versions run side by side).
+        With `multi_layer=True` (V4L profiles), only identical `candle_time` is blocked so multiple distinct OB layers can stack."""
         if not self.client:
             return False
 
@@ -330,6 +332,8 @@ class SupabaseRepo:
             candle_iso = datetime.fromtimestamp(candle_ts_ms / 1000.0, tz=timezone.utc).isoformat()
             if _base().eq("candle_time", candle_iso).limit(1).execute().data:
                 return True
+        if multi_layer:
+            return False
         if _base().in_("validity_status", ["IDEAL", "LATE"]).limit(1).execute().data:
             return True
         since = (datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes)).isoformat()

@@ -154,7 +154,9 @@ export default function SignalDetailPage() {
                 </span>
                 {smcMeta && (
                   <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                    TTL: {formatSmcTtlCountdown(signal.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars)}
+                    {smcMeta.cancel_mode === "conditional"
+                      ? "V4L: Cancel TP/OB • Multi-Layer"
+                      : `TTL: ${formatSmcTtlCountdown(signal.expires_at, smcMeta.ltf_minutes, smcMeta.limit_ttl_bars ?? 15)}`}
                   </span>
                 )}
                 {smcMeta && (

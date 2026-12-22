@@ -66,19 +66,61 @@ def step_smc_forward_test(
     sl_fee_pct = float(prof.get("sl_fee_pct", 0.08))
     bep_enabled = bool(prof.get("bep_enabled", False))
     bep_trigger_r = float(prof.get("bep_trigger_r") or 1.5)
+    cancel_mode = str(prof.get("cancel_mode") or "ttl")
 
-    # Phase 1: PENDING (Limit Order waiting up to TTL 15 LTF bars = expires_at)
+    # Phase 1: PENDING
+    #   - TTL mode (3 old profiles): expires after 15 LTF bars (`expires_at`).
+    #   - Conditional mode (3 V4L profiles): NO time TTL; cancels ONLY on TP_HIT or HTF OB body close invalidation.
     if outcome == "PENDING":
-        expires_at = _parse_iso(str(signal["expires_at"]))
         touched = (candle_low <= entry_px) if is_long else (candle_high >= entry_px)
-        if not touched:
-            if now_dt >= expires_at:
+
+        if cancel_mode == "conditional":
+            # 1a) Check HTF OB body close invalidation on HTF bar close boundaries (4h / 1d)
+            tf_pair = str(prof.get("tf_pair") or "H4_M15")
+            htf_dur_ms = 86_400_000 if tf_pair == "D1_H1" else 14_400_000
+            close_ms = int(now_dt.timestamp() * 1000)
+            htf_ob_low = prof.get("htf_ob_low")
+            htf_ob_high = prof.get("htf_ob_high")
+            if close_ms % htf_dur_ms == 0 and htf_ob_low is not None and htf_ob_high is not None:
+                htf_inv = (
+                    (candle_close < float(htf_ob_low))
+                    if is_long
+                    else (candle_close > float(htf_ob_high))
+                )
+                if htf_inv:
+                    return {
+                        "outcome": "NO_FILL",
+                        "exit_price": candle_close,
+                        "exit_at": now_iso,
+                        "resolved_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+
+            # 1b) Check TP_HIT before Limit Entry fills (prevent catching late reversal)
+            tp_hit_pending = (candle_high >= tp) if is_long else (candle_low <= tp)
+            if tp_hit_pending and (
+                (not touched) or (abs(candle_open - tp) < abs(candle_open - entry_px))
+            ):
                 return {
                     "outcome": "NO_FILL",
+                    "exit_price": tp,
+                    "exit_at": now_iso,
                     "resolved_at": now_iso,
                     "updated_at": now_iso,
                 }
-            return None
+
+            if not touched:
+                return None
+        else:
+            expires_at = _parse_iso(str(signal["expires_at"]))
+            if not touched:
+                if now_dt >= expires_at:
+                    return {
+                        "outcome": "NO_FILL",
+                        "resolved_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                return None
 
         fill_px = min(candle_open, entry_px) if is_long else max(candle_open, entry_px)
         return {

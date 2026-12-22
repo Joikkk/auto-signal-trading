@@ -58,11 +58,13 @@ SMC_ENGINES: tuple[str, ...] = ("V1_Pivot", "V2_LuxAlgo")
 
 @dataclass(frozen=True)
 class SmcProfileSpec:
-    profile_id: str      # PIVOT_50_BEP | LUX_100_OFF | LUX_50_BEP
-    engine: str          # V1_Pivot | V2_LuxAlgo
-    sl_mode: str         # SL_50_ATR | SL_100_ATR
-    tp_mode: str         # TP_RR_5
-    bep_enabled: bool    # True (+1.5R -> Entry +/- 0.08%) | False
+    profile_id: str          # PIVOT_50_BEP | LUX_100_OFF | LUX_50_BEP | LUX_50_BEP_V4L | LUX_50_RR3_OFF_V4L | LUX_100_RR3_ON_V4L
+    engine: str              # V1_Pivot | V2_LuxAlgo
+    sl_mode: str             # SL_50_ATR | SL_100_ATR
+    tp_mode: str             # TP_RR_3 | TP_RR_5
+    bep_enabled: bool        # True (+1.5R -> Entry +/- 0.08%) | False
+    cancel_mode: str = "ttl" # "ttl" (15 LTF bars) | "conditional" (TP_HIT / HTF_INVALIDATED)
+    multi_layer: bool = False
     bep_trigger_r: float = 1.5
     bep_fee_pct: float = 0.08  # Track B Limit Open (0.02%) + Market SL/Slip (0.06%)
     tp_fee_pct: float = 0.04   # Track B Limit Open (0.02%) + Limit TP (0.02%)
@@ -72,12 +74,15 @@ class SmcProfileSpec:
 
 
 SMC_LIVE_PROFILES: dict[str, SmcProfileSpec] = {
+    # 3 Existing Live Profiles (TTL 15 bars)
     "PIVOT_50_BEP": SmcProfileSpec(
         profile_id="PIVOT_50_BEP",
         engine="V1_Pivot",
         sl_mode="SL_50_ATR",
         tp_mode="TP_RR_5",
         bep_enabled=True,
+        cancel_mode="ttl",
+        multi_layer=False,
     ),
     "LUX_100_OFF": SmcProfileSpec(
         profile_id="LUX_100_OFF",
@@ -85,6 +90,8 @@ SMC_LIVE_PROFILES: dict[str, SmcProfileSpec] = {
         sl_mode="SL_100_ATR",
         tp_mode="TP_RR_5",
         bep_enabled=False,
+        cancel_mode="ttl",
+        multi_layer=False,
     ),
     "LUX_50_BEP": SmcProfileSpec(
         profile_id="LUX_50_BEP",
@@ -92,6 +99,36 @@ SMC_LIVE_PROFILES: dict[str, SmcProfileSpec] = {
         sl_mode="SL_50_ATR",
         tp_mode="TP_RR_5",
         bep_enabled=True,
+        cancel_mode="ttl",
+        multi_layer=False,
+    ),
+    # 3 New V4L Profiles (Conditional Cancel TP_HIT / HTF_INVALIDATED + Multi-Layer)
+    "LUX_50_BEP_V4L": SmcProfileSpec(
+        profile_id="LUX_50_BEP_V4L",
+        engine="V2_LuxAlgo",
+        sl_mode="SL_50_ATR",
+        tp_mode="TP_RR_5",
+        bep_enabled=True,
+        cancel_mode="conditional",
+        multi_layer=True,
+    ),
+    "LUX_50_RR3_OFF_V4L": SmcProfileSpec(
+        profile_id="LUX_50_RR3_OFF_V4L",
+        engine="V2_LuxAlgo",
+        sl_mode="SL_50_ATR",
+        tp_mode="TP_RR_3",
+        bep_enabled=False,
+        cancel_mode="conditional",
+        multi_layer=True,
+    ),
+    "LUX_100_RR3_ON_V4L": SmcProfileSpec(
+        profile_id="LUX_100_RR3_ON_V4L",
+        engine="V2_LuxAlgo",
+        sl_mode="SL_100_ATR",
+        tp_mode="TP_RR_3",
+        bep_enabled=True,
+        cancel_mode="conditional",
+        multi_layer=True,
     ),
 }
 
@@ -373,51 +410,63 @@ def _build_profile_draft(
         headroom_r=round(rr, 3),
         headroom_known=True,
     )
+    tp_label = "TP 3R" if spec.tp_mode == "TP_RR_3" else "TP 5R"
+    cancel_desc = (
+        "Conditional Cancel (TP_HIT / HTF_INVALIDATED • Multi-Layer)"
+        if spec.cancel_mode == "conditional"
+        else f"TTL {spec.ttl_ltf_bars} bar {ltf_tf}"
+    )
     checks = [
         {"group": "Profile", "label": f"{spec.profile_id} ({spec.engine}) • {setup.tf_pair}", "passed": True, "weight_in_combined": 0},
         {"group": "HTF Trend", "label": f"EMA 21/50/200 Full Alignment ({setup.direction})", "passed": True, "weight_in_combined": 0},
-        {"group": "LTF Track B", "label": f"{setup.confirmation_kind} Limit @ {entry_r} (TTL {spec.ttl_ltf_bars} bar {ltf_tf})", "passed": True, "weight_in_combined": 0},
+        {"group": "LTF Track B", "label": f"{setup.confirmation_kind} Limit @ {entry_r} ({cancel_desc})", "passed": True, "weight_in_combined": 0},
         {
             "group": "Risk & BEP",
             "label": (
-                f"{spec.sl_mode} | TP 5R ({tp_5r}) | BEP +1.5R @ {bep_trigger_px} -> SL {bep_sl_px}"
+                f"{spec.sl_mode} | {tp_label} ({tp_5r}) | BEP +1.5R @ {bep_trigger_px} -> SL {bep_sl_px}"
                 if spec.bep_enabled
-                else f"{spec.sl_mode} | TP 5R ({tp_5r}) | BEP OFF"
+                else f"{spec.sl_mode} | {tp_label} ({tp_5r}) | BEP OFF"
             ),
             "passed": True,
             "weight_in_combined": 0,
         },
     ]
     ltf_minutes = {"5m": 5, "15m": 15, "1h": 60, "4h": 240}.get(ltf_tf, 15)
-    limit_ttl_minutes = spec.ttl_ltf_bars * ltf_minutes
+    # V4L conditional profiles do not expire by candle TTL (use 30d window; forward tracker handles TP_HIT/HTF_INVALIDATED)
+    limit_ttl_minutes = 43200 if spec.cancel_mode == "conditional" else (spec.ttl_ltf_bars * ltf_minutes)
+    layer_id = f"{spec.profile_id}:{setup.symbol}:{setup.tf_pair}:{setup.trigger_ts_ms}"
     rule_breakdown = {
         "strategy_version": spec.profile_id,
         "pipeline": "smc_3profile",
         "plan": {
             "entry_style": "zone_limit",
             "order_type": "LIMIT",
-            "ttl_ltf_bars": spec.ttl_ltf_bars,
+            "ttl_ltf_bars": None if spec.cancel_mode == "conditional" else spec.ttl_ltf_bars,
         },
         "smc_profile": {
             "profile_id": spec.profile_id,
+            "layer_id": layer_id,
             "engine": spec.engine,
             "tf_pair": setup.tf_pair,
             "ltf_tf": ltf_tf,
             "ltf_minutes": ltf_minutes,
             "sl_mode": spec.sl_mode,
             "tp_mode": spec.tp_mode,
+            "cancel_mode": spec.cancel_mode,
+            "multi_layer": spec.multi_layer,
             "bep_enabled": spec.bep_enabled,
             "bep_trigger_r": spec.bep_trigger_r if spec.bep_enabled else None,
             "bep_trigger_price": bep_trigger_px,
             "bep_sl_price": bep_sl_px,
             "tp_fee_pct": spec.tp_fee_pct,
             "sl_fee_pct": spec.sl_fee_pct,
-            "ttl_ltf_bars": spec.ttl_ltf_bars,
-            "limit_ttl_bars": spec.ttl_ltf_bars,
+            "ttl_ltf_bars": None if spec.cancel_mode == "conditional" else spec.ttl_ltf_bars,
+            "limit_ttl_bars": None if spec.cancel_mode == "conditional" else spec.ttl_ltf_bars,
             "limit_ttl_minutes": limit_ttl_minutes,
             "confirmation_kind": setup.confirmation_kind,
             "htf_ob_low": setup.htf_ob_low,
             "htf_ob_high": setup.htf_ob_high,
+            "htf_ob_ts_ms": setup.htf_ob_ts_ms,
             "refined_low": setup.refined_low,
             "refined_high": setup.refined_high,
             "refined_source": setup.refined_source,

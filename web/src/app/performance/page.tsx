@@ -17,7 +17,12 @@ import {
 import { TopBar } from "@/components/TopBar";
 import { TradingChart, type TradeMarker } from "@/components/chart/TradingChart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
-import { getSourceModeBadge, isSmc3ProfileVersion, SMC_3PROFILE_IDS } from "@/lib/smc-profiles";
+import {
+  getSourceModeBadge,
+  isSmc3ProfileVersion,
+  SMC_3PROFILE_IDS,
+  SMC_PROFILE_DESCRIPTORS,
+} from "@/lib/smc-profiles";
 import type { ChartZoneOverlay, Market } from "@/lib/types";
 
 interface PerfJoinRow {
@@ -415,6 +420,7 @@ export default function PerformancePage() {
 
   const smc3ProfileSummaries = useMemo(() => {
     return SMC_3PROFILE_IDS.map((pid) => {
+      const desc = SMC_PROFILE_DESCRIPTORS[pid];
       const pRows = smc3Rows.filter((r) => r.signals?.strategy_version === pid);
       const resolved = pRows.filter((r) => classifyStatus(r) === "SELESAI" && r.realized_r != null);
       const openCnt = pRows.filter((r) => r.outcome === "OPEN").length;
@@ -429,10 +435,26 @@ export default function PerformancePage() {
       const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99 : 0;
       const winRate = resolved.length > 0 ? (wins.length / resolved.length) * 100 : 0;
       const maxDdPct = computeMaxDrawdownPct(resolved);
+
+      // Compute avg/max concurrent active layers per pair
+      const activeByPair = new Map<string, number>();
+      for (const r of pRows) {
+        if (r.outcome === "PENDING" || r.outcome === "OPEN") {
+          const sym = r.signals?.assets?.symbol ?? r.signal_id;
+          activeByPair.set(sym, (activeByPair.get(sym) ?? 0) + 1);
+        }
+      }
+      const counts = Array.from(activeByPair.values());
+      const maxLayers = counts.length > 0 ? Math.max(...counts) : 0;
+      const avgLayers = counts.length > 0 ? counts.reduce((a, b) => a + b, 0) / counts.length : 0;
+
       return {
         profileId: pid,
-        engine: pid === "PIVOT_50_BEP" ? "V1_Pivot" : "V2_LuxAlgo",
-        slLabel: pid === "LUX_100_OFF" ? "SL 1.0x ATR • BEP OFF" : "SL 0.5x ATR • BEP +1.5R",
+        engine: desc.engine,
+        slLabel: desc.slLabel,
+        tpLabel: desc.tpLabel,
+        cancelLabel: desc.cancelLabel,
+        isV4L: desc.isV4L,
         totalTrades: resolved.length,
         openCnt,
         pendingCnt,
@@ -442,6 +464,8 @@ export default function PerformancePage() {
         netR,
         maxDdPct,
         profitFactor: pf,
+        avgLayers,
+        maxLayers,
       };
     });
   }, [smc3Rows]);
@@ -687,15 +711,15 @@ export default function PerformancePage() {
           </div>
         </div>
 
-        {/* Isolated 3-Profile SMC Track B Paper-Trade Comparison (separate from legacy metrics) */}
+        {/* Isolated 6-Profile SMC Track B Paper-Trade Comparison (3 TTL + 3 V4L Multi-Layer) */}
         <section className="rounded-xl border border-cyan-500/25 bg-[#121826] p-3 md:p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-semibold text-slate-100 md:text-sm">
-                Forward-Test Terisolasi — 3 Profil SMC Track B (Paper Trading • Risk 1% / Trade)
+                Forward-Test Terisolasi — 6 Profil SMC Track B (3 TTL + 3 V4L Multi-Layer • Risk 1% / Trade)
               </h2>
               <p className="text-[11px] text-slate-400">
-                Metrik dipisahkan dari strategi lama. Klik kartu profil untuk memfilter detail riwayat di bawah.
+                Metrik dipisahkan dari strategi lama (termasuk SMCOB 0.1). Klik kartu profil untuk memfilter detail riwayat di bawah.
               </p>
             </div>
             <button
@@ -710,7 +734,7 @@ export default function PerformancePage() {
               Lihat Strategi Lama Saja
             </button>
           </div>
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
             {smc3ProfileSummaries.map((p) => {
               const badge = getSourceModeBadge(p.profileId, "smc_ob");
               const selected = versionFilter === p.profileId;
@@ -731,7 +755,9 @@ export default function PerformancePage() {
                     </span>
                     <span className="font-mono text-[10px] text-slate-400">{p.engine}</span>
                   </div>
-                  <div className="mt-1 text-[10px] text-slate-400">{p.slLabel} • TP 1:5</div>
+                  <div className="mt-1 text-[10px] text-slate-400">
+                    {p.slLabel} • {p.tpLabel} • <span className={p.isV4L ? "text-amber-300" : "text-slate-400"}>{p.cancelLabel}</span>
+                  </div>
                   <div className="mt-2.5 grid grid-cols-3 gap-1.5 font-mono text-[11px]">
                     <div>
                       <div className="text-[10px] text-slate-500">Trades</div>
@@ -765,6 +791,7 @@ export default function PerformancePage() {
                   </div>
                   <div className="mt-2 border-t border-slate-800/80 pt-1.5 font-mono text-[10px] text-slate-500">
                     Open: {p.openCnt} • Pending: {p.pendingCnt} • Canceled: {p.canceledCnt}
+                    {p.isV4L && ` • Layers: ${p.avgLayers.toFixed(1)}/${p.maxLayers}`}
                   </div>
                 </button>
               );
