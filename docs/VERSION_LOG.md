@@ -87,8 +87,8 @@ banyak; performa dievaluasi bertahap.
   dikirim ke Telegram (`rule_breakdown.notify_all_tiers`).
 - Hanya **250 pair paling likuid** (volume 24 jam) yang dianalisa untuk intraday v1.0 (`top_n_liquid: 250`),
   untuk menghindari koin tipis yang mudah dimanipulasi.
-- v1.1 intraday utama (dev.3) dimatikan; v1.1 intraday tetap dicatat lewat shadow dev.1/dev.2. Breakout & swing
-  tetap v1.1 dev.3. Matikan dengan `legacy_intraday.enabled: false`.
+- **Status (22 Des 2026):** **DIMATIKAN** (`legacy_intraday.enabled: false`). Sinyal lama tetap tersimpan & tampil di Performance; intraday kripto utama otomatis kembali ke `v1.1.0-dev.3`.
+- v1.1 intraday utama (dev.3) berjalan kembali; shadow dev.1/dev.2 tetap berjalan. Breakout & swing tetap v1.1 dev.3.
 - Web Performance: TIMEOUT dengan `realized_r > 0` masuk tab TP/BEP/Trail, `≤ 0` masuk tab SL (label status
   tetap "Tutup Timeout"). Win rate memang sudah dihitung dari tanda `realized_r` (TIMEOUT ikut).
 

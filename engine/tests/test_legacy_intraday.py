@@ -29,7 +29,7 @@ def test_frozen_params_are_v1_0_0():
     assert lp["general"]["min_board_score"] == 65
     assert lp["strategies"]["intraday"]["min_volume_ratio"] == 1.3
     p = load_strategy_params()
-    assert p["legacy_intraday"]["enabled"] is True
+    assert p["legacy_intraday"]["enabled"] is False
     assert p["strategies"]["intraday"]["max_hold_days_crypto"] == 3  # current timeout untouched
 
 
@@ -61,6 +61,7 @@ def test_only_top_n_liquid_pairs_are_scanned(monkeypatch, tmp_path):
 
     params = load_strategy_params()
     assert params["legacy_intraday"]["top_n_liquid"] == 250
+    params["legacy_intraday"]["enabled"] = True
     params["legacy_intraday"]["top_n_liquid"] = 3
     params["trend_live"]["enabled"] = False
     params["shadow_versions"]["enabled"] = False

@@ -254,7 +254,7 @@ shadow_versions:
 # (timeout 3 days, unchanged). Illiquid coins are tier 'watchlist' but still notified.
 # v1.1 intraday keeps running only as shadow dev.1/dev.2 (no notifications).
 legacy_intraday:
-  enabled: true
+  enabled: false
   version: "v1.0.0-intraday"
   top_n_liquid: 250                # only the 250 most liquid pairs by 24h quote volume (null = all pairs)
 
