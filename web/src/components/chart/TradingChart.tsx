@@ -22,6 +22,7 @@ export interface SignalOverlayProps {
   entryMin: number;
   entryMax: number;
   stopLoss: number;
+  bepTriggerPrice?: number | null;
   tp1: number;
   tp2: number;
   tp3: number;
@@ -302,6 +303,9 @@ export function TradingChart({
       addLevel(signalOverlay.entryMax, "#38bdf8");
       addLevel(signalOverlay.entryMin, "#0284c7");
       addLevel(signalOverlay.stopLoss, "#f43f5e");
+      if (signalOverlay.bepTriggerPrice != null && Number.isFinite(signalOverlay.bepTriggerPrice)) {
+        addLevel(signalOverlay.bepTriggerPrice, "#22d3ee");
+      }
       addLevel(signalOverlay.tp1, "#10b981");
       addLevel(signalOverlay.tp2, "#059669");
       addLevel(signalOverlay.tp3, "#047857");

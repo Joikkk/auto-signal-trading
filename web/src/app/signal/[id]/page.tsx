@@ -1,14 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, CheckCircle2, Lock, XCircle } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
+import { ProfilePreviewBar } from "@/components/chart/ProfilePreviewBar";
 import { TradingChart } from "@/components/chart/TradingChart";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
+import { extractSignalObZones } from "@/lib/ob-extract";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import { formatSmcTtlCountdown, getSourceModeBadge } from "@/lib/smc-profiles";
 import type { IdxFundamentalRow, ScoreCalibrationRow, SignalRow } from "@/lib/types";
@@ -29,12 +31,18 @@ interface SignalPerfDetail {
   exit_price?: number | null;
 }
 
-export default function SignalDetailPage() {
+function SignalDetailContent() {
   const params = useParams<{ id: string }>();
+  const searchParams = useSearchParams();
+  const initialPreviewParam = searchParams.get("previewProfile");
+
   const [signal, setSignal] = useState<SignalRow | null>(null);
   const [perf, setPerf] = useState<SignalPerfDetail | null>(null);
   const [fundamental, setFundamental] = useState<IdxFundamentalRow | null>(null);
   const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
+  const [peerSignals, setPeerSignals] = useState<SignalRow[]>([]);
+  const [previewProfileId, setPreviewProfileId] = useState<string>("");
+  const [loadingPeers, setLoadingPeers] = useState(false);
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [showTradeModal, setShowTradeModal] = useState(false);
   const [alreadyTaken, setAlreadyTaken] = useState(false);
@@ -64,10 +72,30 @@ export default function SignalDetailPage() {
       const row = (data as SignalRow) ?? null;
       setSignal(row);
       setPerf((perfData as SignalPerfDetail) ?? null);
-      if (row) setAlreadyTaken(runningIds.has(row.asset_id));
+      if (row) {
+        setAlreadyTaken(runningIds.has(row.asset_id));
+        setPreviewProfileId(initialPreviewParam || row.strategy_version);
+      }
       if (row?.assets?.last_price) setLivePrice(Number(row.assets.last_price));
 
       if (row) {
+        setLoadingPeers(true);
+        try {
+          const { data: peerData, error: peerErr } = await supabase
+            .from("signals")
+            .select("*, assets(*)")
+            .eq("asset_id", row.asset_id)
+            .order("created_at", { ascending: false })
+            .limit(60);
+          if (!peerErr && Array.isArray(peerData)) {
+            setPeerSignals(peerData as SignalRow[]);
+          }
+        } catch {
+          setPeerSignals([]);
+        } finally {
+          setLoadingPeers(false);
+        }
+
         try {
           const calResp = await supabase
             .from("score_calibration")
@@ -93,7 +121,56 @@ export default function SignalDetailPage() {
       setLoading(false);
     };
     void load();
-  }, [params?.id]);
+  }, [params?.id, initialPreviewParam]);
+
+  const sourceProfileId = signal?.strategy_version ?? "";
+  const activePreviewProfileId = previewProfileId || sourceProfileId;
+  const isPreviewMode = Boolean(
+    sourceProfileId && activePreviewProfileId && activePreviewProfileId !== sourceProfileId
+  );
+
+  const availablePreviewProfileIds = useMemo(() => {
+    const set = new Set<string>();
+    if (sourceProfileId) set.add(sourceProfileId);
+    for (const s of peerSignals) {
+      if (s.strategy_version) set.add(s.strategy_version);
+    }
+    return Array.from(set);
+  }, [sourceProfileId, peerSignals]);
+
+  const activePreviewSignal = useMemo(() => {
+    if (!signal) return null;
+    if (!isPreviewMode) return signal;
+    const matches = peerSignals.filter((s) => s.strategy_version === activePreviewProfileId);
+    if (matches.length === 0) return null;
+    const sameTf = matches.find((s) => s.timeframe === signal.timeframe);
+    return sameTf ?? matches[0];
+  }, [signal, isPreviewMode, peerSignals, activePreviewProfileId]);
+
+  const previewOb = useMemo(
+    () => extractSignalObZones(activePreviewSignal),
+    [activePreviewSignal]
+  );
+
+  const previewOverlay = useMemo(() => {
+    if (!activePreviewSignal) return undefined;
+    const smc = activePreviewSignal.rule_breakdown?.smc_profile;
+    const bepTrigger =
+      smc?.bep_enabled && smc.bep_trigger_price != null
+        ? Number(smc.bep_trigger_price)
+        : null;
+    return {
+      entryMin: Number(activePreviewSignal.entry_min),
+      entryMax: Number(activePreviewSignal.entry_max),
+      stopLoss: Number(activePreviewSignal.stop_loss),
+      bepTriggerPrice: bepTrigger,
+      tp1: Number(activePreviewSignal.tp1),
+      tp2: Number(activePreviewSignal.tp2),
+      tp3: Number(activePreviewSignal.tp3),
+      supportZones: activePreviewSignal.chart_overlays?.support_zones,
+      resistanceZones: activePreviewSignal.chart_overlays?.resistance_zones,
+    };
+  }, [activePreviewSignal]);
 
   if (loading) {
     return (
@@ -201,48 +278,26 @@ export default function SignalDetailPage() {
         </div>
 
         <div className="grid gap-3 md:gap-4 lg:grid-cols-3">
-          <div className="min-w-0 lg:col-span-2">
+          <div className="min-w-0 space-y-2.5 lg:col-span-2">
+            <ProfilePreviewBar
+              market={signal.market}
+              symbol={signal.assets?.symbol ?? ""}
+              tier={signal.tier}
+              sourceProfileId={sourceProfileId}
+              previewProfileId={activePreviewProfileId}
+              availableProfileIds={availablePreviewProfileIds}
+              hasPreviewMatch={Boolean(activePreviewSignal)}
+              loadingPeers={loadingPeers}
+              onChangePreview={setPreviewProfileId}
+              onReset={() => setPreviewProfileId(sourceProfileId)}
+            />
             <TradingChart
               market={signal.market}
               symbol={signal.assets?.symbol ?? ""}
               defaultTimeframe={signal.timeframe}
               onLivePrice={handleLivePrice}
-              obZones={
-                smcMeta && smcMeta.htf_ob_low != null && smcMeta.htf_ob_high != null
-                  ? [
-                      {
-                        low: Number(smcMeta.htf_ob_low),
-                        high: Number(smcMeta.htf_ob_high),
-                        direction: signal.direction === "LONG" ? "BULLISH" : "BEARISH",
-                        label: `HTF OB ${signal.direction === "LONG" ? "BUY" : "SELL"} ${smcMeta.tf_pair.replace("_", "→")}`,
-                        kind: "htf" as const,
-                        startTsMs: smcMeta.htf_ob_ts_ms ?? signal.chart_overlays?.signal_candle_ts ?? null,
-                      },
-                      ...(smcMeta.refined_low != null && smcMeta.refined_high != null
-                        ? [
-                            {
-                              low: Number(smcMeta.refined_low),
-                              high: Number(smcMeta.refined_high),
-                              direction: (signal.direction === "LONG" ? "BULLISH" : "BEARISH") as "BULLISH" | "BEARISH",
-                              label: smcMeta.refined_source === "HTF_MID_50" ? "50% HTF OB" : "REFINED LTF OB",
-                              kind: "refined" as const,
-                              startTsMs: signal.chart_overlays?.signal_candle_ts ?? smcMeta.htf_ob_ts_ms ?? null,
-                            },
-                          ]
-                        : []),
-                    ]
-                  : undefined
-              }
-              signalOverlay={{
-                entryMin: Number(signal.entry_min),
-                entryMax: Number(signal.entry_max),
-                stopLoss: Number(signal.stop_loss),
-                tp1: Number(signal.tp1),
-                tp2: Number(signal.tp2),
-                tp3: Number(signal.tp3),
-                supportZones: signal.chart_overlays?.support_zones,
-                resistanceZones: signal.chart_overlays?.resistance_zones,
-              }}
+              obZones={previewOb.zones}
+              signalOverlay={previewOverlay}
             />
           </div>
 
@@ -449,5 +504,20 @@ export default function SignalDetailPage() {
         />
       )}
     </div>
+  );
+}
+
+export default function SignalDetailPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen">
+          <TopBar />
+          <div className="mx-auto max-w-7xl p-6 text-xs text-slate-400">Memuat detail sinyal...</div>
+        </div>
+      }
+    >
+      <SignalDetailContent />
+    </Suspense>
   );
 }

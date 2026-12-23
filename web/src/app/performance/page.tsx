@@ -15,7 +15,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
+import { ProfilePreviewBar } from "@/components/chart/ProfilePreviewBar";
 import { TradingChart, type TradeMarker } from "@/components/chart/TradingChart";
+import { extractSignalObZones } from "@/lib/ob-extract";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import {
   getSourceModeBadge,
@@ -23,7 +25,7 @@ import {
   SMC_3PROFILE_IDS,
   SMC_PROFILE_DESCRIPTORS,
 } from "@/lib/smc-profiles";
-import type { ChartZoneOverlay, Market } from "@/lib/types";
+import type { ChartZoneOverlay, Market, SmcProfileMeta } from "@/lib/types";
 
 interface PerfJoinRow {
   signal_id: string;
@@ -46,6 +48,7 @@ interface PerfJoinRow {
   exit_price?: number | null;
   signals: {
     id: string;
+    asset_id?: string;
     market: Market;
     strategy_type: string;
     direction: "LONG" | "SHORT";
@@ -63,12 +66,24 @@ interface PerfJoinRow {
     tp3: number;
     initial_rr: number;
     created_at: string;
+    candle_time?: string;
     rule_breakdown: {
       checks?: Array<{ group: string; label: string; passed: boolean }>;
+      smc_profile?: SmcProfileMeta;
+      smc_ob?: {
+        tf_pair?: string;
+        htf_ob_low?: number;
+        htf_ob_high?: number;
+        htf_ob_ts_ms?: number;
+        refined_low?: number;
+        refined_high?: number;
+        refined_source?: string;
+      };
     } | null;
     chart_overlays: {
       support_zones?: ChartZoneOverlay[];
       resistance_zones?: ChartZoneOverlay[];
+      signal_candle_ts?: number;
     } | null;
     assets: {
       symbol: string;
@@ -277,7 +292,111 @@ export default function PerformancePage() {
   const [baselines, setBaselines] = useState<BaselineRow[]>([]);
   const [page, setPage] = useState(1);
   const [selectedRow, setSelectedRow] = useState<PerfJoinRow | null>(null);
-  const selectedMarkers = useMemo(() => (selectedRow ? buildTradeMarkers(selectedRow) : []), [selectedRow]);
+  const [previewProfileId, setPreviewProfileId] = useState<string>("");
+  const [peerPerfRows, setPeerPerfRows] = useState<PerfJoinRow[]>([]);
+  const [loadingPeers, setLoadingPeers] = useState(false);
+
+  // Sync local UI-only previewProfileId & fetch peer signals on the same asset (read-only)
+  useEffect(() => {
+    const sig = selectedRow?.signals;
+    if (!sig) {
+      setPreviewProfileId("");
+      setPeerPerfRows([]);
+      setLoadingPeers(false);
+      return;
+    }
+    setPreviewProfileId(sig.strategy_version);
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase || !sig.asset_id) {
+      setPeerPerfRows([]);
+      setLoadingPeers(false);
+      return;
+    }
+    let cancelled = false;
+    const loadPeers = async () => {
+      setLoadingPeers(true);
+      try {
+        const { data, error } = await supabase
+          .from("signal_performance")
+          .select(
+            "*, signals!inner(id, asset_id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, candle_time, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price))"
+          )
+          .eq("signals.asset_id", sig.asset_id)
+          .order("updated_at", { ascending: false })
+          .limit(60);
+        if (!cancelled && !error && Array.isArray(data)) {
+          setPeerPerfRows(data as unknown as PerfJoinRow[]);
+        }
+      } catch {
+        if (!cancelled) setPeerPerfRows([]);
+      } finally {
+        if (!cancelled) setLoadingPeers(false);
+      }
+    };
+    void loadPeers();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRow?.signal_id, selectedRow?.signals?.asset_id, selectedRow?.signals?.strategy_version]);
+
+  const sourceProfileId = selectedRow?.signals?.strategy_version ?? "";
+  const activePreviewProfileId = previewProfileId || sourceProfileId;
+  const isPreviewMode = Boolean(
+    sourceProfileId && activePreviewProfileId && activePreviewProfileId !== sourceProfileId
+  );
+
+  const availablePreviewProfileIds = useMemo(() => {
+    const set = new Set<string>();
+    if (sourceProfileId) set.add(sourceProfileId);
+    for (const r of peerPerfRows) {
+      if (r.signals?.strategy_version) set.add(r.signals.strategy_version);
+    }
+    return Array.from(set);
+  }, [sourceProfileId, peerPerfRows]);
+
+  const activePreviewRow = useMemo(() => {
+    if (!selectedRow) return null;
+    if (!isPreviewMode) return selectedRow;
+    const matches = peerPerfRows.filter(
+      (r) => r.signals?.strategy_version === activePreviewProfileId
+    );
+    if (matches.length === 0) return null;
+    // Prefer same timeframe when available, otherwise most recent
+    const sameTf = matches.find(
+      (r) => r.signals?.timeframe === selectedRow.signals?.timeframe
+    );
+    return sameTf ?? matches[0];
+  }, [selectedRow, isPreviewMode, peerPerfRows, activePreviewProfileId]);
+
+  const previewMarkers = useMemo(
+    () => (activePreviewRow ? buildTradeMarkers(activePreviewRow) : []),
+    [activePreviewRow]
+  );
+  const previewOb = useMemo(
+    () => extractSignalObZones(activePreviewRow?.signals),
+    [activePreviewRow]
+  );
+  const previewOverlay = useMemo(() => {
+    const sig = activePreviewRow?.signals;
+    if (!sig) return undefined;
+    const smc = sig.rule_breakdown?.smc_profile;
+    const bepTrigger =
+      smc?.bep_enabled && smc.bep_trigger_price != null
+        ? Number(smc.bep_trigger_price)
+        : null;
+    return {
+      entryMin: Number(sig.entry_min),
+      entryMax: Number(sig.entry_max),
+      stopLoss: Number(sig.stop_loss),
+      bepTriggerPrice: bepTrigger,
+      tp1: Number(sig.tp1),
+      tp2: Number(sig.tp2),
+      tp3: Number(sig.tp3),
+      supportZones: sig.chart_overlays?.support_zones,
+      resistanceZones: sig.chart_overlays?.resistance_zones,
+    };
+  }, [activePreviewRow]);
+
   const selectedFocus = useMemo(() => {
     if (!selectedRow) return undefined;
     const from = parseMs(selectedRow.filled_at) ?? parseMs(selectedRow.signals?.created_at);
@@ -326,7 +445,7 @@ export default function PerformancePage() {
         const { data: s3Data, error: s3Err } = await supabase
           .from("signal_performance")
           .select(
-            "*, signals!inner(id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price))"
+            "*, signals!inner(id, asset_id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, candle_time, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price))"
           )
           .in("signals.strategy_version", [...SMC_3PROFILE_IDS])
           .order("updated_at", { ascending: false })
@@ -367,8 +486,8 @@ export default function PerformancePage() {
         ? "*"
         : "signal_id, outcome, fill_price, filled_at, tp1_hit_at, tp2_hit_at, tp3_hit_at, exit_at, highest_r_reached, gross_r, fees_r, realized_r, resolved_at, updated_at";
       const sigCols = withTierAndV11Cols
-        ? "id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)"
-        : "id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)";
+        ? "id, asset_id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, tier, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, candle_time, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)"
+        : "id, asset_id, market, strategy_type, direction, timeframe, confidence_score, tech_score, context_score, strategy_version, entry_min, entry_max, stop_loss, tp1, tp2, tp3, initial_rr, created_at, candle_time, rule_breakdown, chart_overlays, assets(symbol, base_code, display_name, last_price)";
 
       let q = supabase
         .from("signal_performance")
@@ -1429,7 +1548,9 @@ export default function PerformancePage() {
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 <Link
-                  href={`/signal/${selectedRow.signal_id}`}
+                  href={`/signal/${selectedRow.signal_id}?sourceProfile=${encodeURIComponent(
+                    sourceProfileId
+                  )}&previewProfile=${encodeURIComponent(activePreviewProfileId)}`}
                   className="inline-flex min-h-[44px] items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs text-slate-200 hover:bg-slate-800 sm:min-h-0 sm:py-1.5"
                 >
                   <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1447,40 +1568,64 @@ export default function PerformancePage() {
             </div>
 
             <div className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-3.5 md:p-5">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-[11px] text-slate-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-sky-400" /> Entry ({selectedRow.signals.entry_min}–{selectedRow.signals.entry_max})
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-rose-500" /> SL ({selectedRow.signals.stop_loss})
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" /> TP1/2/3 ({selectedRow.signals.tp1} / {selectedRow.signals.tp2} / {selectedRow.signals.tp3})
-                </span>
-              </div>
+              <ProfilePreviewBar
+                market={selectedRow.signals.market}
+                symbol={selectedRow.signals.assets?.symbol ?? ""}
+                tier={selectedRow.signals.tier}
+                sourceProfileId={sourceProfileId}
+                previewProfileId={activePreviewProfileId}
+                availableProfileIds={availablePreviewProfileIds}
+                hasPreviewMatch={Boolean(activePreviewRow)}
+                loadingPeers={loadingPeers}
+                onChangePreview={setPreviewProfileId}
+                onReset={() => setPreviewProfileId(sourceProfileId)}
+              />
+
+              {activePreviewRow?.signals && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-[11px] text-slate-300">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-sky-400" /> Entry ({activePreviewRow.signals.entry_min}–{activePreviewRow.signals.entry_max})
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-rose-500" /> SL ({activePreviewRow.signals.stop_loss})
+                  </span>
+                  {previewOverlay?.bepTriggerPrice != null && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-cyan-400" /> BEP +1.5R ({previewOverlay.bepTriggerPrice})
+                    </span>
+                  )}
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400" /> TP1/2/3 ({activePreviewRow.signals.tp1} / {activePreviewRow.signals.tp2} / {activePreviewRow.signals.tp3})
+                  </span>
+                  {previewOb.zones.length > 0 && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-sm border border-emerald-400/70 bg-emerald-500/25" /> OB Box ({previewOb.source})
+                    </span>
+                  )}
+                </div>
+              )}
 
               <TradingChart
                 key={`${selectedRow.signal_id}-${selectedRow.signals.timeframe}`}
-                tradeMarkers={selectedMarkers}
+                tradeMarkers={previewMarkers}
                 focusRange={selectedFocus}
                 market={selectedRow.signals.market}
                 symbol={selectedRow.signals.assets?.symbol ?? ""}
                 defaultTimeframe={selectedRow.signals.timeframe}
-                signalOverlay={{
-                  entryMin: Number(selectedRow.signals.entry_min),
-                  entryMax: Number(selectedRow.signals.entry_max),
-                  stopLoss: Number(selectedRow.signals.stop_loss),
-                  tp1: Number(selectedRow.signals.tp1),
-                  tp2: Number(selectedRow.signals.tp2),
-                  tp3: Number(selectedRow.signals.tp3),
-                  supportZones: selectedRow.signals.chart_overlays?.support_zones,
-                  resistanceZones: selectedRow.signals.chart_overlays?.resistance_zones,
-                }}
+                obZones={previewOb.zones}
+                signalOverlay={previewOverlay}
               />
 
               <div className="grid gap-3 md:grid-cols-2">
                 <section className="space-y-2 rounded-xl border border-slate-800 bg-[#121826] p-3.5 text-xs">
-                  <h3 className="font-semibold text-slate-100">Ringkasan Masuk &amp; Exit</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-semibold text-slate-100">Ringkasan Masuk &amp; Exit</h3>
+                    {isPreviewMode && (
+                      <span className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                        Profil Asli: {sourceProfileId}
+                      </span>
+                    )}
+                  </div>
                   <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
                     <div className="rounded bg-slate-900/70 p-2">
                       <div className="text-slate-500">Harga Fill (Masuk)</div>
