@@ -267,7 +267,7 @@ export default function PerformancePage() {
   const [marketFilter, setMarketFilter] = useState<"all" | "crypto" | "idx">("all");
   const [strategyFilter, setStrategyFilter] = useState<"all" | "intraday" | "breakout" | "swing" | "scalping" | "trend_1d" | "trend_4h" | "smc_ob">("all");
   const [directionFilter, setDirectionFilter] = useState<"all" | "LONG" | "SHORT">("all");
-  const [tierFilter, setTierFilter] = useState<"signal" | "watchlist" | "all">("signal");
+  const [tierFilter, setTierFilter] = useState<"signal" | "watchlist" | "all">("all");
   const [minScore, setMinScore] = useState<number>(0);
   const [statusTab, setStatusTab] = useState<"SELESAI" | "TERKUNCI" | "BERJALAN" | "SL" | "TP">("SELESAI");
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -421,7 +421,11 @@ export default function PerformancePage() {
   const smc3ProfileSummaries = useMemo(() => {
     return SMC_3PROFILE_IDS.map((pid) => {
       const desc = SMC_PROFILE_DESCRIPTORS[pid];
-      const pRows = smc3Rows.filter((r) => r.signals?.strategy_version === pid);
+      const pRows = smc3Rows.filter(
+        (r) =>
+          r.signals?.strategy_version === pid &&
+          (tierFilter === "all" || (r.signals?.tier ?? "signal") === tierFilter)
+      );
       const resolved = pRows.filter((r) => classifyStatus(r) === "SELESAI" && r.realized_r != null);
       const openCnt = pRows.filter((r) => r.outcome === "OPEN").length;
       const pendingCnt = pRows.filter((r) => r.outcome === "PENDING").length;
@@ -468,7 +472,7 @@ export default function PerformancePage() {
         maxLayers,
       };
     });
-  }, [smc3Rows]);
+  }, [smc3Rows, tierFilter]);
 
   const stats = useMemo(() => {
     const selesai = rows.filter((r) => classifyStatus(r) === "SELESAI" && r.realized_r != null);
@@ -893,9 +897,9 @@ export default function PerformancePage() {
               aria-label="Filter Tier"
               className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:px-2.5 md:py-1.5 md:text-xs"
             >
-              <option value="signal">Tier: Signal (Default)</option>
-              <option value="watchlist">Tier: Watchlist</option>
-              <option value="all">Tier: Semua</option>
+              <option value="all">Tier: Semua (Default)</option>
+              <option value="signal">Tier: Likuid (Signal)</option>
+              <option value="watchlist">Tier: Likuiditas Rendah (Watchlist)</option>
             </select>
 
             <label className="flex min-h-[44px] items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1.5 text-slate-300 md:ml-auto md:min-h-0 md:border-0 md:bg-transparent md:p-0">
@@ -1174,6 +1178,11 @@ export default function PerformancePage() {
                                 <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${outcomeBadgeClass(r.outcome, cat)}`}>
                                   {cat === "TERKUNCI" ? (isSmc3ProfileVersion(s.strategy_version) ? "BEP_ACTIVE" : "TERKUNCI (TP1)") : r.outcome}
                                 </span>
+                                {s.tier === "watchlist" && (
+                                  <span className="rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                    Likuiditas Rendah
+                                  </span>
+                                )}
                               </div>
                               <div className="mt-0.5 text-[11px] text-slate-400">
                                 <span className="capitalize">{s.strategy_type}</span> ({s.timeframe}) • Skor{" "}
@@ -1280,6 +1289,11 @@ export default function PerformancePage() {
                                   <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${sourceBadge.className}`}>
                                     {sourceBadge.shortLabel}
                                   </span>
+                                  {s.tier === "watchlist" && (
+                                    <span className="rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                      Likuiditas Rendah
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-slate-400 capitalize">
                                   {s.strategy_type} ({s.timeframe}) • {s.assets?.symbol}
