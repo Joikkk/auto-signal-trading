@@ -68,6 +68,7 @@ class ObCluster:
     high: float
     origin_ts_ms: int
     sources: set[str] = field(default_factory=set)
+    subtypes: set[str] = field(default_factory=set)
     is_breaker: bool = False
     break_ts_ms: int | None = None
 
@@ -78,6 +79,18 @@ class ObCluster:
     def make_ob_id(self, symbol: str, tf_group: str) -> str:
         raw = f"{symbol}|{tf_group}|{self.direction}|{self.origin_ts_ms}|{self.low:.6f}|{self.high:.6f}"
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def to_box_dict(self) -> dict[str, Any]:
+        return {
+            "low": round(float(self.low), 8),
+            "high": round(float(self.high), 8),
+            "direction": self.direction,
+            "origin_ts_ms": int(self.origin_ts_ms),
+            "ob_score": int(self.ob_score),
+            "sources_hit": sorted(self.sources),
+            "subtypes": sorted(self.subtypes),
+            "is_breaker": bool(self.is_breaker),
+        }
 
 
 @dataclass(frozen=True)
@@ -97,7 +110,7 @@ class ObRadarItem:
     htf: str               # 2h | 4h | 1d
     ltf: str               # 15m | 1h
     direction: str         # BULLISH | BEARISH
-    ob_score: int          # 1 | 2 | 3
+    ob_score: int          # 1 | 2 | 3 (STRICTLY active-hit sources only)
     sources_hit: list[str]
     reaction_state: str    # IN_RANGE | BOUNCE | BOUNCE_WITH_CHOCH | BROKEN
     is_breaker: bool
@@ -128,6 +141,7 @@ class ObRadarItem:
     updated_at: str
     ltf_ob: dict[str, Any] | None = None
     htf_merged_obs: list[dict[str, Any]] = field(default_factory=list)
+    context_ob_boxes: list[dict[str, Any]] = field(default_factory=list)
 
     def to_db_row(self) -> dict[str, Any]:
         return {
@@ -171,6 +185,7 @@ class ObRadarItem:
                 "tf_pair": f"{self.htf.upper()} ↔ {self.ltf.upper()}",
                 "ob_score": f"{self.ob_score}/3",
                 "sources_hit": self.sources_hit,
+                "hit_sources": self.sources_hit,
                 "reaction_state": self.reaction_state,
                 "is_breaker": self.is_breaker,
                 "trend": self.trend_label,
@@ -183,6 +198,8 @@ class ObRadarItem:
                 "context_hint": self.context_hint,
                 "ltf_ob": self.ltf_ob,
                 "htf_merged_obs": self.htf_merged_obs,
+                "hit_merged_boxes": self.htf_merged_obs,
+                "context_ob_boxes": self.context_ob_boxes,
             },
             "updated_at": self.updated_at,
         }
@@ -219,6 +236,8 @@ def cluster_ob_zones(
                 break
         if matched is not None:
             matched.sources.add(ob.source)
+            if ob.subtype:
+                matched.subtypes.add(f"{ob.source}:{ob.subtype}")
             matched.low = min(matched.low, ob.low)
             matched.high = max(matched.high, ob.high)
             if ob.breaker:
@@ -226,6 +245,7 @@ def cluster_ob_zones(
                 if ob.break_ts_ms is not None:
                     matched.break_ts_ms = ob.break_ts_ms
         else:
+            subtypes = {f"{ob.source}:{ob.subtype}"} if ob.subtype else set()
             clusters.append(
                 ObCluster(
                     direction=ob.direction,
@@ -233,11 +253,81 @@ def cluster_ob_zones(
                     high=ob.high,
                     origin_ts_ms=ob.origin_ts_ms,
                     sources={ob.source},
+                    subtypes=subtypes,
                     is_breaker=ob.breaker,
                     break_ts_ms=ob.break_ts_ms,
                 )
             )
     return clusters
+
+
+def split_active_hit_and_context_obs(
+    detected: list[DetectedOB],
+    *,
+    htf_df: pd.DataFrame,
+    ltf_df: pd.DataFrame,
+    last_price: float,
+    htf_atr: float,
+    ltf_atr: float,
+    touch_lookback_bars: int = 16,
+    bounce_min_atr: float = 0.25,
+    choch_min_atr: float = 0.20,
+    break_atr_mult: float = 0.0,
+    hit_merge_tol_atr: float = 0.15,
+) -> tuple[list[ObCluster], list[ObCluster]]:
+    """
+    Active-Hit X/3 Scoring & Selective OB Merge (fixes TRUMP/USDT 4H mega-box bug):
+      1. Evaluates EACH individual DetectedOB against current price / recent LTF touch window.
+      2. Only OBs that are genuinely hit (`IN_RANGE`, `BOUNCE`, `BOUNCE_WITH_CHOCH`, or `BROKEN`)
+         enter `hit_obs` and contribute +1 per distinct indicator to `ob_score` (max 3/3).
+      3. Non-hit OBs (e.g. distant upper/lower zones) are kept separate in `context_clusters`
+         so they NEVER merge into the active radar box and NEVER inflate `ob_score`.
+    """
+    if not detected:
+        return [], []
+
+    hit_obs: list[DetectedOB] = []
+    context_obs: list[DetectedOB] = []
+
+    for ob in detected:
+        single = ObCluster(
+            direction=ob.direction,
+            low=ob.low,
+            high=ob.high,
+            origin_ts_ms=ob.origin_ts_ms,
+            sources={ob.source},
+            subtypes={f"{ob.source}:{ob.subtype}"} if ob.subtype else set(),
+            is_breaker=ob.breaker,
+            break_ts_ms=ob.break_ts_ms,
+        )
+        st, _, _ = classify_ob_reaction(
+            single,
+            htf_df=htf_df,
+            ltf_df=ltf_df,
+            last_price=last_price,
+            htf_atr=htf_atr,
+            ltf_atr=ltf_atr,
+            touch_lookback_bars=touch_lookback_bars,
+            bounce_min_atr=bounce_min_atr,
+            choch_min_atr=choch_min_atr,
+            break_atr_mult=break_atr_mult,
+        )
+        if st is not None:
+            hit_obs.append(ob)
+        else:
+            context_obs.append(ob)
+
+    hit_clusters = cluster_ob_zones(
+        hit_obs,
+        htf_atr=htf_atr,
+        merge_tol_atr=hit_merge_tol_atr,
+    )
+    context_clusters = cluster_ob_zones(
+        context_obs,
+        htf_atr=htf_atr,
+        merge_tol_atr=0.05,
+    )
+    return hit_clusters, context_clusters
 
 
 def select_representative_ltf_ob(
@@ -544,12 +634,27 @@ def evaluate_ob_radar_group(
         mitigation=str(cfg.get("smc_mitigation", "Close")),
     )
 
-    clusters = cluster_ob_zones(
+    now_iso = datetime.now(timezone.utc).isoformat()
+    touch_lb = int(cfg.get("touch_lookback_bars", 16))
+    bounce_min_atr = float(cfg.get("bounce_min_atr", 0.25))
+    choch_min_atr = float(cfg.get("choch_min_atr", 0.20))
+    break_atr_mult = float(cfg.get("break_atr_mult", 0.0))
+    hit_merge_tol_atr = float(cfg.get("hit_merge_tol_atr", 0.15))
+
+    hit_clusters, context_clusters = split_active_hit_and_context_obs(
         obs_1 + obs_2 + obs_3,
+        htf_df=htf_df,
+        ltf_df=ltf_df,
+        last_price=cur_px,
         htf_atr=htf_atr_v,
-        merge_tol_atr=float(cfg.get("cluster_merge_tol_atr", 0.5)),
+        ltf_atr=ltf_atr_v,
+        touch_lookback_bars=touch_lb,
+        bounce_min_atr=bounce_min_atr,
+        choch_min_atr=choch_min_atr,
+        break_atr_mult=break_atr_mult,
+        hit_merge_tol_atr=hit_merge_tol_atr,
     )
-    if not clusters:
+    if not hit_clusters:
         return []
 
     # Compute native context indicators once per symbol/HTF
@@ -558,14 +663,11 @@ def evaluate_ob_radar_group(
     adx_snap = compute_adx_di(htf_df, period=14)
     stoch_snap = compute_stoch_rsi(htf_df["close"])
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    touch_lb = int(cfg.get("touch_lookback_bars", 16))
-    bounce_min_atr = float(cfg.get("bounce_min_atr", 0.25))
-    choch_min_atr = float(cfg.get("choch_min_atr", 0.20))
-    break_atr_mult = float(cfg.get("break_atr_mult", 0.0))
+    context_payload = [c.to_box_dict() for c in context_clusters if c.ob_score >= 1]
+    hit_payload = [c.to_box_dict() for c in hit_clusters if c.ob_score >= 1]
 
     items: list[ObRadarItem] = []
-    for cl in clusters:
+    for cl in hit_clusters:
         if cl.ob_score < 1:
             continue
         state, bounce_dist, choch = classify_ob_reaction(
@@ -601,21 +703,8 @@ def evaluate_ob_radar_group(
             htf_low=cl.low,
             htf_high=cl.high,
             ltf_atr=ltf_atr_v,
-            merge_tol_atr=float(cfg.get("cluster_merge_tol_atr", 0.5)),
+            merge_tol_atr=hit_merge_tol_atr,
         )
-        merged_htf_payload = [
-            {
-                "low": round(float(c.low), 8),
-                "high": round(float(c.high), 8),
-                "direction": c.direction,
-                "origin_ts_ms": int(c.origin_ts_ms),
-                "ob_score": int(c.ob_score),
-                "sources_hit": sorted(c.sources),
-                "is_breaker": bool(c.is_breaker),
-            }
-            for c in clusters
-            if c.ob_score >= 1
-        ]
         items.append(
             ObRadarItem(
                 radar_key=radar_key,
@@ -655,7 +744,8 @@ def evaluate_ob_radar_group(
                 context_hint=hint,
                 updated_at=now_iso,
                 ltf_ob=ltf_ob_dict,
-                htf_merged_obs=merged_htf_payload,
+                htf_merged_obs=hit_payload,
+                context_ob_boxes=context_payload,
             )
         )
 

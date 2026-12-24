@@ -47,6 +47,7 @@ export interface RadarChecklistState {
 
 export interface RadarChartState {
   htfBoxes: ObZoneOverlay[];
+  contextBoxes: ObZoneOverlay[];
   ltfBox: ObZoneOverlay | null;
   chochMarkers: ChochMarker[];
   checklist: RadarChecklistState;
@@ -119,7 +120,6 @@ export function detectFallbackLtfOb(
 ): { low: number; high: number; originTsMs: number } | null {
   if (candles.length < 15) return null;
   const recent = candles.slice(-60);
-  // Look for the most recent opposite candle followed by a strong displacement candle (>1.2x avg range)
   const ranges = recent.map((c) => Math.max(0, c.high - c.low));
   const avgRange = ranges.reduce((a, b) => a + b, 0) / Math.max(1, ranges.length);
   for (let i = recent.length - 3; i >= 1; i--) {
@@ -139,7 +139,8 @@ export function detectFallbackLtfOb(
 
 /**
  * Builds strictly NON-CALL visual state for `/chart/[symbol]` from `ob_radar_items`.
- * Contains ZERO long/short call, entry, stop-loss, take-profit, or R:R fields.
+ * Separates actively hit merged HTF OB boxes (`htfBoxes`) from non-hit context OB boxes
+ * (`contextBoxes`) so non-hit upper/lower zones never inflate `X/3` or form mega-boxes.
  */
 export function buildRadarChartState(
   primary: ObRadarRow,
@@ -147,18 +148,21 @@ export function buildRadarChartState(
 ): RadarChartState {
   const tolAbs =
     primary.htf_atr != null && Number.isFinite(Number(primary.htf_atr))
-      ? Number(primary.htf_atr) * 0.5
-      : Number(primary.ob_low) * 0.004;
+      ? Number(primary.htf_atr) * 0.15
+      : Number(primary.ob_low) * 0.002;
 
-  // Gather HTF boxes from primary + any peer OB clusters in the same timeframe group
-  const rawHtf: RawObBox[] = [];
-  const rowsInGroup = [primary, ...peerRows.filter((r) => r.tf_group === primary.tf_group && r.radar_key !== primary.radar_key)];
+  const rowsInGroup = [
+    primary,
+    ...peerRows.filter((r) => r.tf_group === primary.tf_group && r.radar_key !== primary.radar_key),
+  ];
 
+  // 1. Active-Hit HTF OB boxes ONLY
+  const rawHitHtf: RawObBox[] = [];
   for (const r of rowsInGroup) {
-    const payloadHtf = r.checklist_json?.htf_merged_obs;
-    if (Array.isArray(payloadHtf) && payloadHtf.length > 0) {
-      for (const b of payloadHtf) {
-        rawHtf.push({
+    const payloadHit = r.checklist_json?.hit_merged_boxes ?? r.checklist_json?.htf_merged_obs;
+    if (Array.isArray(payloadHit) && payloadHit.length > 0) {
+      for (const b of payloadHit) {
+        rawHitHtf.push({
           low: Number(b.low),
           high: Number(b.high),
           direction: b.direction,
@@ -168,7 +172,7 @@ export function buildRadarChartState(
         });
       }
     } else {
-      rawHtf.push({
+      rawHitHtf.push({
         low: Number(r.ob_low),
         high: Number(r.ob_high),
         direction: r.direction,
@@ -179,8 +183,8 @@ export function buildRadarChartState(
     }
   }
 
-  const mergedHtf = mergeOverlappingObBoxes(rawHtf, tolAbs);
-  const htfBoxes: ObZoneOverlay[] = mergedHtf.map((m) => {
+  const mergedHit = mergeOverlappingObBoxes(rawHitHtf, tolAbs);
+  const htfBoxes: ObZoneOverlay[] = mergedHit.map((m) => {
     const srcTags = m.sources.map((s) => SOURCE_SHORT[s] ?? s).join("+");
     const brkTag = m.isBreaker ? " • BREAKER" : "";
     const dirShort = m.direction === "BULLISH" ? "Bull" : "Bear";
@@ -197,7 +201,38 @@ export function buildRadarChartState(
     };
   });
 
-  // 1 distinct LTF OB overlay box (dashed amber/violet visual separation from HTF blue box)
+  // 2. Non-Hit Context OB boxes (rendered separately as muted context when toggled ON)
+  const rawContext: RawObBox[] = [];
+  const ctxPayload = primary.checklist_json?.context_ob_boxes;
+  if (Array.isArray(ctxPayload)) {
+    for (const b of ctxPayload) {
+      rawContext.push({
+        low: Number(b.low),
+        high: Number(b.high),
+        direction: b.direction,
+        sources: Array.isArray(b.sources_hit) && b.sources_hit.length > 0 ? b.sources_hit : ["OB"],
+        originTsMs: b.origin_ts_ms ?? null,
+        isBreaker: Boolean(b.is_breaker),
+      });
+    }
+  }
+  const mergedCtx = mergeOverlappingObBoxes(rawContext, tolAbs * 0.5);
+  const contextBoxes: ObZoneOverlay[] = mergedCtx.map((m) => {
+    const srcTags = m.sources.map((s) => SOURCE_SHORT[s] ?? s).join("+");
+    return {
+      low: m.low,
+      high: m.high,
+      direction: m.direction,
+      label: `Context OB (${srcTags})`,
+      kind: "context",
+      startTsMs: m.originTsMs,
+      score: m.score,
+      sources: m.sources,
+      borderStyle: "dashed",
+    };
+  });
+
+  // 3. 1 distinct LTF OB overlay box (dashed amber visual separation)
   const payloadLtf = primary.checklist_json?.ltf_ob;
   const ltfBox: ObZoneOverlay | null =
     payloadLtf && Number.isFinite(Number(payloadLtf.low)) && Number.isFinite(Number(payloadLtf.high)) && Number(payloadLtf.high) > Number(payloadLtf.low)
@@ -214,7 +249,7 @@ export function buildRadarChartState(
         }
       : null;
 
-  // CHoCH markers on chart (confirmed close-body CHoCH on paired LTF)
+  // 4. CHoCH markers on chart (confirmed close-body CHoCH on paired LTF)
   const chochMarkers: ChochMarker[] = [];
   for (const r of rowsInGroup) {
     if (r.choch_level != null && r.choch_ts_ms != null && Number(r.choch_ts_ms) > 0) {
@@ -230,6 +265,7 @@ export function buildRadarChartState(
 
   return {
     htfBoxes,
+    contextBoxes,
     ltfBox,
     chochMarkers,
     checklist: {
@@ -238,7 +274,7 @@ export function buildRadarChartState(
       htf: primary.htf,
       ltf: primary.ltf,
       obScore: primary.ob_score,
-      sourcesHit: primary.sources_hit ?? [],
+      sourcesHit: primary.checklist_json?.hit_sources ?? primary.sources_hit ?? [],
       reactionState: primary.reaction_state,
       isBreaker: Boolean(primary.is_breaker),
       trendLabel: primary.trend_label,

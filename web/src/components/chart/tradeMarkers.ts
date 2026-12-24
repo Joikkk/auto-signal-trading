@@ -1,4 +1,4 @@
-import { registerOverlay, type KLineData, type OverlayFigure } from "klinecharts";
+import { LineType, registerIndicator, registerOverlay, type KLineData, type OverlayFigure } from "klinecharts";
 
 /** One entry/exit/TP event drawn on the evaluation chart. */
 export interface TradeMarker {
@@ -17,6 +17,8 @@ export interface TradeMarker {
 export const TRADE_MARKER_OVERLAY = "tradeMarker";
 export const OB_ZONE_BOX_OVERLAY = "obZoneBox";
 export const CHOCH_MARKER_OVERLAY = "chochMarker";
+export const USER_RECT_BOX_OVERLAY = "userRectBox";
+export const STOCH_RSI_INDICATOR = "STOCH_RSI";
 
 export interface ChochMarker {
   timeMs: number;
@@ -30,7 +32,7 @@ export interface ObZoneOverlay {
   high: number;
   direction: "BULLISH" | "BEARISH";
   label: string;
-  kind: "htf" | "refined" | "ltf";
+  kind: "htf" | "context" | "refined" | "ltf";
   /** Origin candle open timestamp (ms). Box starts at this candle and extends to the right edge. */
   startTsMs?: number | null;
   score?: number;
@@ -221,6 +223,103 @@ export function ensureTradeMarkerOverlay(): void {
         ignoreEvent: true,
       };
       return [diamond, label];
+    },
+  });
+
+  // 4) Interactive 2-point Rectangle / Box drawing tool for Vela Left Drawing Rail
+  registerOverlay({
+    name: USER_RECT_BOX_OVERLAY,
+    totalStep: 3,
+    needDefaultPointFigure: true,
+    needDefaultXAxisFigure: true,
+    needDefaultYAxisFigure: true,
+    createPointFigures: ({ coordinates }): OverlayFigure[] => {
+      if (coordinates.length < 2) return [];
+      const x1 = Math.min(coordinates[0].x, coordinates[1].x);
+      const y1 = Math.min(coordinates[0].y, coordinates[1].y);
+      const width = Math.max(2, Math.abs(coordinates[1].x - coordinates[0].x));
+      const height = Math.max(2, Math.abs(coordinates[1].y - coordinates[0].y));
+      return [
+        {
+          type: "rect",
+          attrs: { x: x1, y: y1, width, height },
+          styles: {
+            style: "stroke_fill",
+            color: "rgba(56, 189, 248, 0.14)",
+            borderColor: "#38bdf8",
+            borderSize: 1.5,
+          },
+        },
+      ];
+    },
+  });
+
+  // 5) Native Stochastic RSI (14, 14, 3, 3) bottom pane indicator
+  registerIndicator({
+    name: STOCH_RSI_INDICATOR,
+    shortName: "StochRSI",
+    calcParams: [14, 14, 3, 3],
+    figures: [
+      { key: "k", title: "K: ", type: "line" },
+      { key: "d", title: "D: ", type: "line" },
+    ],
+    styles: {
+      lines: [
+        { color: "#2962FF", size: 1.5, smooth: false, style: LineType.Solid, dashedValue: [] },
+        { color: "#FF6D00", size: 1.5, smooth: false, style: LineType.Solid, dashedValue: [] },
+      ],
+    },
+    calc: (dataList: KLineData[], indicator) => {
+      const [rsiLen = 14, stochLen = 14, smoothK = 3, smoothD = 3] = indicator.calcParams as number[];
+      const n = dataList.length;
+      const rsiVals: number[] = new Array(n).fill(50);
+      let avgGain = 0;
+      let avgLoss = 0;
+
+      for (let i = 1; i < n; i++) {
+        const diff = dataList[i].close - dataList[i - 1].close;
+        const gain = diff > 0 ? diff : 0;
+        const loss = diff < 0 ? -diff : 0;
+        if (i <= rsiLen) {
+          avgGain += gain / rsiLen;
+          avgLoss += loss / rsiLen;
+        } else {
+          avgGain = (avgGain * (rsiLen - 1) + gain) / rsiLen;
+          avgLoss = (avgLoss * (rsiLen - 1) + loss) / rsiLen;
+        }
+        if (i >= rsiLen) {
+          rsiVals[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+        }
+      }
+
+      const rawStoch: number[] = new Array(n).fill(50);
+      for (let i = stochLen - 1; i < n; i++) {
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let j = i - stochLen + 1; j <= i; j++) {
+          if (rsiVals[j] < lo) lo = rsiVals[j];
+          if (rsiVals[j] > hi) hi = rsiVals[j];
+        }
+        rawStoch[i] = hi > lo ? ((rsiVals[i] - lo) / (hi - lo)) * 100 : 50;
+      }
+
+      const kVals: number[] = new Array(n).fill(50);
+      for (let i = 0; i < n; i++) {
+        const start = Math.max(0, i - smoothK + 1);
+        let sum = 0;
+        for (let j = start; j <= i; j++) sum += rawStoch[j];
+        kVals[i] = sum / (i - start + 1);
+      }
+
+      const result: Array<{ k?: number; d?: number }> = [];
+      for (let i = 0; i < n; i++) {
+        const start = Math.max(0, i - smoothD + 1);
+        let sum = 0;
+        for (let j = start; j <= i; j++) sum += kVals[j];
+        const dVal = sum / (i - start + 1);
+        result.push(i < rsiLen + stochLen ? {} : { k: kVals[i], d: dVal });
+      }
+      return result;
     },
   });
 }

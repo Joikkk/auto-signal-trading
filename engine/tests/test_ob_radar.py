@@ -34,6 +34,7 @@ from engine.strategies.ob_radar import (
     group_radar_items_by_tf,
     should_emit_radar_alert,
     sort_radar_items_for_group,
+    split_active_hit_and_context_obs,
 )
 
 
@@ -445,5 +446,65 @@ def test_strict_multifaceted_filters_and_pinning_compliance() -> None:
     # 6) Impossible combo returns empty list (no forced pin)
     empty = filter_radar_items(dataset, tf_group="H4", ob_scores=[3], ob_direction="BEARISH", trend_direction="UP")
     assert empty == []
+
+
+def test_trump_usdt_4h_active_hit_scoring_prevents_mega_box() -> None:
+    """
+    Regression test for TRUMP/USDT 4H (~0.768):
+    - Current price 0.768 is actively inside OB_BREAKER [0.764, 0.785] and SMC_LUXALGO
+      (both internal [0.762, 0.780] and swing [0.760, 0.790] -> combined 1 point).
+    - OB_DETECTOR has 3 non-hit boxes at upper [0.99, 1.11], mid [0.81, 0.86], lower [0.72, 0.75].
+    Expected:
+    - ob_score == 2 (2/3, NOT 3/3)
+    - hit_clusters has 1 tight merged box (high <= 0.795, NEVER a mega-box 0.764-1.11)
+    - SMC_LUXALGO subtypes preserve both internal & swing while counting as 1 point
+    - context_clusters keeps the 3 non-hit OB_DETECTOR boxes separate
+    """
+    htf_df = _make_df([0.78 - i * 0.0003 for i in range(40)], spread=0.005, step_ms=14_400_000)
+    # Keep latest HTF candle open/close near 0.768 (not breaking below 0.760)
+    htf_df.loc[htf_df.index[-1], "open"] = 0.770
+    htf_df.loc[htf_df.index[-1], "close"] = 0.768
+    htf_df.loc[htf_df.index[-1], "high"] = 0.775
+    htf_df.loc[htf_df.index[-1], "low"] = 0.765
+
+    # Recent LTF candles oscillate tightly around 0.766 - 0.772 (never touching 0.75, 0.81, or 0.99)
+    ltf_df = _make_df([0.771, 0.770, 0.769, 0.768, 0.767, 0.768] * 4, spread=0.002, step_ms=900_000)
+
+    detected = [
+        # Active hits at 0.768:
+        DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=0.764, high=0.785, origin_ts_ms=1000, origin_idx=10),
+        DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=0.762, high=0.780, origin_ts_ms=1001, origin_idx=11, subtype="internal"),
+        DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=0.760, high=0.790, origin_ts_ms=1002, origin_idx=12, subtype="swing"),
+        # Non-hit OB_DETECTOR zones (upper bearish resistance, mid bearish resistance, lower bullish support):
+        DetectedOB(source=OB_SOURCE_DETECTOR, direction="BEARISH", low=0.99, high=1.11, origin_ts_ms=900, origin_idx=5),
+        DetectedOB(source=OB_SOURCE_DETECTOR, direction="BEARISH", low=0.81, high=0.86, origin_ts_ms=950, origin_idx=7),
+        DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=0.72, high=0.75, origin_ts_ms=980, origin_idx=9),
+    ]
+
+    hit_clusters, context_clusters = split_active_hit_and_context_obs(
+        detected,
+        htf_df=htf_df,
+        ltf_df=ltf_df,
+        last_price=0.768,
+        htf_atr=0.04,
+        ltf_atr=0.01,
+        hit_merge_tol_atr=0.15,
+    )
+
+    assert len(hit_clusters) == 1
+    active = hit_clusters[0]
+    assert active.ob_score == 2
+    assert active.sources == {OB_SOURCE_BREAKER, OB_SOURCE_LUXALGO}
+    assert f"{OB_SOURCE_LUXALGO}:internal" in active.subtypes
+    assert f"{OB_SOURCE_LUXALGO}:swing" in active.subtypes
+    assert active.low == pytest.approx(0.760)
+    assert active.high == pytest.approx(0.790)
+    assert active.high < 0.80  # No mega-box swallowing 0.81-0.86 or 0.99-1.11
+
+    assert len(context_clusters) == 3
+    ctx_ranges = sorted((round(c.low, 2), round(c.high, 2)) for c in context_clusters)
+    assert ctx_ranges == [(0.72, 0.75), (0.81, 0.86), (0.99, 1.11)]
+    assert all(c.sources == {OB_SOURCE_DETECTOR} for c in context_clusters)
+
 
 

@@ -290,6 +290,28 @@ export interface ObRadarRow {
       origin_ts_ms?: number | null;
       ob_score?: number;
       sources_hit?: string[];
+      subtypes?: string[];
+      is_breaker?: boolean;
+    }>;
+    hit_sources?: string[];
+    hit_merged_boxes?: Array<{
+      low: number;
+      high: number;
+      direction: "BULLISH" | "BEARISH";
+      origin_ts_ms?: number | null;
+      ob_score?: number;
+      sources_hit?: string[];
+      subtypes?: string[];
+      is_breaker?: boolean;
+    }>;
+    context_ob_boxes?: Array<{
+      low: number;
+      high: number;
+      direction: "BULLISH" | "BEARISH";
+      origin_ts_ms?: number | null;
+      ob_score?: number;
+      sources_hit?: string[];
+      subtypes?: string[];
       is_breaker?: boolean;
     }>;
   } | null;
