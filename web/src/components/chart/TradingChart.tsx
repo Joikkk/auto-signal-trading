@@ -6,17 +6,19 @@ import { Trash2 } from "lucide-react";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { ChartZoneOverlay, Market } from "@/lib/types";
 import {
+  CHOCH_MARKER_OVERLAY,
   OB_ZONE_BOX_OVERLAY,
   TRADE_MARKER_OVERLAY,
   ensureTradeMarkerOverlay,
   findCandleIndex,
   markerBelow,
   markerColor,
+  type ChochMarker,
   type ObZoneOverlay,
   type TradeMarker,
 } from "./tradeMarkers";
 
-export type { ObZoneOverlay, TradeMarker } from "./tradeMarkers";
+export type { ChochMarker, ObZoneOverlay, TradeMarker } from "./tradeMarkers";
 
 export interface SignalOverlayProps {
   entryMin: number;
@@ -85,6 +87,8 @@ export function TradingChart({
   defaultTimeframe,
   signalOverlay,
   obZones,
+  chochMarkers,
+  radarMode = false,
   onLivePrice,
   onCandlesLoaded,
   tradeMarkers,
@@ -94,8 +98,12 @@ export function TradingChart({
   symbol: string;
   defaultTimeframe?: string;
   signalOverlay?: SignalOverlayProps;
-  /** Shaded Order Block zones (HTF OB / Refined LTF OB) for Watchlist & Prepare monitoring. */
+  /** Shaded Order Block zones (merged HTF OB + dashed LTF OB). */
   obZones?: ObZoneOverlay[];
+  /** CHoCH close-body markers on the chart. */
+  chochMarkers?: ChochMarker[];
+  /** Strictly non-call OB Radar mode: hides Entry/SL/TP/S&R/Entry-Exit controls. */
+  radarMode?: boolean;
   onLivePrice?: (price: number) => void;
   onCandlesLoaded?: (candles: KLineData[], timeframe: string) => void;
   /** Entry / TP / exit arrows on the exact candles (Performance evaluation). */
@@ -110,10 +118,12 @@ export function TradingChart({
     defaultTimeframe && tfs.includes(defaultTimeframe) ? defaultTimeframe : market === "crypto" ? "1h" : "1d"
   );
   const [activeIndicators, setActiveIndicators] = useState<string[]>(["EMA", "VOL"]);
-  const [showSignalLines, setShowSignalLines] = useState(true);
-  const [showSrZones, setShowSrZones] = useState(true);
+  const [showSignalLines, setShowSignalLines] = useState(!radarMode);
+  const [showSrZones, setShowSrZones] = useState(!radarMode);
+  const [showChoch, setShowChoch] = useState(true);
+  const [showObBoxes, setShowObBoxes] = useState(true);
   const [statusMsg, setStatusMsg] = useState<string>("Memuat chart...");
-  const [showMarkers, setShowMarkers] = useState(true);
+  const [showMarkers, setShowMarkers] = useState(!radarMode);
   const [loadedRows, setLoadedRows] = useState<KLineData[]>([]);
   const [markerNote, setMarkerNote] = useState<string>("");
   const focusFrom = focusRange?.fromMs;
@@ -143,7 +153,21 @@ export function TradingChart({
     });
     chartRef.current = chart;
     if (chart) {
-      chart.createIndicator("EMA", false, { id: "candle_pane" });
+      chart.createIndicator(
+        {
+          name: "EMA",
+          calcParams: [21, 50, 200],
+          styles: {
+            lines: [
+              { color: "#f59e0b", size: 1.5, smooth: false, style: LineType.Solid, dashedValue: [] }, // EMA 21
+              { color: "#22d3ee", size: 1.5, smooth: false, style: LineType.Solid, dashedValue: [] }, // EMA 50
+              { color: "#a855f7", size: 2, smooth: false, style: LineType.Solid, dashedValue: [] },   // EMA 200
+            ],
+          },
+        },
+        false,
+        { id: "candle_pane" }
+      );
       chart.createIndicator("VOL", false, { id: "pane_VOL" });
     }
 
@@ -372,12 +396,12 @@ export function TradingChart({
     }
   }, [tradeMarkers, loadedRows, showMarkers]);
 
-  // 5. Shaded Order Block zones (SMC Watchlist / Prepare for Entry / Signal)
+  // 5. Shaded Order Block zones (merged HTF OB + distinct dashed LTF OB)
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     chart.removeOverlay({ groupId: "ob_zone_boxes" });
-    if (!obZones?.length || loadedRows.length === 0) return;
+    if (!showObBoxes || !obZones?.length || loadedRows.length === 0) return;
 
     const firstTs = loadedRows[0].timestamp;
     const lastTs = loadedRows[loadedRows.length - 1].timestamp;
@@ -398,14 +422,23 @@ export function TradingChart({
     };
 
     for (const z of obZones) {
-      const isBull = z.direction === "BULLISH";
-      const isRefined = z.kind === "refined";
-      const fillColor = isRefined
-        ? "rgba(245, 158, 11, 0.22)"
-        : isBull
+      const isLtf = z.kind === "ltf" || z.kind === "refined";
+      // Single consistent color for HTF OB (blue) vs visually separated dashed amber for LTF OB
+      const fillColor = isLtf
+        ? "rgba(245, 158, 11, 0.18)"
+        : radarMode
+        ? "rgba(59, 130, 246, 0.15)"
+        : z.direction === "BULLISH"
         ? "rgba(16, 185, 129, 0.16)"
         : "rgba(244, 63, 94, 0.16)";
-      const borderColor = isRefined ? "#f59e0b" : isBull ? "#10b981" : "#f43f5e";
+      const borderColor = isLtf
+        ? "#f59e0b"
+        : radarMode
+        ? "#3b82f6"
+        : z.direction === "BULLISH"
+        ? "#10b981"
+        : "#f43f5e";
+      const borderStyle = z.borderStyle ?? (isLtf ? "dashed" : "solid");
       const originTs = resolveOriginTs(z.startTsMs);
       chart.createOverlay({
         name: OB_ZONE_BOX_OVERLAY,
@@ -420,10 +453,38 @@ export function TradingChart({
           fillColor,
           borderColor,
           badgeColor: borderColor,
+          borderStyle,
+          labelAlign: isLtf ? "bottom" : "top",
         },
       });
     }
-  }, [obZones, loadedRows]);
+  }, [obZones, loadedRows, showObBoxes, radarMode]);
+
+  // 6. CHoCH close-body markers pinned to exact candles
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    chart.removeOverlay({ groupId: "choch_markers" });
+    if (!showChoch || !chochMarkers?.length || loadedRows.length === 0) return;
+
+    for (const cm of chochMarkers) {
+      const idx = findCandleIndex(loadedRows, cm.timeMs + 1);
+      if (idx < 0) continue;
+      const row = loadedRows[idx];
+      const isBull = cm.direction === "BULLISH";
+      chart.createOverlay({
+        name: CHOCH_MARKER_OVERLAY,
+        groupId: "choch_markers",
+        lock: true,
+        points: [{ timestamp: row.timestamp, value: isBull ? row.high : row.low }],
+        extendData: {
+          text: `${cm.label} ${formatPrice(cm.price)}`,
+          color: isBull ? "#22d3ee" : "#fb7185",
+          above: isBull,
+        },
+      });
+    }
+  }, [chochMarkers, loadedRows, showChoch]);
 
   const toggleIndicator = (name: string) => {
     const chart = chartRef.current;
@@ -433,6 +494,23 @@ export function TradingChart({
     if (activeIndicators.includes(name)) {
       chart.removeIndicator(paneId, name);
       setActiveIndicators((prev) => prev.filter((x) => x !== name));
+    } else if (name === "EMA") {
+      chart.createIndicator(
+        {
+          name: "EMA",
+          calcParams: [21, 50, 200],
+          styles: {
+            lines: [
+              { color: "#f59e0b", size: 1.5, smooth: false, style: LineType.Solid, dashedValue: [] },
+              { color: "#22d3ee", size: 1.5, smooth: false, style: LineType.Solid, dashedValue: [] },
+              { color: "#a855f7", size: 2, smooth: false, style: LineType.Solid, dashedValue: [] },
+            ],
+          },
+        },
+        true,
+        { id: paneId }
+      );
+      setActiveIndicators((prev) => [...prev, name]);
     } else {
       chart.createIndicator(name, isMain, { id: paneId });
       setActiveIndicators((prev) => [...prev, name]);
@@ -519,38 +597,70 @@ export function TradingChart({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 md:justify-end md:gap-3">
-          {(signalOverlay || (tradeMarkers?.length ?? 0) > 0) && (
-            <div className="flex items-center gap-3">
-              {tradeMarkers?.length ? (
+          {radarMode ? (
+            <div className="flex flex-wrap items-center gap-2.5 text-[10px] sm:text-[11px]">
+              <span className="inline-flex items-center gap-1 font-mono text-amber-300">
+                <span className="h-0.5 w-3 bg-amber-400" /> EMA 21
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono text-cyan-300">
+                <span className="h-0.5 w-3 bg-cyan-400" /> EMA 50
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono text-purple-300">
+                <span className="h-0.5 w-3 bg-purple-400" /> EMA 200
+              </span>
+              <label className="inline-flex min-h-[28px] cursor-pointer items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={showObBoxes}
+                  onChange={(e) => setShowObBoxes(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-blue-500"
+                />
+                <span>OB HTF/LTF</span>
+              </label>
+              <label className="inline-flex min-h-[28px] cursor-pointer items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={showChoch}
+                  onChange={(e) => setShowChoch(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-cyan-400"
+                />
+                <span>CHoCH</span>
+              </label>
+            </div>
+          ) : (
+            (signalOverlay || (tradeMarkers?.length ?? 0) > 0) && (
+              <div className="flex items-center gap-3">
+                {tradeMarkers?.length ? (
+                  <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={showMarkers}
+                      onChange={(e) => setShowMarkers(e.target.checked)}
+                      className="h-4 w-4 accent-sky-500 md:h-3.5 md:w-3.5"
+                    />
+                    <span>Entry/Exit</span>
+                  </label>
+                ) : null}
                 <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
                   <input
                     type="checkbox"
-                    checked={showMarkers}
-                    onChange={(e) => setShowMarkers(e.target.checked)}
-                    className="h-4 w-4 accent-sky-500 md:h-3.5 md:w-3.5"
+                    checked={showSignalLines}
+                    onChange={(e) => setShowSignalLines(e.target.checked)}
+                    className="h-4 w-4 accent-emerald-500 md:h-3.5 md:w-3.5"
                   />
-                  <span>Entry/Exit</span>
+                  <span>Entry/SL/TP</span>
                 </label>
-              ) : null}
-              <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={showSignalLines}
-                  onChange={(e) => setShowSignalLines(e.target.checked)}
-                  className="h-4 w-4 accent-emerald-500 md:h-3.5 md:w-3.5"
-                />
-                <span>Entry/SL/TP</span>
-              </label>
-              <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={showSrZones}
-                  onChange={(e) => setShowSrZones(e.target.checked)}
-                  className="h-4 w-4 accent-amber-500 md:h-3.5 md:w-3.5"
-                />
-                <span>S&amp;R</span>
-              </label>
-            </div>
+                <label className="inline-flex min-h-[32px] cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={showSrZones}
+                    onChange={(e) => setShowSrZones(e.target.checked)}
+                    className="h-4 w-4 accent-amber-500 md:h-3.5 md:w-3.5"
+                  />
+                  <span>S&amp;R</span>
+                </label>
+              </div>
+            )
           )}
           <span className="truncate text-[10px] text-slate-500 md:text-[11px]">
             {statusMsg}

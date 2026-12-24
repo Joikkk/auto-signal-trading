@@ -126,6 +126,8 @@ class ObRadarItem:
     stoch_rsi_label: str   # OVERSOLD | OVERBOUGHT | NEUTRAL
     context_hint: str
     updated_at: str
+    ltf_ob: dict[str, Any] | None = None
+    htf_merged_obs: list[dict[str, Any]] = field(default_factory=list)
 
     def to_db_row(self) -> dict[str, Any]:
         return {
@@ -179,6 +181,8 @@ class ObRadarItem:
                 "minus_di": self.minus_di,
                 "stoch_rsi": f"K {self.stoch_rsi_k:.1f} / D {self.stoch_rsi_d:.1f} ({self.stoch_rsi_label})",
                 "context_hint": self.context_hint,
+                "ltf_ob": self.ltf_ob,
+                "htf_merged_obs": self.htf_merged_obs,
             },
             "updated_at": self.updated_at,
         }
@@ -234,6 +238,57 @@ def cluster_ob_zones(
                 )
             )
     return clusters
+
+
+def select_representative_ltf_ob(
+    ltf_df: pd.DataFrame,
+    *,
+    direction: str,
+    htf_low: float,
+    htf_high: float,
+    ltf_atr: float,
+    merge_tol_atr: float = 0.5,
+) -> dict[str, Any] | None:
+    """
+    Detects and merges LTF Order Blocks in the paired lower timeframe (M15 for 2H/H4, H1 for D1),
+    returning 1 representative unified LTF OB box for chart overlay.
+    Prioritizes same-direction LTF OBs overlapping the HTF OB zone; otherwise selects the
+    nearest active same-direction LTF OB (within 4 * LTF ATR of the HTF zone).
+    """
+    if ltf_df is None or len(ltf_df) < 25:
+        return None
+    l_obs = (
+        detect_ob_breaker_blocks(ltf_df, length=10, show_bull=3, show_bear=3)
+        + detect_ob_volume_detector(ltf_df, length=5, bull_ext_last=3, bear_ext_last=3, mitigation="Wick")
+        + detect_ob_smc_luxalgo(ltf_df, swing_size=30, internal_size=5, atr_len=100, max_per_kind=3, mitigation="Close")
+    )
+    same_dir = [o for o in l_obs if o.direction == direction and not o.breaker]
+    if not same_dir:
+        return None
+
+    l_clusters = cluster_ob_zones(same_dir, htf_atr=max(ltf_atr, 1e-12), merge_tol_atr=merge_tol_atr)
+    if not l_clusters:
+        return None
+
+    overlapping = [c for c in l_clusters if c.low <= htf_high and c.high >= htf_low]
+    chosen: ObCluster | None = None
+    if overlapping:
+        # Prefer highest confluence score, then newest origin
+        overlapping.sort(key=lambda c: (-c.ob_score, -c.origin_ts_ms))
+        chosen = overlapping[0]
+    else:
+        htf_mid = (htf_low + htf_high) * 0.5
+        l_clusters.sort(key=lambda c: (abs(((c.low + c.high) * 0.5) - htf_mid), -c.ob_score))
+        chosen = l_clusters[0]
+
+    return {
+        "low": round(float(chosen.low), 8),
+        "high": round(float(chosen.high), 8),
+        "direction": chosen.direction,
+        "origin_ts_ms": int(chosen.origin_ts_ms),
+        "ob_score": int(chosen.ob_score),
+        "sources_hit": sorted(chosen.sources),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +595,27 @@ def evaluate_ob_radar_group(
         )
         ob_id = cl.make_ob_id(symbol, tf_group)
         radar_key = f"{symbol}:{tf_group}:{cl.direction}"
+        ltf_ob_dict = select_representative_ltf_ob(
+            ltf_df,
+            direction=cl.direction,
+            htf_low=cl.low,
+            htf_high=cl.high,
+            ltf_atr=ltf_atr_v,
+            merge_tol_atr=float(cfg.get("cluster_merge_tol_atr", 0.5)),
+        )
+        merged_htf_payload = [
+            {
+                "low": round(float(c.low), 8),
+                "high": round(float(c.high), 8),
+                "direction": c.direction,
+                "origin_ts_ms": int(c.origin_ts_ms),
+                "ob_score": int(c.ob_score),
+                "sources_hit": sorted(c.sources),
+                "is_breaker": bool(c.is_breaker),
+            }
+            for c in clusters
+            if c.ob_score >= 1
+        ]
         items.append(
             ObRadarItem(
                 radar_key=radar_key,
@@ -578,6 +654,8 @@ def evaluate_ob_radar_group(
                 stoch_rsi_label=stoch_snap.label,
                 context_hint=hint,
                 updated_at=now_iso,
+                ltf_ob=ltf_ob_dict,
+                htf_merged_obs=merged_htf_payload,
             )
         )
 

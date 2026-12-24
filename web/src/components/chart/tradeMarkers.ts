@@ -16,15 +16,26 @@ export interface TradeMarker {
 
 export const TRADE_MARKER_OVERLAY = "tradeMarker";
 export const OB_ZONE_BOX_OVERLAY = "obZoneBox";
+export const CHOCH_MARKER_OVERLAY = "chochMarker";
+
+export interface ChochMarker {
+  timeMs: number;
+  price: number;
+  direction: "BULLISH" | "BEARISH";
+  label: string;
+}
 
 export interface ObZoneOverlay {
   low: number;
   high: number;
   direction: "BULLISH" | "BEARISH";
   label: string;
-  kind: "htf" | "refined";
+  kind: "htf" | "refined" | "ltf";
   /** Origin candle open timestamp (ms). Box starts at this candle and extends to the right edge. */
   startTsMs?: number | null;
+  score?: number;
+  sources?: string[];
+  borderStyle?: "solid" | "dashed";
 }
 
 const TONE_COLORS: Record<TradeMarker["tone"], string> = {
@@ -38,8 +49,9 @@ let registered = false;
 
 /**
  * Registers custom chart overlays:
- * 1) `tradeMarker`: small arrow + label pinned to one candle.
- * 2) `obZoneBox`: shaded Order Block rectangle starting at the origin candle and extending right.
+ * 1) `tradeMarker`: small arrow + label pinned to one candle (Performance evaluation only).
+ * 2) `obZoneBox`: shaded Order Block rectangle (supports solid HTF & dashed LTF styles).
+ * 3) `chochMarker`: crisp Change of Character (CHoCH) close-body marker + label.
  */
 export function ensureTradeMarkerOverlay(): void {
   if (registered) return;
@@ -113,10 +125,13 @@ export function ensureTradeMarkerOverlay(): void {
         fillColor?: string;
         borderColor?: string;
         badgeColor?: string;
+        borderStyle?: "solid" | "dashed";
+        labelAlign?: "top" | "bottom";
       };
-      const fillColor = data.fillColor ?? "rgba(16, 185, 129, 0.14)";
-      const borderColor = data.borderColor ?? "#10b981";
+      const fillColor = data.fillColor ?? "rgba(59, 130, 246, 0.16)";
+      const borderColor = data.borderColor ?? "#3b82f6";
       const badgeColor = data.badgeColor ?? borderColor;
+      const isDashed = data.borderStyle === "dashed";
       const box: OverlayFigure = {
         type: "rect",
         attrs: { x: startX, y: yTop, width, height },
@@ -124,18 +139,21 @@ export function ensureTradeMarkerOverlay(): void {
           style: "stroke_fill",
           color: fillColor,
           borderColor,
-          borderSize: 1.5,
+          borderSize: isDashed ? 1.5 : 1.5,
+          borderStyle: isDashed ? "dashed" : "solid",
+          borderDashedValue: isDashed ? [5, 4] : [0, 0],
         },
         ignoreEvent: true,
       };
+      const placeBottom = data.labelAlign === "bottom";
       const text: OverlayFigure = {
         type: "text",
         attrs: {
           x: bounding.width - 8,
-          y: yTop + 4,
+          y: placeBottom ? yBottom - 4 : yTop + 4,
           text: data.label ?? "OB ZONE",
           align: "right",
-          baseline: "top",
+          baseline: placeBottom ? "bottom" : "top",
         },
         styles: {
           color: "#0b0f17",
@@ -151,6 +169,58 @@ export function ensureTradeMarkerOverlay(): void {
         ignoreEvent: true,
       };
       return [box, text];
+    },
+  });
+
+  registerOverlay({
+    name: CHOCH_MARKER_OVERLAY,
+    totalStep: 2,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ overlay, coordinates }): OverlayFigure[] => {
+      const p = coordinates[0];
+      if (!p) return [];
+      const data = (overlay.extendData ?? {}) as { text?: string; color?: string; above?: boolean };
+      const color = data.color ?? "#22d3ee";
+      const above = data.above ?? true;
+      const r = 6;
+      const diamond: OverlayFigure = {
+        type: "polygon",
+        attrs: {
+          coordinates: [
+            { x: p.x, y: p.y - r },
+            { x: p.x + r, y: p.y },
+            { x: p.x, y: p.y + r },
+            { x: p.x - r, y: p.y },
+          ],
+        },
+        styles: { style: "fill", color },
+        ignoreEvent: true,
+      };
+      const label: OverlayFigure = {
+        type: "text",
+        attrs: {
+          x: p.x,
+          y: above ? p.y - r - 4 : p.y + r + 4,
+          text: data.text ?? "CHoCH",
+          align: "center",
+          baseline: above ? "bottom" : "top",
+        },
+        styles: {
+          color: "#0b0f17",
+          size: 10,
+          weight: "bold",
+          backgroundColor: color,
+          borderRadius: 3,
+          paddingLeft: 5,
+          paddingRight: 5,
+          paddingTop: 2,
+          paddingBottom: 2,
+        },
+        ignoreEvent: true,
+      };
+      return [diamond, label];
     },
   });
 }

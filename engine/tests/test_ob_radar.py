@@ -285,3 +285,81 @@ def test_publish_drafts_hard_disabled_in_ob_radar_mode() -> None:
         )
     )
     assert res == 0
+
+
+def test_ob_box_merging_3of3_partial_and_non_overlap() -> None:
+    # 3/3 full/partial overlap -> MUST merge into 1 unified box with union range [min(low), max(high)]
+    overlapping = [
+        DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=100.0, high=102.0, origin_ts_ms=1000, origin_idx=10),
+        DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=101.2, high=103.5, origin_ts_ms=1005, origin_idx=11),
+        DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=99.5, high=101.0, origin_ts_ms=1002, origin_idx=12),
+    ]
+    merged_3 = cluster_ob_zones(overlapping, htf_atr=1.0, merge_tol_atr=0.25)
+    assert len(merged_3) == 1
+    assert merged_3[0].ob_score == 3
+    assert merged_3[0].low == pytest.approx(99.5)
+    assert merged_3[0].high == pytest.approx(103.5)
+
+    # Partial overlap (2 sources) + separate non-overlapping box (1 source) -> MUST produce 2 distinct boxes
+    mixed = [
+        DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=100.0, high=102.0, origin_ts_ms=2000, origin_idx=20),
+        DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=101.8, high=103.0, origin_ts_ms=2001, origin_idx=21),
+        DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=120.0, high=122.0, origin_ts_ms=2002, origin_idx=22),
+    ]
+    merged_mixed = cluster_ob_zones(mixed, htf_atr=1.0, merge_tol_atr=0.25)
+    assert len(merged_mixed) == 2
+    by_low = sorted(merged_mixed, key=lambda c: c.low)
+    assert by_low[0].ob_score == 2
+    assert by_low[0].low == pytest.approx(100.0) and by_low[0].high == pytest.approx(103.0)
+    assert by_low[1].ob_score == 1
+    assert by_low[1].low == pytest.approx(120.0) and by_low[1].high == pytest.approx(122.0)
+
+
+def test_ob_radar_db_payload_has_no_long_short_call_fields() -> None:
+    item = ObRadarItem(
+        radar_key="BTCUSDT:H4:BULLISH",
+        ob_id="ob-test",
+        symbol="BTCUSDT",
+        tf_group="H4",
+        htf="4h",
+        ltf="15m",
+        direction="BULLISH",
+        ob_score=3,
+        sources_hit=[OB_SOURCE_BREAKER, OB_SOURCE_DETECTOR, OB_SOURCE_LUXALGO],
+        reaction_state="BOUNCE_WITH_CHOCH",
+        is_breaker=False,
+        ob_low=90000.0,
+        ob_high=91000.0,
+        origin_ts_ms=1_700_000_000_000,
+        last_price=92000.0,
+        htf_atr=800.0,
+        ltf_atr=250.0,
+        bounce_atr_dist=0.9,
+        choch_level=91500.0,
+        choch_ts_ms=1_700_003_600_000,
+        choch_atr_dist=0.5,
+        trend_label="UP",
+        ema_21=91500.0,
+        ema_50=90500.0,
+        ema_200=88000.0,
+        ema_alignment="BULL_FULL",
+        adx=29.0,
+        plus_di=32.0,
+        minus_di=14.0,
+        adx_regime="STRONG_TREND",
+        ichimoku={"context": "Harga di atas Kumo hijau"},
+        stoch_rsi_k=24.0,
+        stoch_rsi_d=21.0,
+        stoch_rsi_label="NEUTRAL",
+        context_hint="Pantulan OB 3/3 + konfirmasi CHoCH LTF",
+        updated_at=datetime.now(timezone.utc).isoformat(),
+        ltf_ob={"low": 90200.0, "high": 90600.0, "direction": "BULLISH", "origin_ts_ms": 1_700_001_000_000, "ob_score": 1},
+        htf_merged_obs=[{"low": 90000.0, "high": 91000.0, "direction": "BULLISH", "ob_score": 3}],
+    )
+    row = item.to_db_row()
+    forbidden = {"entry_min", "entry_max", "stop_loss", "tp1", "tp2", "tp3", "initial_rr", "live_rr", "recommendation"}
+    assert forbidden.isdisjoint(row.keys())
+    assert forbidden.isdisjoint((row.get("checklist_json") or {}).keys())
+    assert row["checklist_json"]["ltf_ob"]["low"] == 90200.0
+    assert len(row["checklist_json"]["htf_merged_obs"]) == 1
+

@@ -260,6 +260,39 @@ export interface ObRadarRow {
   stoch_rsi_d: number | null;
   stoch_rsi_label: "OVERSOLD" | "OVERBOUGHT" | "NEUTRAL";
   context_hint: string;
+  checklist_json?: {
+    tf_group?: string;
+    tf_pair?: string;
+    ob_score?: string;
+    sources_hit?: string[];
+    reaction_state?: string;
+    is_breaker?: boolean;
+    trend?: string;
+    ema_alignment?: string;
+    ichimoku_context?: string;
+    adx?: number;
+    plus_di?: number;
+    minus_di?: number;
+    stoch_rsi?: string;
+    context_hint?: string;
+    ltf_ob?: {
+      low: number;
+      high: number;
+      direction: "BULLISH" | "BEARISH";
+      origin_ts_ms?: number | null;
+      ob_score?: number;
+      sources_hit?: string[];
+    } | null;
+    htf_merged_obs?: Array<{
+      low: number;
+      high: number;
+      direction: "BULLISH" | "BEARISH";
+      origin_ts_ms?: number | null;
+      ob_score?: number;
+      sources_hit?: string[];
+      is_breaker?: boolean;
+    }>;
+  } | null;
   updated_at: string;
 }
 
