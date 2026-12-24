@@ -697,6 +697,41 @@ def group_radar_items_by_tf(items: list[ObRadarItem]) -> dict[str, list[ObRadarI
     return {g: sort_radar_items_for_group(lst) for g, lst in grouped.items()}
 
 
+def filter_radar_items(
+    items: list[ObRadarItem],
+    *,
+    tf_group: str | None = None,
+    ob_scores: set[int] | list[int] | None = None,
+    ob_direction: str = "ALL",
+    trend_direction: str = "ALL",
+) -> list[ObRadarItem]:
+    """
+    Strict multi-faceted filter matching `web/src/lib/ob-radar-filters.ts`:
+      - AND across dimensions (`tf_group` x `ob_scores` x `ob_direction` x `trend_direction`)
+      - OR inside `ob_scores` (exact match: `{1}` returns ONLY 1/3, never 2/3 or 3/3)
+      - Strict exclusion of `SIDEWAYS` when `trend_direction` is `"UP"` or `"DOWN"`
+      - Pinning/sorting (`BOUNCE_WITH_CHOCH` -> `BOUNCE` -> `IN_RANGE` -> `BROKEN`) runs AFTER filtering
+    """
+    allowed_scores = {int(s) for s in ob_scores} if ob_scores else None
+    dir_f = ob_direction.upper()
+    trend_f = trend_direction.upper()
+
+    matched: list[ObRadarItem] = []
+    for it in items:
+        if tf_group and it.tf_group != tf_group:
+            continue
+        if allowed_scores is not None and int(it.ob_score) not in allowed_scores:
+            continue
+        if dir_f != "ALL" and it.direction != dir_f:
+            continue
+        if trend_f == "UP" and it.trend_label != "UP":
+            continue
+        if trend_f == "DOWN" and it.trend_label != "DOWN":
+            continue
+        matched.append(it)
+    return sort_radar_items_for_group(matched)
+
+
 # ---------------------------------------------------------------------------
 # 6. Telegram Transition & Anti-Spam Dedup Helper
 # ---------------------------------------------------------------------------

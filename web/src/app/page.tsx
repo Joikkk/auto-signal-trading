@@ -38,6 +38,7 @@ export default function HomePage() {
   const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
   const [prepareZones, setPrepareZones] = useState<ObWatchlistRow[]>([]);
   const [obRadarItems, setObRadarItems] = useState<ObRadarRow[]>([]);
+  const [obRadarError, setObRadarError] = useState<string | null>(null);
   const [obMonitorFilter, setObMonitorFilter] = useState<"all" | "PREPARE_FOR_ENTRY" | "WATCHLIST">("all");
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -129,6 +130,7 @@ export default function HomePage() {
 
       // Deterministic OB Radar & Screener (2H, H4, D1 — No Auto-Trade / No Calls)
       let radarData: ObRadarRow[] = [];
+      let radarErr: string | null = null;
       if (market === "crypto") {
         try {
           const radarResp = await supabase
@@ -138,11 +140,13 @@ export default function HomePage() {
             .order("ob_score", { ascending: false })
             .order("updated_at", { ascending: false })
             .limit(600);
-          if (!radarResp.error && Array.isArray(radarResp.data)) {
+          if (radarResp.error) {
+            radarErr = radarResp.error.message || "Query ob_radar_items gagal.";
+          } else if (Array.isArray(radarResp.data)) {
             radarData = radarResp.data as ObRadarRow[];
           }
-        } catch {
-          // migration not applied yet
+        } catch (err) {
+          radarErr = err instanceof Error ? err.message : "Gagal memuat data OB Radar.";
         }
       }
 
@@ -154,6 +158,7 @@ export default function HomePage() {
         setCalibrationRows(calData);
         setPrepareZones(prepData);
         setObRadarItems(radarData);
+        setObRadarError(radarErr);
         setLoading(false);
       }
     };
@@ -496,7 +501,7 @@ export default function HomePage() {
 
         {/* Primary Deterministic OB Radar & Screener (2H, H4, D1 — No Auto-Trade / No Calls) */}
         {viewTab === "radar" && !authRequired && (
-          <ObRadarBoard items={obRadarItems} loading={loading} />
+          <ObRadarBoard items={obRadarItems} loading={loading} loadError={obRadarError} />
         )}
 
         {/* Stage 1 (WATCHLIST) & Stage 2 (PREPARE_FOR_ENTRY) SMC OB Monitor */}

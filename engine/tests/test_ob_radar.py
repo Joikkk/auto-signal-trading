@@ -30,6 +30,7 @@ from engine.strategies.ob_radar import (
     classify_ob_reaction,
     cluster_ob_zones,
     detect_ltf_choch_close_body,
+    filter_radar_items,
     group_radar_items_by_tf,
     should_emit_radar_alert,
     sort_radar_items_for_group,
@@ -362,4 +363,87 @@ def test_ob_radar_db_payload_has_no_long_short_call_fields() -> None:
     assert forbidden.isdisjoint((row.get("checklist_json") or {}).keys())
     assert row["checklist_json"]["ltf_ob"]["low"] == 90200.0
     assert len(row["checklist_json"]["htf_merged_obs"]) == 1
+
+
+def test_strict_multifaceted_filters_and_pinning_compliance() -> None:
+    def _mk(sym: str, group: str, state: str, score: int, direction: str, trend: str) -> ObRadarItem:
+        htf, ltf = RADAR_TF_GROUPS[group]
+        return ObRadarItem(
+            radar_key=f"{sym}:{group}:{direction}",
+            ob_id=f"ob-{sym}",
+            symbol=sym,
+            tf_group=group,
+            htf=htf,
+            ltf=ltf,
+            direction=direction,
+            ob_score=score,
+            sources_hit=[OB_SOURCE_BREAKER][:score],
+            reaction_state=state,
+            is_breaker=False,
+            ob_low=100.0,
+            ob_high=102.0,
+            origin_ts_ms=1_700_000_000_000,
+            last_price=101.0,
+            htf_atr=1.0,
+            ltf_atr=0.5,
+            bounce_atr_dist=0.5,
+            choch_level=None,
+            choch_ts_ms=None,
+            choch_atr_dist=None,
+            trend_label=trend,
+            ema_21=102.0,
+            ema_50=101.0,
+            ema_200=99.0,
+            ema_alignment="BULL_FULL",
+            adx=26.0,
+            plus_di=28.0,
+            minus_di=14.0,
+            adx_regime="STRONG_TREND",
+            ichimoku={},
+            stoch_rsi_k=50.0,
+            stoch_rsi_d=50.0,
+            stoch_rsi_label="NEUTRAL",
+            context_hint="non-call",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    dataset = [
+        _mk("PIN_SIDEWAYS", "H4", "BOUNCE_WITH_CHOCH", 3, "BULLISH", "SIDEWAYS"),  # pinned item, MUST be excluded by UP/DOWN & 1/3
+        _mk("PIN_BEAR", "H4", "BOUNCE_WITH_CHOCH", 2, "BEARISH", "DOWN"),
+        _mk("BULL_UP_1", "H4", "IN_RANGE", 1, "BULLISH", "UP"),
+        _mk("BULL_UP_2", "H4", "BOUNCE", 2, "BULLISH", "UP"),
+        _mk("BULL_UP_3", "H4", "IN_RANGE", 3, "BULLISH", "UP"),
+        _mk("BULL_SW_2", "H4", "IN_RANGE", 2, "BULLISH", "SIDEWAYS"),
+        _mk("BEAR_SW_1", "H4", "BOUNCE", 1, "BEARISH", "SIDEWAYS"),
+        _mk("OTHER_TF", "D1", "BOUNCE_WITH_CHOCH", 1, "BULLISH", "UP"),
+    ]
+
+    # 1) Clicking 1/3 ONLY must NOT include 2/3 or 3/3 (nor pinned 3/3 item)
+    only_1 = filter_radar_items(dataset, tf_group="H4", ob_scores=[1])
+    assert [x.symbol for x in only_1] == ["BEAR_SW_1", "BULL_UP_1"]
+    assert all(x.ob_score == 1 for x in only_1)
+
+    # 2) Multi-select 1/3 + 2/3 uses OR within dimension, excludes 3/3
+    one_or_two = filter_radar_items(dataset, tf_group="H4", ob_scores=[1, 2])
+    assert all(x.ob_score in {1, 2} for x in one_or_two)
+    assert "PIN_SIDEWAYS" not in {x.symbol for x in one_or_two}
+    assert "BULL_UP_3" not in {x.symbol for x in one_or_two}
+
+    # 3) Uptrend STRICTLY excludes SIDEWAYS and DOWN (even if BOUNCE_WITH_CHOCH!)
+    up_only = filter_radar_items(dataset, tf_group="H4", trend_direction="UP")
+    assert {x.symbol for x in up_only} == {"BULL_UP_1", "BULL_UP_2", "BULL_UP_3"}
+    assert all(x.trend_label == "UP" for x in up_only)
+
+    # 4) Downtrend STRICTLY excludes SIDEWAYS and UP
+    down_only = filter_radar_items(dataset, tf_group="H4", trend_direction="DOWN")
+    assert [x.symbol for x in down_only] == ["PIN_BEAR"]
+
+    # 5) Combined AND: Bullish OB + Uptrend + 2/3
+    combo = filter_radar_items(dataset, tf_group="H4", ob_scores=[2], ob_direction="BULLISH", trend_direction="UP")
+    assert [x.symbol for x in combo] == ["BULL_UP_2"]
+
+    # 6) Impossible combo returns empty list (no forced pin)
+    empty = filter_radar_items(dataset, tf_group="H4", ob_scores=[3], ob_direction="BEARISH", trend_direction="UP")
+    assert empty == []
+
 

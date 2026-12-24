@@ -2,7 +2,17 @@
 
 import Link from "next/link";
 import { useMemo, useState } from "react";
-import { BookOpen, LineChart, Pin, Radar, Search, ShieldAlert } from "lucide-react";
+import { BookOpen, Filter, LineChart, Pin, Radar, RotateCcw, Search, ShieldAlert } from "lucide-react";
+import {
+  computeFacetCounts,
+  filterObRadarRows,
+  hasActiveRadarFilters,
+  partitionPinnedRadarRows,
+  type ObDirectionFilter,
+  type ObRadarFilterState,
+  type ObScoreValue,
+  type TrendDirectionFilter,
+} from "@/lib/ob-radar-filters";
 import type { ObRadarRow, ObRadarTfGroup } from "@/lib/types";
 import { formatRelativeAge } from "@/lib/validity";
 
@@ -26,13 +36,6 @@ const SOURCE_LABELS: Record<string, { short: string; cls: string }> = {
     cls: "border-violet-500/40 bg-violet-500/15 text-violet-300",
   },
 };
-
-function sortByScoreDesc(rows: ObRadarRow[]): ObRadarRow[] {
-  return [...rows].sort((a, b) => {
-    if (b.ob_score !== a.ob_score) return b.ob_score - a.ob_score;
-    return a.symbol.localeCompare(b.symbol);
-  });
-}
 
 function fmtPrice(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(Number(v))) return "—";
@@ -196,16 +199,45 @@ function RadarCard({ item }: { item: ObRadarRow }) {
 export function ObRadarBoard({
   items,
   loading,
+  loadError = null,
 }: {
   items: ObRadarRow[];
   loading: boolean;
+  loadError?: string | null;
 }) {
   const [activeGroup, setActiveGroup] = useState<ObRadarTfGroup>("H4");
   const [search, setSearch] = useState("");
-  const [dirFilter, setDirFilter] = useState<"ALL" | "BULLISH" | "BEARISH">("ALL");
-  const [minScore, setMinScore] = useState<1 | 2 | 3>(1);
+  const [dirFilter, setDirFilter] = useState<ObDirectionFilter>("ALL");
+  const [trendFilter, setTrendFilter] = useState<TrendDirectionFilter>("ALL");
+  const [selectedScores, setSelectedScores] = useState<ObScoreValue[]>([]);
   const [showBroken, setShowBroken] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+
+  const toggleScore = (sc: ObScoreValue) => {
+    setSelectedScores((prev) =>
+      prev.includes(sc) ? prev.filter((x) => x !== sc) : [...prev, sc].sort((a, b) => a - b)
+    );
+  };
+
+  const clearAllFilters = () => {
+    setSearch("");
+    setDirFilter("ALL");
+    setTrendFilter("ALL");
+    setSelectedScores([]);
+  };
+
+  const filterState: ObRadarFilterState = useMemo(
+    () => ({
+      tfGroup: activeGroup,
+      selectedScores,
+      obDirection: dirFilter,
+      trendDirection: trendFilter,
+      search,
+    }),
+    [activeGroup, selectedScores, dirFilter, trendFilter, search]
+  );
+
+  const filtersActive = hasActiveRadarFilters(filterState);
 
   const countsByGroup = useMemo(() => {
     const map: Record<ObRadarTfGroup, { choch: number; bounce: number; inRange: number; broken: number }> = {
@@ -224,33 +256,29 @@ export function ObRadarBoard({
     return map;
   }, [items]);
 
-  const groupRows = useMemo(() => {
-    const q = search.trim().toUpperCase();
-    return items.filter((r) => {
-      if (r.tf_group !== activeGroup) return false;
-      if (dirFilter !== "ALL" && r.direction !== dirFilter) return false;
-      if (r.ob_score < minScore) return false;
-      if (q && !r.symbol.toUpperCase().includes(q)) return false;
-      return true;
-    });
-  }, [items, activeGroup, dirFilter, minScore, search]);
+  const totalInGroup = useMemo(
+    () => items.filter((r) => r.tf_group === activeGroup).length,
+    [items, activeGroup]
+  );
 
-  const pinnedChoch = useMemo(
-    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "BOUNCE_WITH_CHOCH")),
-    [groupRows]
+  const facetCounts = useMemo(
+    () => computeFacetCounts(items, filterState),
+    [items, filterState]
   );
-  const pinnedBounce = useMemo(
-    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "BOUNCE")),
-    [groupRows]
+
+  // STRICT multi-faceted filtering BEFORE pinning (AND across dimensions, OR within selectedScores)
+  const filteredRows = useMemo(
+    () => filterObRadarRows(items, filterState),
+    [items, filterState]
   );
-  const inRangeRows = useMemo(
-    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "IN_RANGE")),
-    [groupRows]
-  );
-  const brokenRows = useMemo(
-    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "BROKEN")),
-    [groupRows]
-  );
+
+  const {
+    pinnedChoch,
+    pinnedBounce,
+    inRange: inRangeRows,
+    broken: brokenRows,
+    totalActive,
+  } = useMemo(() => partitionPinnedRadarRows(filteredRows), [filteredRows]);
 
   return (
     <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#0d1320] p-3.5 md:p-5">
@@ -340,66 +368,210 @@ export function ObRadarBoard({
         })}
       </div>
 
-      {/* Compact Filters */}
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari koin (misal BTC, ETH)..."
-            className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-          />
-        </div>
-
-        <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
-          {(["ALL", "BULLISH", "BEARISH"] as const).map((d) => (
+      {/* Strict Multi-Faceted Filters (AND across dimensions, OR inside multi-selected OB ratios) */}
+      <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+            <Filter className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+            <span>Filter Ketat ({activeGroup})</span>
+            <span className="font-mono text-[10px] font-normal text-slate-400">
+              • {totalActive} aktif cocok dari {totalInGroup} zona
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {filtersActive && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Clear Filters
+              </button>
+            )}
             <button
-              key={d}
               type="button"
-              onClick={() => setDirFilter(d)}
-              className={`rounded-md px-2.5 py-1 font-medium transition ${
-                dirFilter === d ? "bg-slate-800 text-slate-100" : "text-slate-400 hover:text-slate-200"
+              onClick={() => setShowBroken((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                showBroken
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
+                  : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
               }`}
             >
-              {d === "ALL" ? "Semua Arah" : d}
+              <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+              BROKEN / Breaker ({brokenRows.length})
             </button>
-          ))}
+          </div>
         </div>
 
-        <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
-          {([1, 2, 3] as const).map((sc) => (
-            <button
-              key={sc}
-              type="button"
-              onClick={() => setMinScore(sc)}
-              className={`rounded-md px-2.5 py-1 font-mono font-medium transition ${
-                minScore === sc ? "bg-emerald-500/20 text-emerald-300" : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              &ge;{sc}/3
-            </button>
-          ))}
-        </div>
+        <div className="grid gap-2.5 lg:grid-cols-4">
+          {/* Search */}
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari koin (misal BTC, ETH)..."
+              className="w-full rounded-lg border border-slate-800 bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+          </div>
 
-        <button
-          type="button"
-          onClick={() => setShowBroken((v) => !v)}
-          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
-            showBroken
-              ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
-              : "border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
-          BROKEN / Breaker ({brokenRows.length})
-        </button>
+          {/* 1. OB Hit Ratio Filter (Multi-Select Exact Match: 1/3, 2/3, 3/3) */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              <span>OB Hit Ratio (Multi)</span>
+              {selectedScores.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedScores([])}
+                  className="text-sky-400 hover:underline"
+                >
+                  All
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-4 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]" role="group" aria-label="OB Hit Ratio Filter">
+              <button
+                type="button"
+                aria-pressed={selectedScores.length === 0}
+                onClick={() => setSelectedScores([])}
+                className={`rounded-md px-1.5 py-1 font-medium transition ${
+                  selectedScores.length === 0
+                    ? "bg-slate-700 text-slate-100"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                All
+              </button>
+              {([1, 2, 3] as ObScoreValue[]).map((sc) => {
+                const active = selectedScores.includes(sc);
+                return (
+                  <button
+                    key={sc}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleScore(sc)}
+                    className={`rounded-md px-1.5 py-1 font-mono font-medium transition ${
+                      active
+                        ? "bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-500/50"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {sc}/3 <span className="text-[9px] opacity-75">({facetCounts.score[sc]})</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2. Order Block Direction Filter */}
+          <div className="space-y-1">
+            <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              Arah Order Block
+            </div>
+            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]" role="group" aria-label="Order Block Direction Filter">
+              {(
+                [
+                  { id: "ALL", label: "All", count: facetCounts.obDirection.ALL },
+                  { id: "BULLISH", label: "Bullish", count: facetCounts.obDirection.BULLISH },
+                  { id: "BEARISH", label: "Bearish", count: facetCounts.obDirection.BEARISH },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={dirFilter === opt.id}
+                  onClick={() => setDirFilter(opt.id)}
+                  className={`rounded-md px-1.5 py-1 font-medium transition ${
+                    dirFilter === opt.id
+                      ? opt.id === "BULLISH"
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : opt.id === "BEARISH"
+                        ? "bg-rose-500/20 text-rose-200"
+                        : "bg-slate-700 text-slate-100"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label} <span className="font-mono text-[9px] opacity-75">({opt.count})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 3. Trend Direction Filter (STRICT EXCLUSION of Sideways) */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              <span>Arah Tren</span>
+              {trendFilter !== "ALL" && (
+                <span className="font-normal normal-case text-amber-300/90">
+                  Sideways ({facetCounts.trendDirection.SIDEWAYS}) disembunyikan
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]" role="group" aria-label="Trend Direction Filter">
+              {(
+                [
+                  { id: "ALL", label: "All", count: facetCounts.trendDirection.ALL },
+                  { id: "UP", label: "Uptrend", count: facetCounts.trendDirection.UP },
+                  { id: "DOWN", label: "Downtrend", count: facetCounts.trendDirection.DOWN },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={trendFilter === opt.id}
+                  onClick={() => setTrendFilter(opt.id)}
+                  className={`rounded-md px-1.5 py-1 font-medium transition ${
+                    trendFilter === opt.id
+                      ? opt.id === "UP"
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : opt.id === "DOWN"
+                        ? "bg-rose-500/20 text-rose-200"
+                        : "bg-slate-700 text-slate-100"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label} <span className="font-mono text-[9px] opacity-75">({opt.count})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
 
       {loading ? (
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-6 text-center text-xs text-slate-400">
           Memuat data OB Radar ({activeGroup})...
+        </div>
+      ) : loadError ? (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-6 text-center text-xs text-rose-200">
+          <div className="font-semibold">Gagal memuat data OB Radar</div>
+          <p className="mt-1 text-[11px] text-rose-300/80">{loadError}</p>
+        </div>
+      ) : totalActive === 0 && (!showBroken || brokenRows.length === 0) ? (
+        <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/50 p-6 text-center text-xs text-slate-300">
+          {filtersActive ? (
+            <>
+              <div className="font-semibold">0 koin cocok dengan kombinasi filter aktif di grup {activeGroup}</div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                OB Ratio: {selectedScores.length > 0 ? selectedScores.map((s) => `${s}/3`).join(", ") : "All"} •
+                Arah OB: {dirFilter} • Tren: {trendFilter === "UP" ? "Uptrend (Sideways & Downtrend disembunyikan)" : trendFilter === "DOWN" ? "Downtrend (Sideways & Uptrend disembunyikan)" : "All"}
+              </p>
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="mt-3 inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                Clear Filters
+              </button>
+            </>
+          ) : (
+            <div className="text-slate-400">
+              Belum ada zona OB aktif di grup {activeGroup}. Engine akan mengisi otomatis setelah siklus scan selesai.
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-5">
