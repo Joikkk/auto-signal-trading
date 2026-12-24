@@ -37,7 +37,7 @@ import {
   type ChochMarker,
   type ObZoneOverlay,
 } from "@/components/chart/tradeMarkers";
-import type { RadarChecklistState } from "@/lib/ob-radar-chart";
+import { getDynamicPricePrecision, type RadarChecklistState } from "@/lib/ob-radar-chart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { Market, ObRadarTfGroup } from "@/lib/types";
 
@@ -134,8 +134,7 @@ function hexToRgba(hex: string, alpha: number): string {
 function fmtPrice(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(Number(v))) return "—";
   const n = Number(v);
-  const abs = Math.abs(n);
-  const digits = abs >= 1000 ? 2 : abs >= 10 ? 3 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8;
+  const digits = getDynamicPricePrecision(n, "crypto");
   return n.toLocaleString("en-US", { maximumFractionDigits: digits });
 }
 
@@ -329,11 +328,17 @@ export function VelaChartWorkspace({
         }
 
         if (cancelled) return;
-        chart.applyNewData(rows);
-        setLoadedRows(rows);
         if (rows.length > 0) {
-          setLivePrice(rows[rows.length - 1].close);
+          const lastClose = rows[rows.length - 1].close;
+          const precision = getDynamicPricePrecision(lastClose, market);
+          chart.setPriceVolumePrecision(precision, market === "idx" ? 0 : 2);
+          chart.applyNewData(rows);
+          setLoadedRows(rows);
+          setLivePrice(lastClose);
           onCandlesLoaded?.(rows, tf);
+        } else {
+          chart.applyNewData(rows);
+          setLoadedRows(rows);
         }
         setStatusMsg(market === "crypto" ? "Live • Binance Vision" : "Delayed • Yahoo Finance");
 

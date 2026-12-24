@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   OB_SEMANTIC_COLORS,
   computeWheelZoomScale,
+  getDynamicPricePrecision,
   getObSemanticColor,
 } from "./ob-radar-chart.ts";
 
@@ -39,4 +40,15 @@ test("computeWheelZoomScale returns strictly positive multiplicative factors cen
   // Extreme inputs stay safely clamped & strictly positive
   assert.ok(computeWheelZoomScale(-10) > 0.5);
   assert.ok(computeWheelZoomScale(10) < 2.0);
+});
+
+test("getDynamicPricePrecision prevents flat-line charts for 0.000xxx micro-cap coins", () => {
+  assert.equal(getDynamicPricePrecision(4500, "idx"), 0);
+  assert.equal(getDynamicPricePrecision(65000, "crypto"), 2);
+  assert.equal(getDynamicPricePrecision(1.2345, "crypto"), 4);
+  assert.equal(getDynamicPricePrecision(0.0523, "crypto"), 5);
+  assert.equal(getDynamicPricePrecision(0.0042, "crypto"), 6);
+  assert.equal(getDynamicPricePrecision(0.000512, "crypto"), 7);
+  assert.equal(getDynamicPricePrecision(0.0000182, "crypto"), 8);
+  assert.equal(getDynamicPricePrecision(0.00000095, "crypto"), 10);
 });

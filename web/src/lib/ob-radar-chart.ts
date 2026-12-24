@@ -31,6 +31,26 @@ export function computeWheelZoomScale(stepDelta: number): number {
   return Math.exp(clamped);
 }
 
+/**
+ * Computes klinecharts pricePrecision dynamically so low-priced coins (0.000xxx / 0.0000xxxx)
+ * auto-scale cleanly on initial chart load instead of collapsing into a flat horizontal line.
+ */
+export function getDynamicPricePrecision(
+  price: number,
+  market: "crypto" | "idx" = "crypto"
+): number {
+  if (market === "idx") return 0;
+  const abs = Math.abs(Number(price));
+  if (!Number.isFinite(abs) || abs <= 0) return 4;
+  if (abs >= 10) return 2;
+  if (abs >= 1) return 4;
+  if (abs >= 0.01) return 5;
+  if (abs >= 0.001) return 6;
+  if (abs >= 0.0001) return 7;
+  if (abs >= 0.00001) return 8;
+  return 10;
+}
+
 export interface RawObBox {
   obId?: string;
   low: number;
