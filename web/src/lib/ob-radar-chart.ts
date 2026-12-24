@@ -2,6 +2,35 @@ import type { KLineData } from "klinecharts";
 import type { ChochMarker, ObZoneOverlay } from "@/components/chart/tradeMarkers";
 import type { ObRadarBoxPayload, ObRadarRow } from "@/lib/types";
 
+export const OB_SEMANTIC_COLORS = {
+  htf: {
+    BULLISH: "#10b981", // Hijau
+    BEARISH: "#ef4444", // Merah
+  },
+  ltf: {
+    BULLISH: "#3b82f6", // Biru (berbeda dari HTF Hijau)
+    BEARISH: "#f97316", // Oranye (berbeda dari HTF Merah)
+  },
+} as const;
+
+export function getObSemanticColor(
+  scope: "htf" | "context" | "refined" | "ltf",
+  direction: "BULLISH" | "BEARISH"
+): string {
+  return scope === "ltf"
+    ? OB_SEMANTIC_COLORS.ltf[direction]
+    : OB_SEMANTIC_COLORS.htf[direction];
+}
+
+/**
+ * klinecharts `zoomAtCoordinate(scale, coord, duration)` expects a strictly POSITIVE
+ * multiplicative scale factor centered at `1.0` (barSpace *= scale), NOT a delta centered at 0.
+ */
+export function computeWheelZoomScale(stepDelta: number): number {
+  const clamped = Math.max(-0.45, Math.min(0.45, stepDelta));
+  return Math.exp(clamped);
+}
+
 export interface RawObBox {
   obId?: string;
   low: number;

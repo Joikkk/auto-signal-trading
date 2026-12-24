@@ -110,12 +110,12 @@ const DEFAULT_SETTINGS: IndicatorSettingsState = {
   ema50: { enabled: true, period: 50, color: "#22d3ee" },
   ema200: { enabled: true, period: 200, color: "#a855f7" },
   htfObEnabled: true,
-  bullishObColor: "#10b981", // Hijau (Bullish OB)
-  bearishObColor: "#ef4444", // Merah (Bearish OB)
+  bullishObColor: "#10b981", // HTF Bullish OB: Hijau
+  bearishObColor: "#ef4444", // HTF Bearish OB: Merah
   contextObEnabled: false,
   ltfObEnabled: true,
-  ltfBullishColor: "#34d399", // Hijau terang dashed (LTF Bullish OB)
-  ltfBearishColor: "#fb7185", // Merah terang dashed (LTF Bearish OB)
+  ltfBullishColor: "#3b82f6", // LTF Bullish OB: Biru
+  ltfBearishColor: "#f97316", // LTF Bearish OB: Oranye
   chochEnabled: true,
   stochRsiEnabled: false,
   stochParams: [14, 14, 3, 3],
@@ -553,6 +553,9 @@ export function VelaChartWorkspace({
   }, [chochMarkers, loadedRows, settings.chochEnabled]);
 
   // 5b. Smooth Chart Scroll & Zoom Animation (Vela / TradingView-style rAF easing)
+  // Root-cause fix: klinecharts.zoomAtCoordinate(scale) multiplies barSpace * scale,
+  // so `scale` MUST be a strictly positive multiplier centered at 1.0 (Math.exp(dz)),
+  // NOT a small delta centered at 0.0 (which collapsed bars or passed negative values).
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -563,18 +566,25 @@ export function VelaChartWorkspace({
     let zoomAnchorY = 0;
     let rafId: number | null = null;
 
+    const cancelMomentum = () => {
+      pendingPanX = 0;
+      pendingZoom = 0;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
     const step = () => {
       const chart = chartRef.current;
       if (!chart) {
-        pendingPanX = 0;
-        pendingZoom = 0;
-        rafId = null;
+        cancelMomentum();
         return;
       }
 
       let active = false;
       if (Math.abs(pendingPanX) > 0.35) {
-        const dx = pendingPanX * 0.24;
+        const dx = pendingPanX * 0.25;
         pendingPanX -= dx;
         chart.scrollByDistance(dx, 0);
         active = true;
@@ -583,9 +593,10 @@ export function VelaChartWorkspace({
       }
 
       if (Math.abs(pendingZoom) > 0.002) {
-        const dz = pendingZoom * 0.24;
+        const dz = pendingZoom * 0.28;
         pendingZoom -= dz;
-        chart.zoomAtCoordinate(dz, { x: zoomAnchorX, y: zoomAnchorY }, 0);
+        const scale = Math.exp(Math.max(-0.45, Math.min(0.45, dz)));
+        chart.zoomAtCoordinate(scale, { x: zoomAnchorX, y: zoomAnchorY }, 0);
         active = true;
       } else {
         pendingZoom = 0;
@@ -601,33 +612,45 @@ export function VelaChartWorkspace({
     const onWheel = (e: WheelEvent) => {
       const chart = chartRef.current;
       if (!chart) return;
-      // Only intercept wheel on the chart canvas; never interfere with mouse drag or drawing clicks
+      // Only intercept wheel events targeting the chart container; never swallow when chart isn't ready
+      const target = e.target as HTMLElement | null;
+      if (target && !el.contains(target)) return;
+
       e.preventDefault();
       e.stopPropagation();
 
       const rect = el.getBoundingClientRect();
-      zoomAnchorX = e.clientX - rect.left;
-      zoomAnchorY = e.clientY - rect.top;
+      zoomAnchorX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      zoomAnchorY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+
+      // Normalize wheel delta across pixel (0), line (1), and page (2) modes
+      const unitScale = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? 240 : 1;
+      const normX = e.deltaX * unitScale;
+      const normY = e.deltaY * unitScale;
 
       // Trackpad horizontal swipe OR Shift+Wheel -> smooth horizontal pan
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
-        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        pendingPanX += -delta * 0.85;
-      } else {
-        // Vertical wheel -> smooth zoom anchored at cursor
-        const zoomStep = e.deltaY < 0 ? 0.14 : -0.14;
-        pendingZoom = Math.max(-0.6, Math.min(0.6, pendingZoom + zoomStep));
+      if (Math.abs(normX) > Math.abs(normY) || e.shiftKey) {
+        const delta = Math.abs(normX) > Math.abs(normY) ? normX : normY;
+        pendingPanX = Math.max(-1200, Math.min(1200, pendingPanX - delta * 0.85));
+      } else if (Math.abs(normY) > 0) {
+        // Vertical wheel -> smooth zoom in (scroll up, deltaY < 0) / zoom out (scroll down, deltaY > 0)
+        const zoomStep = Math.max(-0.22, Math.min(0.22, -normY * 0.0018));
+        pendingZoom = Math.max(-0.65, Math.min(0.65, pendingZoom + zoomStep));
       }
 
-      if (rafId === null) {
+      if (rafId === null && (pendingPanX !== 0 || pendingZoom !== 0)) {
         rafId = window.requestAnimationFrame(step);
       }
     };
 
     el.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    el.addEventListener("pointerdown", cancelMomentum, { passive: true });
+    el.addEventListener("touchstart", cancelMomentum, { passive: true });
     return () => {
       el.removeEventListener("wheel", onWheel, { capture: true });
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      el.removeEventListener("pointerdown", cancelMomentum);
+      el.removeEventListener("touchstart", cancelMomentum);
+      cancelMomentum();
     };
   }, []);
 
@@ -859,22 +882,27 @@ export function VelaChartWorkspace({
                     </button>
                   </div>
 
-                  {/* HTF OB (Hit-Merged) */}
+                  {/* HTF OB (Non-Merged, First-Hit Lock) */}
                   <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
                     <label className="flex cursor-pointer items-center gap-2">
                       <input
                         type="checkbox"
                         checked={settings.htfObEnabled}
                         onChange={(e) => setSettings((s) => ({ ...s, htfObEnabled: e.target.checked }))}
-                        className="accent-blue-500"
+                        className="accent-emerald-500"
                       />
-                      <span className="font-medium text-slate-200">HTF Order Blocks (Hit-Merged)</span>
+                      <span className="font-medium text-slate-200">
+                        HTF OB{" "}
+                        <span className="text-[10px] text-emerald-400">Hijau</span>
+                        {" / "}
+                        <span className="text-[10px] text-rose-400">Merah</span>
+                      </span>
                     </label>
                     <button
                       type="button"
                       onClick={() => setSettingsModal("htfOb")}
                       className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                      title="Warna HTF OB"
+                      title="Warna HTF OB (Bullish Hijau / Bearish Merah)"
                     >
                       <Settings2 className="h-3.5 w-3.5" />
                     </button>
@@ -895,24 +923,27 @@ export function VelaChartWorkspace({
                     </label>
                   </div>
 
-                  {/* LTF Order Blocks */}
+                  {/* LTF Order Blocks (Blue Bullish / Orange Bearish) */}
                   <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
                     <label className="flex cursor-pointer items-center gap-2">
                       <input
                         type="checkbox"
                         checked={settings.ltfObEnabled}
                         onChange={(e) => setSettings((s) => ({ ...s, ltfObEnabled: e.target.checked }))}
-                        className="accent-amber-400"
+                        className="accent-blue-500"
                       />
                       <span className="font-medium text-slate-200">
-                        LTF Order Block ({checklist ? checklist.ltf.toUpperCase() : "M15/H1"})
+                        LTF OB ({checklist ? checklist.ltf.toUpperCase() : "M15/H1"}){" "}
+                        <span className="text-[10px] text-blue-400">Biru</span>
+                        {" / "}
+                        <span className="text-[10px] text-orange-400">Oranye</span>
                       </span>
                     </label>
                     <button
                       type="button"
                       onClick={() => setSettingsModal("ltfOb")}
                       className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                      title="Warna LTF OB"
+                      title="Warna LTF OB (Bullish Biru / Bearish Oranye)"
                     >
                       <Settings2 className="h-3.5 w-3.5" />
                     </button>
@@ -1138,6 +1169,54 @@ export function VelaChartWorkspace({
                 {settings.ema200.enabled && (
                   <span style={{ color: settings.ema200.color }}>EMA{settings.ema200.period}</span>
                 )}
+              </span>
+            )}
+            {settings.htfObEnabled && (
+              <span className="inline-flex items-center gap-2 rounded bg-[#0b0f17]/80 px-2 py-0.5 font-mono text-slate-300 backdrop-blur-xs">
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className="h-2 w-2.5 rounded-xs border"
+                    style={{
+                      backgroundColor: hexToRgba(settings.bullishObColor, 0.35),
+                      borderColor: settings.bullishObColor,
+                    }}
+                  />
+                  HTF Bull
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className="h-2 w-2.5 rounded-xs border"
+                    style={{
+                      backgroundColor: hexToRgba(settings.bearishObColor, 0.35),
+                      borderColor: settings.bearishObColor,
+                    }}
+                  />
+                  HTF Bear
+                </span>
+              </span>
+            )}
+            {settings.ltfObEnabled && (
+              <span className="inline-flex items-center gap-2 rounded bg-[#0b0f17]/80 px-2 py-0.5 font-mono text-slate-300 backdrop-blur-xs">
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className="h-2 w-2.5 rounded-xs border border-dashed"
+                    style={{
+                      backgroundColor: hexToRgba(settings.ltfBullishColor, 0.3),
+                      borderColor: settings.ltfBullishColor,
+                    }}
+                  />
+                  LTF Bull
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className="h-2 w-2.5 rounded-xs border border-dashed"
+                    style={{
+                      backgroundColor: hexToRgba(settings.ltfBearishColor, 0.3),
+                      borderColor: settings.ltfBearishColor,
+                    }}
+                  />
+                  LTF Bear
+                </span>
               </span>
             )}
             <span className="rounded bg-[#0b0f17]/80 px-2 py-0.5 font-mono text-slate-400 backdrop-blur-xs">
@@ -1533,7 +1612,7 @@ export function VelaChartWorkspace({
             {settingsModal === "ltfOb" && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
-                  <span className="text-emerald-300">LTF Bullish OB (Dashed)</span>
+                  <span className="text-blue-300">LTF Bullish OB (Biru • Dashed)</span>
                   <input
                     type="color"
                     value={settings.ltfBullishColor}
@@ -1542,7 +1621,7 @@ export function VelaChartWorkspace({
                   />
                 </div>
                 <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
-                  <span className="text-rose-300">LTF Bearish OB (Dashed)</span>
+                  <span className="text-orange-300">LTF Bearish OB (Oranye • Dashed)</span>
                   <input
                     type="color"
                     value={settings.ltfBearishColor}
