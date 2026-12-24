@@ -169,3 +169,246 @@ export function hasActiveRadarFilters(filter: ObRadarFilterState): boolean {
     filter.search.trim().length > 0
   );
 }
+
+// ---------------------------------------------------------------------------
+// URL Query + sessionStorage Persistence (Explicit Reset Only)
+// ---------------------------------------------------------------------------
+export const RADAR_FILTERS_STORAGE_KEY = "radar_filters_v1";
+export const RADAR_SCROLL_STORAGE_KEY = "radar_scroll_v1";
+
+export interface PersistedRadarFilters extends ObRadarFilterState {
+  showBroken: boolean;
+}
+
+export const DEFAULT_RADAR_FILTERS: PersistedRadarFilters = {
+  tfGroup: "H4",
+  selectedScores: [],
+  obDirection: "ALL",
+  trendDirection: "ALL",
+  search: "",
+  showBroken: false,
+};
+
+const VALID_GROUPS = new Set<ObRadarTfGroup>(["2H", "H4", "D1"]);
+const VALID_SCORES = new Set<ObScoreValue>([1, 2, 3]);
+
+function normalizeGroup(v: unknown): ObRadarTfGroup | null {
+  const s = typeof v === "string" ? v.trim().toUpperCase() : "";
+  return VALID_GROUPS.has(s as ObRadarTfGroup) ? (s as ObRadarTfGroup) : null;
+}
+
+function normalizeDirection(v: unknown): ObDirectionFilter | null {
+  const s = typeof v === "string" ? v.trim().toUpperCase() : "";
+  if (s === "ALL") return "ALL";
+  if (s === "BULLISH" || s === "BULL") return "BULLISH";
+  if (s === "BEARISH" || s === "BEAR") return "BEARISH";
+  return null;
+}
+
+function normalizeTrend(v: unknown): TrendDirectionFilter | null {
+  const s = typeof v === "string" ? v.trim().toUpperCase() : "";
+  if (s === "ALL") return "ALL";
+  if (s === "UP" || s === "UPTREND") return "UP";
+  if (s === "DOWN" || s === "DOWNTREND") return "DOWN";
+  return null;
+}
+
+function normalizeScores(raw: unknown): ObScoreValue[] {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+    ? raw.split(",").map((x) => Number(x.trim()))
+    : [];
+  const uniq = new Set<ObScoreValue>();
+  for (const item of arr) {
+    const n = Number(item);
+    if (VALID_SCORES.has(n as ObScoreValue)) {
+      uniq.add(n as ObScoreValue);
+    }
+  }
+  return Array.from(uniq).sort((a, b) => a - b);
+}
+
+/**
+ * Serializes active OB Radar filter state into clean URL query parameters:
+ * e.g. `group=H4&ratio=2,3&obDir=bullish&trend=uptrend&q=BTC&broken=1`
+ */
+export function serializeRadarFiltersToQuery(filters: PersistedRadarFilters): string {
+  const qs = new URLSearchParams();
+  const anyNonDefault =
+    filters.tfGroup !== DEFAULT_RADAR_FILTERS.tfGroup ||
+    filters.selectedScores.length > 0 ||
+    filters.obDirection !== "ALL" ||
+    filters.trendDirection !== "ALL" ||
+    filters.search.trim().length > 0 ||
+    filters.showBroken;
+
+  if (!anyNonDefault) return "";
+
+  qs.set("group", filters.tfGroup);
+  if (filters.selectedScores.length > 0) {
+    qs.set("ratio", filters.selectedScores.join(","));
+  }
+  if (filters.obDirection !== "ALL") {
+    qs.set("obDir", filters.obDirection.toLowerCase());
+  }
+  if (filters.trendDirection !== "ALL") {
+    qs.set("trend", filters.trendDirection === "UP" ? "uptrend" : "downtrend");
+  }
+  const q = filters.search.trim();
+  if (q) {
+    qs.set("q", q);
+  }
+  if (filters.showBroken) {
+    qs.set("broken", "1");
+  }
+  return qs.toString();
+}
+
+/**
+ * Parses OB Radar filter params from a URLSearchParams or query string.
+ */
+export function parseRadarFiltersFromQuery(
+  input: URLSearchParams | string | null | undefined
+): { filters: PersistedRadarFilters; hasAnyParam: boolean } {
+  if (!input) {
+    return { filters: { ...DEFAULT_RADAR_FILTERS }, hasAnyParam: false };
+  }
+  const qs = typeof input === "string" ? new URLSearchParams(input.replace(/^\?/, "")) : input;
+  const keys = ["group", "ratio", "obDir", "trend", "q", "broken"] as const;
+  const hasAnyParam = keys.some((k) => qs.has(k));
+  if (!hasAnyParam) {
+    return { filters: { ...DEFAULT_RADAR_FILTERS }, hasAnyParam: false };
+  }
+
+  return {
+    hasAnyParam: true,
+    filters: {
+      tfGroup: normalizeGroup(qs.get("group")) ?? DEFAULT_RADAR_FILTERS.tfGroup,
+      selectedScores: normalizeScores(qs.get("ratio")),
+      obDirection: normalizeDirection(qs.get("obDir")) ?? "ALL",
+      trendDirection: normalizeTrend(qs.get("trend")) ?? "ALL",
+      search: qs.get("q") ?? "",
+      showBroken: qs.get("broken") === "1" || qs.get("broken") === "true",
+    },
+  };
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+function getSafeSessionStorage(storage?: StorageLike | null): StorageLike | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads persisted filters with Priority:
+ *  1. Primary: URL query string (bookmarkable / browser Back)
+ *  2. Fallback: sessionStorage (`radar_filters_v1`) for full reloads or bare `/` links
+ *  3. Default: `DEFAULT_RADAR_FILTERS`
+ */
+export function loadPersistedRadarFilters(
+  searchInput?: URLSearchParams | string | null,
+  storage?: StorageLike | null
+): PersistedRadarFilters {
+  const parsed = parseRadarFiltersFromQuery(searchInput);
+  if (parsed.hasAnyParam) {
+    return parsed.filters;
+  }
+
+  const store = getSafeSessionStorage(storage);
+  if (!store) return { ...DEFAULT_RADAR_FILTERS };
+
+  try {
+    const raw = store.getItem(RADAR_FILTERS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_RADAR_FILTERS };
+    const data = JSON.parse(raw) as Record<string, unknown>;
+    if (!data || typeof data !== "object" || data.version !== 1) {
+      return { ...DEFAULT_RADAR_FILTERS };
+    }
+    return {
+      tfGroup: normalizeGroup(data.tfGroup) ?? DEFAULT_RADAR_FILTERS.tfGroup,
+      selectedScores: normalizeScores(data.selectedScores),
+      obDirection: normalizeDirection(data.obDirection) ?? "ALL",
+      trendDirection: normalizeTrend(data.trendDirection) ?? "ALL",
+      search: typeof data.search === "string" ? data.search : "",
+      showBroken: Boolean(data.showBroken),
+    };
+  } catch {
+    return { ...DEFAULT_RADAR_FILTERS };
+  }
+}
+
+export function savePersistedRadarFilters(
+  filters: PersistedRadarFilters,
+  storage?: StorageLike | null
+): void {
+  const store = getSafeSessionStorage(storage);
+  if (!store) return;
+  try {
+    store.setItem(
+      RADAR_FILTERS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        tfGroup: filters.tfGroup,
+        selectedScores: filters.selectedScores,
+        obDirection: filters.obDirection,
+        trendDirection: filters.trendDirection,
+        search: filters.search,
+        showBroken: filters.showBroken,
+      })
+    );
+  } catch {
+    // ignore quota / privacy mode errors
+  }
+}
+
+export function clearPersistedRadarFilters(storage?: StorageLike | null): void {
+  const store = getSafeSessionStorage(storage);
+  if (!store) return;
+  try {
+    store.removeItem(RADAR_FILTERS_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function buildRadarReturnHref(storage?: StorageLike | null): string {
+  const restored = loadPersistedRadarFilters(null, storage);
+  const qs = serializeRadarFiltersToQuery(restored);
+  return qs ? `/?${qs}` : "/";
+}
+
+export function saveRadarScrollY(y: number, storage?: StorageLike | null): void {
+  const store = getSafeSessionStorage(storage);
+  if (!store || !Number.isFinite(y)) return;
+  try {
+    store.setItem(RADAR_SCROLL_STORAGE_KEY, String(Math.max(0, Math.round(y))));
+  } catch {
+    // ignore
+  }
+}
+
+export function consumeRadarScrollY(storage?: StorageLike | null): number | null {
+  const store = getSafeSessionStorage(storage);
+  if (!store) return null;
+  try {
+    const raw = store.getItem(RADAR_SCROLL_STORAGE_KEY);
+    if (raw == null) return null;
+    store.removeItem(RADAR_SCROLL_STORAGE_KEY);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+

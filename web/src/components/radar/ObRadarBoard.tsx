@@ -1,16 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Filter, LineChart, Pin, Radar, RotateCcw, Search, ShieldAlert } from "lucide-react";
 import {
+  clearPersistedRadarFilters,
   computeFacetCounts,
+  consumeRadarScrollY,
   filterObRadarRows,
   hasActiveRadarFilters,
+  loadPersistedRadarFilters,
   partitionPinnedRadarRows,
+  savePersistedRadarFilters,
+  saveRadarScrollY,
+  serializeRadarFiltersToQuery,
   type ObDirectionFilter,
   type ObRadarFilterState,
   type ObScoreValue,
+  type PersistedRadarFilters,
   type TrendDirectionFilter,
 } from "@/lib/ob-radar-filters";
 import type { ObRadarRow, ObRadarTfGroup } from "@/lib/types";
@@ -186,6 +193,9 @@ function RadarCard({ item }: { item: ObRadarRow }) {
         <p className="line-clamp-2 text-[11px] text-slate-400">{item.context_hint}</p>
         <Link
           href={chartHref}
+          onClick={() => {
+            if (typeof window !== "undefined") saveRadarScrollY(window.scrollY);
+          }}
           className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
         >
           <LineChart className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
@@ -212,6 +222,60 @@ export function ObRadarBoard({
   const [selectedScores, setSelectedScores] = useState<ObScoreValue[]>([]);
   const [showBroken, setShowBroken] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const hydratedRef = useRef(false);
+
+  // Hydrate persisted filters on mount (Primary: URL query; Fallback: sessionStorage `radar_filters_v1`)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const applyFromLocation = () => {
+      const restored = loadPersistedRadarFilters(window.location.search);
+      setActiveGroup(restored.tfGroup);
+      setSelectedScores(restored.selectedScores);
+      setDirFilter(restored.obDirection);
+      setTrendFilter(restored.trendDirection);
+      setSearch(restored.search);
+      setShowBroken(restored.showBroken);
+    };
+    applyFromLocation();
+    hydratedRef.current = true;
+
+    const onPopState = () => applyFromLocation();
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // Sync filter changes to sessionStorage + URL query string (replaceState so browser Back stays clean)
+  useEffect(() => {
+    if (!hydratedRef.current || typeof window === "undefined") return;
+    const persisted: PersistedRadarFilters = {
+      tfGroup: activeGroup,
+      selectedScores,
+      obDirection: dirFilter,
+      trendDirection: trendFilter,
+      search,
+      showBroken,
+    };
+    savePersistedRadarFilters(persisted);
+
+    const nextQs = serializeRadarFiltersToQuery(persisted);
+    const currentUrl = new URL(window.location.href);
+    const nextUrl = nextQs ? `${currentUrl.pathname}?${nextQs}${currentUrl.hash}` : `${currentUrl.pathname}${currentUrl.hash}`;
+    const currentRelative = `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`;
+    if (nextUrl !== currentRelative) {
+      window.history.replaceState(window.history.state, "", nextUrl);
+    }
+  }, [activeGroup, selectedScores, dirFilter, trendFilter, search, showBroken]);
+
+  // Restore scroll position after returning from chart view once data finishes loading
+  useEffect(() => {
+    if (loading || typeof window === "undefined") return;
+    const savedY = consumeRadarScrollY();
+    if (savedY != null) {
+      window.requestAnimationFrame(() => {
+        window.scrollTo({ top: savedY, behavior: "auto" });
+      });
+    }
+  }, [loading]);
 
   const toggleScore = (sc: ObScoreValue) => {
     setSelectedScores((prev) =>
@@ -219,11 +283,14 @@ export function ObRadarBoard({
     );
   };
 
+  // Explicit Reset ONLY (clears filter dimensions + sessionStorage + URL params)
   const clearAllFilters = () => {
     setSearch("");
     setDirFilter("ALL");
     setTrendFilter("ALL");
     setSelectedScores([]);
+    setShowBroken(false);
+    clearPersistedRadarFilters();
   };
 
   const filterState: ObRadarFilterState = useMemo(
@@ -237,7 +304,7 @@ export function ObRadarBoard({
     [activeGroup, selectedScores, dirFilter, trendFilter, search]
   );
 
-  const filtersActive = hasActiveRadarFilters(filterState);
+  const filtersActive = hasActiveRadarFilters(filterState) || showBroken;
 
   const countsByGroup = useMemo(() => {
     const map: Record<ObRadarTfGroup, { choch: number; bounce: number; inRange: number; broken: number }> = {

@@ -7,6 +7,7 @@ import type { KLineData } from "klinecharts";
 import { ArrowLeft, Radar } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TradingChart, type ObZoneOverlay } from "@/components/chart/TradingChart";
+import { buildRadarReturnHref } from "@/lib/ob-radar-filters";
 import { buildRadarChartState, detectFallbackLtfOb } from "@/lib/ob-radar-chart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { AssetRow, Market, ObRadarRow, ObRadarTfGroup } from "@/lib/types";
@@ -190,13 +191,18 @@ function AssetChartContent() {
       ? "text-rose-300"
       : "text-slate-200";
 
+  const [returnHref, setReturnHref] = useState<string>("/");
+  useEffect(() => {
+    setReturnHref(buildRadarReturnHref());
+  }, []);
+
   return (
     <main className="mx-auto max-w-7xl space-y-3 px-3 py-3 md:space-y-4 md:px-4 md:py-5">
       {/* Clean Non-Call Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-start gap-2.5 sm:items-center sm:gap-3">
           <Link
-            href="/"
+            href={returnHref}
             className="inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-3 text-xs font-medium text-slate-300 hover:bg-slate-800 active:bg-slate-800 md:min-h-0 md:px-2.5 md:py-1.5"
           >
             <ArrowLeft className="h-4 w-4 md:h-3.5 md:w-3.5" aria-hidden="true" /> OB Radar
