@@ -261,9 +261,14 @@ export function ObRadarBoard({
     [items, activeGroup]
   );
 
+  const totalActiveInGroup = useMemo(
+    () => items.filter((r) => r.tf_group === activeGroup && r.reaction_state !== "BROKEN").length,
+    [items, activeGroup]
+  );
+
   const facetCounts = useMemo(
-    () => computeFacetCounts(items, filterState),
-    [items, filterState]
+    () => computeFacetCounts(items, filterState, { includeBroken: showBroken }),
+    [items, filterState, showBroken]
   );
 
   // STRICT multi-faceted filtering BEFORE pinning (AND across dimensions, OR within selectedScores)
@@ -280,21 +285,24 @@ export function ObRadarBoard({
     totalActive,
   } = useMemo(() => partitionPinnedRadarRows(filteredRows), [filteredRows]);
 
+  const visibleCount = showBroken ? totalActive + brokenRows.length : totalActive;
+  const groupBaselineCount = showBroken ? totalInGroup : totalActiveInGroup;
+
   return (
-    <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#0d1320] p-3.5 md:p-5">
-      {/* Header + No Auto-Trade / No Calls Banner */}
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-        <div className="space-y-1">
+    <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#0d1320] p-4 md:p-5">
+      {/* Header Bar */}
+      <div className="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
+        <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <Radar className="h-5 w-5 text-emerald-400" aria-hidden="true" />
-            <h1 className="text-base font-bold text-slate-100 md:text-lg">
+            <Radar className="h-5 w-5 shrink-0 text-emerald-400" aria-hidden="true" />
+            <h1 className="text-base font-bold tracking-tight text-slate-100 md:text-lg">
               Deterministic OB Radar &amp; Screener
             </h1>
-            <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-200">
+            <span className="whitespace-nowrap rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-200">
               No Auto-Trade • No Signal Calls
             </span>
           </div>
-          <p className="text-xs text-slate-400">
+          <p className="max-w-4xl line-clamp-2 text-xs leading-relaxed text-slate-400">
             Skoring 3 indikator OB (OB &amp; Breaker, Volume OB Detector, SMC LuxAlgo) + 2-stage bounce (Close Body + ATR) + Checklist EMA 21/50/200, Ichimoku, ADX (+DI/-DI), &amp; Stoch RSI.
           </p>
         </div>
@@ -302,7 +310,7 @@ export function ObRadarBoard({
         <button
           type="button"
           onClick={() => setShowGuide((v) => !v)}
-          className="inline-flex items-center gap-1.5 self-start rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          className="inline-flex shrink-0 items-center gap-1.5 self-start whitespace-nowrap rounded-lg border border-slate-700/90 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
         >
           <BookOpen className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
           {showGuide ? "Tutup Panduan" : "Panduan Baca Indikator"}
@@ -311,7 +319,7 @@ export function ObRadarBoard({
 
       {/* Collapsible Native Indicators Reading Guide */}
       {showGuide && (
-        <div className="grid gap-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-[11px] text-slate-300 md:grid-cols-3">
+        <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-[11px] text-slate-300 md:grid-cols-3">
           <div className="space-y-1">
             <div className="font-semibold text-sky-300">Ichimoku Cloud (9/26/52)</div>
             <p className="text-slate-400">
@@ -333,8 +341,8 @@ export function ObRadarBoard({
         </div>
       )}
 
-      {/* 3 Independent Timeframe Group Tabs: 2H, H4, D1 */}
-      <div className="grid gap-2 sm:grid-cols-3" role="tablist" aria-label="Grup Timeframe OB Radar">
+      {/* 3 Independent Timeframe Group Cards: 2H, H4, D1 */}
+      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3" role="tablist" aria-label="Grup Timeframe OB Radar">
         {TF_GROUPS.map((g) => {
           const c = countsByGroup[g.id];
           const active = activeGroup === g.id;
@@ -345,57 +353,87 @@ export function ObRadarBoard({
               role="tab"
               aria-selected={active}
               onClick={() => setActiveGroup(g.id)}
-              className={`flex flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
+              className={`flex flex-col gap-3 rounded-xl border p-4 text-left transition ${
                 active
-                  ? "border-emerald-500/60 bg-emerald-500/10 text-slate-100"
-                  : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  ? "border-emerald-500/40 bg-emerald-500/[0.08] text-slate-100 ring-1 ring-emerald-500/40"
+                  : "border-slate-800/90 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
               }`}
             >
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-sm font-bold">{g.label}</span>
-                <span className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-sm font-bold tracking-tight">{g.label}</span>
+                <span className="whitespace-nowrap rounded-md border border-slate-800 bg-slate-950/80 px-2 py-0.5 font-mono text-[10px] text-slate-300">
                   {g.pair}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-                <span className="text-emerald-300">CHoCH: {c.choch}</span>
-                <span className="text-amber-300">Bounce: {c.bounce}</span>
-                <span className="text-sky-300">In-Range: {c.inRange}</span>
-                <span className="text-rose-400">Broken: {c.broken}</span>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono text-[11px] tabular-nums">
+                <span className="inline-flex items-center justify-between gap-1.5 rounded-md bg-slate-950/50 px-2 py-1 text-emerald-300">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                    CHoCH
+                  </span>
+                  <strong className="font-semibold">{c.choch}</strong>
+                </span>
+                <span className="inline-flex items-center justify-between gap-1.5 rounded-md bg-slate-950/50 px-2 py-1 text-amber-300">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
+                    Bounce
+                  </span>
+                  <strong className="font-semibold">{c.bounce}</strong>
+                </span>
+                <span className="inline-flex items-center justify-between gap-1.5 rounded-md bg-slate-950/50 px-2 py-1 text-sky-300">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true" />
+                    In-Range
+                  </span>
+                  <strong className="font-semibold">{c.inRange}</strong>
+                </span>
+                <span className="inline-flex items-center justify-between gap-1.5 rounded-md bg-slate-950/50 px-2 py-1 text-rose-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-1.5 w-1.5 rounded-full bg-rose-400" aria-hidden="true" />
+                    Broken
+                  </span>
+                  <strong className="font-semibold">{c.broken}</strong>
+                </span>
               </div>
             </button>
           );
         })}
       </div>
 
-      {/* Strict Multi-Faceted Filters (AND across dimensions, OR inside multi-selected OB ratios) */}
-      <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
-            <Filter className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-            <span>Filter Ketat ({activeGroup})</span>
-            <span className="font-mono text-[10px] font-normal text-slate-400">
-              • {totalActive} aktif cocok dari {totalInGroup} zona
+      {/* Anti-Overflow 2-Row Filter Panel */}
+      <div className="space-y-3 rounded-xl border border-slate-800/90 bg-slate-950/60 p-3.5">
+        {/* Row 1: Filter Summary (Left) + Reset & BROKEN Toggle (Right) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 pb-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-200">
+            <span className="inline-flex items-center gap-1.5">
+              <Filter className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+              <span>Filter Ketat ({activeGroup})</span>
+            </span>
+            <span className="font-mono text-[11px] font-normal tabular-nums text-slate-400">
+              • <strong className="text-slate-200">{visibleCount}</strong> {showBroken ? "total" : "aktif"} cocok dari{" "}
+              {groupBaselineCount} zona
+              {!showBroken && brokenRows.length > 0 ? ` (+${brokenRows.length} broken)` : ""}
             </span>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+
+          <div className="flex flex-wrap items-center gap-2">
             {filtersActive && (
               <button
                 type="button"
                 onClick={clearAllFilters}
-                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25"
               >
                 <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                Clear Filters
+                Reset
               </button>
             )}
             <button
               type="button"
               onClick={() => setShowBroken((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums transition ${
                 showBroken
                   ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
-                  : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
+                  : "border-slate-800 bg-slate-900 text-slate-400 hover:border-slate-700 hover:text-slate-200"
               }`}
             >
               <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
@@ -404,22 +442,29 @@ export function ObRadarBoard({
           </div>
         </div>
 
-        <div className="grid gap-2.5 lg:grid-cols-4">
+        {/* Row 2: Search + 3 Segmented Controls with flex-wrap & whitespace-nowrap (Zero Clipping) */}
+        <div className="flex flex-wrap items-end gap-3">
           {/* Search */}
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari koin (misal BTC, ETH)..."
-              className="w-full rounded-lg border border-slate-800 bg-slate-900 py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
-            />
+          <div className="min-w-[220px] flex-1 space-y-1">
+            <label htmlFor="ob-radar-search" className="block text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              Cari Koin
+            </label>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                id="ob-radar-search"
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari koin (misal BTC, ETH)..."
+                className="h-[34px] w-full rounded-lg border border-slate-800 bg-slate-900 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
           </div>
 
           {/* 1. OB Hit Ratio Filter (Multi-Select Exact Match: 1/3, 2/3, 3/3) */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-slate-500">
+          <div className="max-w-full space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[10px] font-medium uppercase tracking-wide text-slate-500">
               <span>OB Hit Ratio (Multi)</span>
               {selectedScores.length > 0 && (
                 <button
@@ -431,12 +476,16 @@ export function ObRadarBoard({
                 </button>
               )}
             </div>
-            <div className="grid grid-cols-4 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]" role="group" aria-label="OB Hit Ratio Filter">
+            <div
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px] tabular-nums"
+              role="group"
+              aria-label="OB Hit Ratio Filter"
+            >
               <button
                 type="button"
                 aria-pressed={selectedScores.length === 0}
                 onClick={() => setSelectedScores([])}
-                className={`rounded-md px-1.5 py-1 font-medium transition ${
+                className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition ${
                   selectedScores.length === 0
                     ? "bg-slate-700 text-slate-100"
                     : "text-slate-400 hover:text-slate-200"
@@ -452,13 +501,13 @@ export function ObRadarBoard({
                     type="button"
                     aria-pressed={active}
                     onClick={() => toggleScore(sc)}
-                    className={`rounded-md px-1.5 py-1 font-mono font-medium transition ${
+                    className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-mono font-medium transition ${
                       active
                         ? "bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-500/50"
                         : "text-slate-400 hover:text-slate-200"
                     }`}
                   >
-                    {sc}/3 <span className="text-[9px] opacity-75">({facetCounts.score[sc]})</span>
+                    {sc}/3 <span className="text-[10px] opacity-80">({facetCounts.score[sc]})</span>
                   </button>
                 );
               })}
@@ -466,11 +515,15 @@ export function ObRadarBoard({
           </div>
 
           {/* 2. Order Block Direction Filter */}
-          <div className="space-y-1">
+          <div className="max-w-full space-y-1">
             <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">
               Arah Order Block
             </div>
-            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]" role="group" aria-label="Order Block Direction Filter">
+            <div
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px] tabular-nums"
+              role="group"
+              aria-label="Order Block Direction Filter"
+            >
               {(
                 [
                   { id: "ALL", label: "All", count: facetCounts.obDirection.ALL },
@@ -483,7 +536,7 @@ export function ObRadarBoard({
                   type="button"
                   aria-pressed={dirFilter === opt.id}
                   onClick={() => setDirFilter(opt.id)}
-                  className={`rounded-md px-1.5 py-1 font-medium transition ${
+                  className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition ${
                     dirFilter === opt.id
                       ? opt.id === "BULLISH"
                         ? "bg-emerald-500/20 text-emerald-200"
@@ -493,23 +546,31 @@ export function ObRadarBoard({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  {opt.label} <span className="font-mono text-[9px] opacity-75">({opt.count})</span>
+                  {opt.label} <span className="font-mono text-[10px] opacity-80">({opt.count})</span>
                 </button>
               ))}
             </div>
           </div>
 
           {/* 3. Trend Direction Filter (STRICT EXCLUSION of Sideways) */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-slate-500">
+          <div className="max-w-full space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-medium uppercase tracking-wide text-slate-500">
               <span>Arah Tren</span>
-              {trendFilter !== "ALL" && (
-                <span className="font-normal normal-case text-amber-300/90">
-                  Sideways ({facetCounts.trendDirection.SIDEWAYS}) disembunyikan
-                </span>
-              )}
+              <span
+                className={`font-mono font-normal normal-case tabular-nums ${
+                  trendFilter !== "ALL" ? "text-amber-300/90" : "text-slate-400"
+                }`}
+              >
+                {trendFilter !== "ALL"
+                  ? `Sideways (${facetCounts.trendDirection.SIDEWAYS}) disembunyikan`
+                  : `Sideways: ${facetCounts.trendDirection.SIDEWAYS}`}
+              </span>
             </div>
-            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]" role="group" aria-label="Trend Direction Filter">
+            <div
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px] tabular-nums"
+              role="group"
+              aria-label="Trend Direction Filter"
+            >
               {(
                 [
                   { id: "ALL", label: "All", count: facetCounts.trendDirection.ALL },
@@ -522,7 +583,7 @@ export function ObRadarBoard({
                   type="button"
                   aria-pressed={trendFilter === opt.id}
                   onClick={() => setTrendFilter(opt.id)}
-                  className={`rounded-md px-1.5 py-1 font-medium transition ${
+                  className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition ${
                     trendFilter === opt.id
                       ? opt.id === "UP"
                         ? "bg-emerald-500/20 text-emerald-200"
@@ -532,7 +593,7 @@ export function ObRadarBoard({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  {opt.label} <span className="font-mono text-[9px] opacity-75">({opt.count})</span>
+                  {opt.label} <span className="font-mono text-[10px] opacity-80">({opt.count})</span>
                 </button>
               ))}
             </div>
@@ -574,13 +635,15 @@ export function ObRadarBoard({
           )}
         </div>
       ) : (
-        <div className="space-y-5">
+        <div className="space-y-4">
           {/* Pinned #1: BOUNCE_WITH_CHOCH */}
-          <div className="space-y-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Pinned #1 — BOUNCE_WITH_CHOCH ({pinnedChoch.length})</span>
-              <span className="text-[10px] font-normal text-slate-400">Urut 3/3 → 1/3</span>
+          <div>
+            <div className="mt-5 mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 px-3 py-2 text-xs font-semibold text-emerald-300">
+              <span className="inline-flex items-center gap-2 tabular-nums">
+                <Pin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Pinned #1 — BOUNCE_WITH_CHOCH ({pinnedChoch.length})</span>
+              </span>
+              <span className="font-mono text-[10px] font-normal text-slate-400">Urut 3/3 → 1/3</span>
             </div>
             {pinnedChoch.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">
@@ -596,11 +659,13 @@ export function ObRadarBoard({
           </div>
 
           {/* Pinned #2: BOUNCE (Menunggu CHoCH) */}
-          <div className="space-y-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Pinned #2 — BOUNCE / Menunggu CHoCH ({pinnedBounce.length})</span>
-              <span className="text-[10px] font-normal text-slate-400">Urut 3/3 → 1/3</span>
+          <div>
+            <div className="mt-5 mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 px-3 py-2 text-xs font-semibold text-amber-300">
+              <span className="inline-flex items-center gap-2 tabular-nums">
+                <Pin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Pinned #2 — BOUNCE / Menunggu CHoCH ({pinnedBounce.length})</span>
+              </span>
+              <span className="font-mono text-[10px] font-normal text-slate-400">Urut 3/3 → 1/3</span>
             </div>
             {pinnedBounce.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">
@@ -616,10 +681,10 @@ export function ObRadarBoard({
           </div>
 
           {/* Main List: IN_RANGE */}
-          <div className="space-y-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
-              <span>Main List — IN_RANGE ({inRangeRows.length})</span>
-              <span className="text-[10px] font-normal text-slate-400">Urut 3/3 → 2/3 → 1/3</span>
+          <div>
+            <div className="mt-5 mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 px-3 py-2 text-xs font-semibold text-sky-300">
+              <span className="tabular-nums">Main List — IN_RANGE ({inRangeRows.length})</span>
+              <span className="font-mono text-[10px] font-normal text-slate-400">Urut 3/3 → 2/3 → 1/3</span>
             </div>
             {inRangeRows.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">

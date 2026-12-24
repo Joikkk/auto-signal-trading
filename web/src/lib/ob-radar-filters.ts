@@ -113,10 +113,17 @@ export function partitionPinnedRadarRows(filteredRows: ObRadarRow[]): Partitione
  */
 export function computeFacetCounts(
   rows: ObRadarRow[],
-  filter: ObRadarFilterState
+  filter: ObRadarFilterState,
+  options?: { includeBroken?: boolean }
 ): RadarFacetCounts {
   const q = filter.search.trim().toUpperCase();
-  const inGroup = rows.filter((r) => r.tf_group === filter.tfGroup && matchesSearch(r, q));
+  const includeBroken = options?.includeBroken ?? false;
+  const inGroup = rows.filter(
+    (r) =>
+      r.tf_group === filter.tfGroup &&
+      (includeBroken || r.reaction_state !== "BROKEN") &&
+      matchesSearch(r, q)
+  );
 
   const forScore = inGroup.filter(
     (r) =>
