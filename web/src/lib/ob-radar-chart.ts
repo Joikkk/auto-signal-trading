@@ -1,24 +1,20 @@
 import type { KLineData } from "klinecharts";
 import type { ChochMarker, ObZoneOverlay } from "@/components/chart/tradeMarkers";
-import type { ObRadarRow } from "@/lib/types";
+import type { ObRadarBoxPayload, ObRadarRow } from "@/lib/types";
 
 export interface RawObBox {
+  obId?: string;
   low: number;
   high: number;
   direction: "BULLISH" | "BEARISH";
   sources: string[];
+  sourceTag?: string;
   originTsMs?: number | null;
   isBreaker?: boolean;
-}
-
-export interface MergedObBox {
-  low: number;
-  high: number;
-  direction: "BULLISH" | "BEARISH";
-  score: number; // 1..3 (1 point per distinct OB indicator)
-  sources: string[];
-  originTsMs: number | null;
-  isBreaker: boolean;
+  isLockedFirstHit?: boolean;
+  overlapNote?: string;
+  overlapsWith?: string[];
+  score?: number;
 }
 
 export interface RadarChecklistState {
@@ -28,8 +24,12 @@ export interface RadarChecklistState {
   ltf: string;
   obScore: number;
   sourcesHit: string[];
+  firstHitObId: string | null;
   reactionState: string;
   isBreaker: boolean;
+  chochState: string;
+  rearmedAfterBos: boolean;
+  archivedChochCount: number;
   trendLabel: "UP" | "DOWN" | "SIDEWAYS";
   emaAlignment: string | null;
   adx: number | null;
@@ -48,6 +48,7 @@ export interface RadarChecklistState {
 export interface RadarChartState {
   htfBoxes: ObZoneOverlay[];
   contextBoxes: ObZoneOverlay[];
+  ltfBoxes: ObZoneOverlay[];
   ltfBox: ObZoneOverlay | null;
   chochMarkers: ChochMarker[];
   checklist: RadarChecklistState;
@@ -59,60 +60,72 @@ const SOURCE_SHORT: Record<string, string> = {
   SMC_LUXALGO: "LuxSMC",
 };
 
+function shortSourceLabel(box: RawObBox): string {
+  if (box.sourceTag) return box.sourceTag;
+  const tags = Array.from(new Set(box.sources.map((s) => SOURCE_SHORT[s] ?? s)));
+  return tags.join("+") || "OB";
+}
+
 /**
- * Deterministic union-merge & deduplicator for overlapping / nearby OB boxes.
- * Rule: two same-direction boxes merge when they overlap or lie within `tolAbs` price units
- * (union range: `merged_high = max(high)`, `merged_low = min(low)`).
- * Score `X/3` counts distinct OB indicator sources (capped at 3).
- * Non-overlapping boxes remain separate.
+ * Non-Merge OB Box Annotator (strictly NO mega-merging!):
+ * - Preserves every OB's exact original `[low, high, originTsMs]` coordinates.
+ * - Deduplicates only exact coordinate duplicates (`direction + low + high + originTsMs`).
+ * - Computes explicit `overlapNote` (e.g. `Overlap: VolOB + LuxSMC`) for boxes that overlap.
  */
-export function mergeOverlappingObBoxes(
-  boxes: RawObBox[],
-  tolAbs: number = 0
-): MergedObBox[] {
-  if (!boxes.length) return [];
-  const tol = Math.max(0, Number.isFinite(tolAbs) ? tolAbs : 0);
-
-  // Sort newest first so the most recent origin anchors the merged box
-  const sorted = [...boxes]
-    .filter((b) => Number.isFinite(b.low) && Number.isFinite(b.high) && b.high > b.low)
-    .sort((a, b) => (b.originTsMs ?? 0) - (a.originTsMs ?? 0));
-
-  const merged: MergedObBox[] = [];
-  for (const box of sorted) {
-    const match = merged.find(
-      (m) =>
-        m.direction === box.direction &&
-        box.low <= m.high + tol &&
-        box.high >= m.low - tol
-    );
-    if (match) {
-      match.low = Math.min(match.low, box.low);
-      match.high = Math.max(match.high, box.high);
-      const srcSet = new Set([...match.sources, ...box.sources]);
-      match.sources = Array.from(srcSet).sort();
-      match.score = Math.min(3, match.sources.length);
-      if (box.isBreaker) match.isBreaker = true;
-      if (!match.originTsMs && box.originTsMs) match.originTsMs = box.originTsMs;
-    } else {
-      const uniq = Array.from(new Set(box.sources)).sort();
-      merged.push({
-        low: box.low,
-        high: box.high,
-        direction: box.direction,
-        score: Math.min(3, Math.max(1, uniq.length)),
-        sources: uniq,
-        originTsMs: box.originTsMs ?? null,
-        isBreaker: Boolean(box.isBreaker),
-      });
-    }
+export function annotateNonMergedObBoxes(boxes: RawObBox[]): RawObBox[] {
+  const valid = boxes.filter(
+    (b) => Number.isFinite(b.low) && Number.isFinite(b.high) && b.high > b.low
+  );
+  const seen = new Set<string>();
+  const dedup: RawObBox[] = [];
+  for (const b of valid) {
+    const key = `${b.direction}|${b.low.toFixed(6)}|${b.high.toFixed(6)}|${b.originTsMs ?? 0}|${shortSourceLabel(b)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dedup.push({ ...b });
   }
-  return merged;
+
+  return dedup.map((box, i) => {
+    if (box.overlapNote) return box;
+    const ovTags: string[] = [];
+    const ovIds: string[] = [];
+    for (let j = 0; j < dedup.length; j++) {
+      if (i === j) continue;
+      const other = dedup[j];
+      if (box.low <= other.high && box.high >= other.low) {
+        const tag = shortSourceLabel(other);
+        if (!ovTags.includes(tag)) ovTags.push(tag);
+        if (other.obId) ovIds.push(other.obId);
+      }
+    }
+    return {
+      ...box,
+      overlapsWith: box.overlapsWith?.length ? box.overlapsWith : ovIds,
+      overlapNote: ovTags.length > 0 ? `Overlap: ${ovTags.join(" + ")}` : "",
+    };
+  });
+}
+
+function payloadToRaw(b: ObRadarBoxPayload, fallbackSources: string[] = ["OB"]): RawObBox {
+  return {
+    obId: b.ob_id,
+    low: Number(b.low),
+    high: Number(b.high),
+    direction: b.direction,
+    sources: Array.isArray(b.sources_hit) && b.sources_hit.length > 0 ? b.sources_hit : b.source ? [b.source] : fallbackSources,
+    sourceTag: b.source_tag,
+    originTsMs: b.origin_ts_ms ?? null,
+    isBreaker: Boolean(b.is_breaker),
+    isLockedFirstHit: Boolean(b.is_locked_first_hit),
+    overlapNote: b.overlap_note ?? "",
+    overlapsWith: b.overlaps_with ?? [],
+    score: b.ob_score,
+  };
 }
 
 /**
  * Read-only fallback LTF OB detector from loaded LTF candles when older DB rows
- * do not yet carry `checklist_json.ltf_ob`. Never emits trade calls or mutates DB.
+ * do not yet carry `checklist_json.ltf_ob_boxes`. Never emits trade calls or mutates DB.
  */
 export function detectFallbackLtfOb(
   candles: KLineData[],
@@ -138,135 +151,169 @@ export function detectFallbackLtfOb(
 }
 
 /**
- * Builds strictly NON-CALL visual state for `/chart/[symbol]` from `ob_radar_items`.
- * Separates actively hit merged HTF OB boxes (`htfBoxes`) from non-hit context OB boxes
- * (`contextBoxes`) so non-hit upper/lower zones never inflate `X/3` or form mega-boxes.
+ * Builds strictly NON-CALL visual state for `/chart/[symbol]` from `ob_radar_items`:
+ * - Strictly NO HTF mega-merge: renders individual HTF OBs with `★ LOCK` on First-Hit OB
+ *   and explicit `Overlap: ...` annotations whenever boxes overlap.
+ * - Keeps non-hit context OBs separate (also non-merged).
+ * - Renders all non-merged LTF OBs formed during CHoCH with overlap annotations.
+ * - Renders active LTF CHoCH marker + archived/first CHoCH markers after BOS-in-range.
  */
 export function buildRadarChartState(
   primary: ObRadarRow,
   peerRows: ObRadarRow[] = []
 ): RadarChartState {
-  const tolAbs =
-    primary.htf_atr != null && Number.isFinite(Number(primary.htf_atr))
-      ? Number(primary.htf_atr) * 0.15
-      : Number(primary.ob_low) * 0.002;
-
   const rowsInGroup = [
     primary,
     ...peerRows.filter((r) => r.tf_group === primary.tf_group && r.radar_key !== primary.radar_key),
   ];
 
-  // 1. Active-Hit HTF OB boxes ONLY
+  // 1. Active / First-Hit Locked HTF OB boxes (NON-MERGED!)
   const rawHitHtf: RawObBox[] = [];
   for (const r of rowsInGroup) {
-    const payloadHit = r.checklist_json?.hit_merged_boxes ?? r.checklist_json?.htf_merged_obs;
-    if (Array.isArray(payloadHit) && payloadHit.length > 0) {
-      for (const b of payloadHit) {
-        rawHitHtf.push({
-          low: Number(b.low),
-          high: Number(b.high),
-          direction: b.direction,
-          sources: Array.isArray(b.sources_hit) && b.sources_hit.length > 0 ? b.sources_hit : r.sources_hit ?? ["OB"],
-          originTsMs: b.origin_ts_ms ?? r.origin_ts_ms ?? null,
-          isBreaker: Boolean(b.is_breaker),
-        });
+    const payloadBoxes =
+      r.checklist_json?.htf_ob_boxes ??
+      r.checklist_json?.hit_merged_boxes ??
+      r.checklist_json?.htf_merged_obs;
+    if (Array.isArray(payloadBoxes) && payloadBoxes.length > 0) {
+      for (const b of payloadBoxes) {
+        const raw = payloadToRaw(b, r.sources_hit ?? ["OB"]);
+        if (!raw.originTsMs && r.origin_ts_ms) raw.originTsMs = r.origin_ts_ms;
+        if (!raw.isLockedFirstHit && r.ob_id && b.ob_id && b.ob_id === r.ob_id) {
+          raw.isLockedFirstHit = true;
+        }
+        rawHitHtf.push(raw);
       }
     } else {
       rawHitHtf.push({
+        obId: r.ob_id,
         low: Number(r.ob_low),
         high: Number(r.ob_high),
         direction: r.direction,
         sources: r.sources_hit ?? ["OB"],
         originTsMs: r.origin_ts_ms ?? null,
         isBreaker: Boolean(r.is_breaker),
+        isLockedFirstHit: true,
+        score: r.ob_score,
       });
     }
   }
 
-  const mergedHit = mergeOverlappingObBoxes(rawHitHtf, tolAbs);
-  const htfBoxes: ObZoneOverlay[] = mergedHit.map((m) => {
-    const srcTags = m.sources.map((s) => SOURCE_SHORT[s] ?? s).join("+");
+  const annotatedHtf = annotateNonMergedObBoxes(rawHitHtf);
+  const htfBoxes: ObZoneOverlay[] = annotatedHtf.map((m) => {
+    const srcTag = shortSourceLabel(m);
+    const lockTag = m.isLockedFirstHit ? "★ LOCK • " : "";
     const brkTag = m.isBreaker ? " • BREAKER" : "";
+    const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
     const dirShort = m.direction === "BULLISH" ? "Bull" : "Bear";
     return {
+      obId: m.obId,
       low: m.low,
       high: m.high,
       direction: m.direction,
-      label: `HTF OB ${m.score}/3 (${dirShort} • ${srcTags})${brkTag}`,
+      label: `${lockTag}HTF OB (${dirShort} • ${srcTag})${brkTag}${ovTag}`,
       kind: "htf",
       startTsMs: m.originTsMs,
-      score: m.score,
+      score: m.score ?? primary.ob_score,
       sources: m.sources,
       borderStyle: "solid",
+      isLockedFirstHit: Boolean(m.isLockedFirstHit),
+      overlapNote: m.overlapNote || undefined,
+      overlapsWith: m.overlapsWith,
     };
   });
 
-  // 2. Non-Hit Context OB boxes (rendered separately as muted context when toggled ON)
+  // 2. Non-Hit Context OB boxes (NON-MERGED — prevents oversized bearish boxes at top!)
   const rawContext: RawObBox[] = [];
   const ctxPayload = primary.checklist_json?.context_ob_boxes;
   if (Array.isArray(ctxPayload)) {
     for (const b of ctxPayload) {
-      rawContext.push({
-        low: Number(b.low),
-        high: Number(b.high),
-        direction: b.direction,
-        sources: Array.isArray(b.sources_hit) && b.sources_hit.length > 0 ? b.sources_hit : ["OB"],
-        originTsMs: b.origin_ts_ms ?? null,
-        isBreaker: Boolean(b.is_breaker),
-      });
+      rawContext.push(payloadToRaw(b));
     }
   }
-  const mergedCtx = mergeOverlappingObBoxes(rawContext, tolAbs * 0.5);
-  const contextBoxes: ObZoneOverlay[] = mergedCtx.map((m) => {
-    const srcTags = m.sources.map((s) => SOURCE_SHORT[s] ?? s).join("+");
+  const annotatedCtx = annotateNonMergedObBoxes(rawContext);
+  const contextBoxes: ObZoneOverlay[] = annotatedCtx.map((m) => {
+    const srcTag = shortSourceLabel(m);
+    const dirShort = m.direction === "BULLISH" ? "Bull" : "Bear";
+    const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
     return {
+      obId: m.obId,
       low: m.low,
       high: m.high,
       direction: m.direction,
-      label: `Context OB (${srcTags})`,
+      label: `Context OB (${dirShort} • ${srcTag})${ovTag}`,
       kind: "context",
       startTsMs: m.originTsMs,
-      score: m.score,
+      score: m.score ?? 1,
       sources: m.sources,
       borderStyle: "dashed",
+      overlapNote: m.overlapNote || undefined,
+      overlapsWith: m.overlapsWith,
     };
   });
 
-  // 3. 1 distinct LTF OB overlay box (dashed amber visual separation)
-  const payloadLtf = primary.checklist_json?.ltf_ob;
-  const ltfBox: ObZoneOverlay | null =
-    payloadLtf && Number.isFinite(Number(payloadLtf.low)) && Number.isFinite(Number(payloadLtf.high)) && Number(payloadLtf.high) > Number(payloadLtf.low)
-      ? {
-          low: Number(payloadLtf.low),
-          high: Number(payloadLtf.high),
-          direction: payloadLtf.direction,
-          label: `LTF OB (${primary.ltf.toUpperCase()})${payloadLtf.ob_score ? ` ${payloadLtf.ob_score}/3` : ""}`,
-          kind: "ltf",
-          startTsMs: payloadLtf.origin_ts_ms ?? primary.origin_ts_ms ?? null,
-          score: payloadLtf.ob_score,
-          sources: payloadLtf.sources_hit,
-          borderStyle: "dashed",
-        }
-      : null;
+  // 3. Non-merged LTF OB overlays formed during CHoCH (distinct dashed styling)
+  const rawLtf: RawObBox[] = [];
+  const ltfBoxesPayload = primary.checklist_json?.ltf_ob_boxes;
+  if (Array.isArray(ltfBoxesPayload) && ltfBoxesPayload.length > 0) {
+    for (const b of ltfBoxesPayload) {
+      rawLtf.push(payloadToRaw(b));
+    }
+  } else if (primary.checklist_json?.ltf_ob) {
+    rawLtf.push(payloadToRaw(primary.checklist_json.ltf_ob));
+  }
+  const annotatedLtf = annotateNonMergedObBoxes(rawLtf);
+  const ltfBoxes: ObZoneOverlay[] = annotatedLtf.map((m) => {
+    const srcTag = shortSourceLabel(m);
+    const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
+    return {
+      obId: m.obId,
+      low: m.low,
+      high: m.high,
+      direction: m.direction,
+      label: `LTF OB ${primary.ltf.toUpperCase()} (${srcTag})${ovTag}`,
+      kind: "ltf",
+      startTsMs: m.originTsMs ?? primary.origin_ts_ms ?? null,
+      score: m.score ?? 1,
+      sources: m.sources,
+      borderStyle: "dashed",
+      overlapNote: m.overlapNote || undefined,
+      overlapsWith: m.overlapsWith,
+    };
+  });
 
-  // 4. CHoCH markers on chart (confirmed close-body CHoCH on paired LTF)
+  // 4. CHoCH markers on chart (active CHoCH + archived first CHoCH after BOS-in-range)
   const chochMarkers: ChochMarker[] = [];
   for (const r of rowsInGroup) {
     if (r.choch_level != null && r.choch_ts_ms != null && Number(r.choch_ts_ms) > 0) {
       const atrTag = r.choch_atr_dist != null ? ` (+${Number(r.choch_atr_dist).toFixed(2)} ATR)` : "";
+      const rearmTag = r.checklist_json?.rearmed_after_bos ? " [Re-Armed]" : "";
       chochMarkers.push({
         timeMs: Number(r.choch_ts_ms),
         price: Number(r.choch_level),
         direction: r.direction,
-        label: `CHoCH ${r.ltf.toUpperCase()}${atrTag}`,
+        label: `CHoCH ${r.ltf.toUpperCase()}${rearmTag}${atrTag}`,
+        archived: false,
       });
+    }
+    const archived = r.checklist_json?.archived_chochs ?? [];
+    for (const arch of archived) {
+      if (arch && Number.isFinite(Number(arch.level)) && Number(arch.ts_ms) > 0) {
+        chochMarkers.push({
+          timeMs: Number(arch.ts_ms),
+          price: Number(arch.level),
+          direction: r.direction,
+          label: `1st CHoCH ${r.ltf.toUpperCase()} (BOS in OB)`,
+          archived: true,
+        });
+      }
     }
   }
 
   return {
     htfBoxes,
     contextBoxes,
-    ltfBox,
+    ltfBoxes,
+    ltfBox: ltfBoxes[0] ?? null,
     chochMarkers,
     checklist: {
       tfGroup: primary.tf_group,
@@ -275,8 +322,12 @@ export function buildRadarChartState(
       ltf: primary.ltf,
       obScore: primary.ob_score,
       sourcesHit: primary.checklist_json?.hit_sources ?? primary.sources_hit ?? [],
+      firstHitObId: primary.checklist_json?.first_hit_ob_id ?? primary.ob_id ?? null,
       reactionState: primary.reaction_state,
       isBreaker: Boolean(primary.is_breaker),
+      chochState: primary.checklist_json?.choch_state ?? (primary.choch_level != null ? "CONFIRMED" : "AWAITING_CHOCH"),
+      rearmedAfterBos: Boolean(primary.checklist_json?.rearmed_after_bos),
+      archivedChochCount: (primary.checklist_json?.archived_chochs ?? []).length,
       trendLabel: primary.trend_label,
       emaAlignment: primary.ema_alignment,
       adx: primary.adx,

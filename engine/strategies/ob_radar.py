@@ -99,6 +99,11 @@ class ChochCheckResult:
     choch_level: float | None = None
     choch_ts_ms: int | None = None
     choch_atr_dist: float | None = None
+    choch_state: str = "AWAITING_CHOCH"  # AWAITING_CHOCH | CONFIRMED | REARMED_AFTER_BOS | CONFIRMED_REARMED
+    first_choch: dict[str, Any] | None = None
+    archived_chochs: list[dict[str, Any]] = field(default_factory=list)
+    rearmed_after_bos: bool = False
+    bos_in_range_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -142,8 +147,16 @@ class ObRadarItem:
     ltf_ob: dict[str, Any] | None = None
     htf_merged_obs: list[dict[str, Any]] = field(default_factory=list)
     context_ob_boxes: list[dict[str, Any]] = field(default_factory=list)
+    first_hit_ob_id: str | None = None
+    htf_ob_boxes: list[dict[str, Any]] = field(default_factory=list)
+    ltf_ob_boxes: list[dict[str, Any]] = field(default_factory=list)
+    choch_state: str = "AWAITING_CHOCH"
+    first_choch: dict[str, Any] | None = None
+    archived_chochs: list[dict[str, Any]] = field(default_factory=list)
+    rearmed_after_bos: bool = False
 
     def to_db_row(self) -> dict[str, Any]:
+        non_merged_htf = self.htf_ob_boxes if self.htf_ob_boxes else self.htf_merged_obs
         return {
             "radar_key": self.radar_key,
             "ob_id": self.ob_id,
@@ -186,8 +199,13 @@ class ObRadarItem:
                 "ob_score": f"{self.ob_score}/3",
                 "sources_hit": self.sources_hit,
                 "hit_sources": self.sources_hit,
+                "first_hit_ob_id": self.first_hit_ob_id or self.ob_id,
                 "reaction_state": self.reaction_state,
                 "is_breaker": self.is_breaker,
+                "choch_state": self.choch_state,
+                "first_choch": self.first_choch,
+                "archived_chochs": self.archived_chochs,
+                "rearmed_after_bos": self.rearmed_after_bos,
                 "trend": self.trend_label,
                 "ema_alignment": self.ema_alignment,
                 "ichimoku_context": self.ichimoku.get("context", ""),
@@ -197,8 +215,10 @@ class ObRadarItem:
                 "stoch_rsi": f"K {self.stoch_rsi_k:.1f} / D {self.stoch_rsi_d:.1f} ({self.stoch_rsi_label})",
                 "context_hint": self.context_hint,
                 "ltf_ob": self.ltf_ob,
-                "htf_merged_obs": self.htf_merged_obs,
-                "hit_merged_boxes": self.htf_merged_obs,
+                "ltf_ob_boxes": self.ltf_ob_boxes,
+                "htf_ob_boxes": non_merged_htf,
+                "htf_merged_obs": non_merged_htf,
+                "hit_merged_boxes": non_merged_htf,
                 "context_ob_boxes": self.context_ob_boxes,
             },
             "updated_at": self.updated_at,
@@ -328,6 +348,431 @@ def split_active_hit_and_context_obs(
         merge_tol_atr=0.05,
     )
     return hit_clusters, context_clusters
+
+
+_OB_SOURCE_SHORT: dict[str, str] = {
+    OB_SOURCE_BREAKER: "OB&Brk",
+    OB_SOURCE_DETECTOR: "VolOB",
+    OB_SOURCE_LUXALGO: "LuxSMC",
+}
+
+
+def make_detected_ob_id(ob: DetectedOB, symbol: str, tf_group: str) -> str:
+    """Deterministic ID for an individual non-merged OB box."""
+    raw = (
+        f"{symbol}|{tf_group}|{ob.source}|{ob.subtype or ''}|{ob.direction}|"
+        f"{int(ob.origin_ts_ms)}|{float(ob.low):.6f}|{float(ob.high):.6f}"
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _format_ob_short_tag(ob: DetectedOB) -> str:
+    base = _OB_SOURCE_SHORT.get(ob.source, ob.source)
+    if ob.subtype:
+        sub = "Int" if ob.subtype == "internal" else "Swg" if ob.subtype == "swing" else ob.subtype
+        return f"{base}-{sub}"
+    return base
+
+
+def annotate_non_merged_ob_boxes(
+    obs: list[DetectedOB],
+    *,
+    symbol: str,
+    tf_group: str,
+    locked_ob_id: str | None = None,
+    prefix: str = "HTF",
+) -> list[dict[str, Any]]:
+    """
+    Non-Merge OB Serializer with Explicit Overlap Annotations:
+      - NEVER merges multiple OBs into a mega-box (preserves every OB's exact original coordinates).
+      - Deduplicates only exact same-source identical coordinates.
+      - Computes `overlaps_with` (list of overlapping OB IDs/tags) and human-readable `overlap_note`
+        (e.g. `Overlap: OB&Brk + VolOB`) for every box that overlaps another box.
+    """
+    if not obs:
+        return []
+
+    dedup: list[DetectedOB] = []
+    seen: set[tuple[str, str, int, float, float]] = set()
+    for ob in sorted(obs, key=lambda o: o.origin_ts_ms, reverse=True):
+        if not (np.isfinite(ob.low) and np.isfinite(ob.high) and ob.high > ob.low):
+            continue
+        key = (ob.source, ob.direction, int(ob.origin_ts_ms), round(float(ob.low), 6), round(float(ob.high), 6))
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup.append(ob)
+
+    ids = [make_detected_ob_id(ob, symbol, tf_group) for ob in dedup]
+    tags = [_format_ob_short_tag(ob) for ob in dedup]
+
+    boxes: list[dict[str, Any]] = []
+    for i, ob in enumerate(dedup):
+        ov_ids: list[str] = []
+        ov_tags: list[str] = []
+        ov_sources: set[str] = {ob.source}
+        for j, other in enumerate(dedup):
+            if i == j:
+                continue
+            if ob.low <= other.high and ob.high >= other.low:
+                ov_ids.append(ids[j])
+                if tags[j] not in ov_tags:
+                    ov_tags.append(tags[j])
+                if other.direction == ob.direction:
+                    ov_sources.add(other.source)
+
+        overlap_note = f"Overlap: {' + '.join(ov_tags)}" if ov_tags else ""
+        ob_id = ids[i]
+        boxes.append(
+            {
+                "ob_id": ob_id,
+                "low": round(float(ob.low), 8),
+                "high": round(float(ob.high), 8),
+                "direction": ob.direction,
+                "origin_ts_ms": int(ob.origin_ts_ms),
+                "source": ob.source,
+                "subtype": ob.subtype,
+                "source_tag": tags[i],
+                "sources_hit": [ob.source],
+                "ob_score": min(3, len(ov_sources)),
+                "is_breaker": bool(ob.breaker),
+                "is_locked_first_hit": bool(locked_ob_id and ob_id == locked_ob_id),
+                "overlaps_with": ov_ids,
+                "overlap_tags": ov_tags,
+                "overlap_note": overlap_note,
+                "box_scope": prefix,
+            }
+        )
+    return boxes
+
+
+def _is_ob_broken_on_htf(
+    ob: DetectedOB,
+    htf_df: pd.DataFrame,
+    htf_atr: float,
+    break_atr_mult: float = 0.0,
+) -> bool:
+    if ob.breaker:
+        return True
+    if htf_df.empty:
+        return False
+    h_open = float(htf_df["open"].iloc[-1])
+    h_close = float(htf_df["close"].iloc[-1])
+    h_body_lo = min(h_open, h_close)
+    h_body_hi = max(h_open, h_close)
+    eff_atr = max(float(htf_atr), 1e-12)
+    if ob.direction == "BULLISH":
+        return h_body_lo < (ob.low - break_atr_mult * eff_atr)
+    return h_body_hi > (ob.high + break_atr_mult * eff_atr)
+
+
+def select_first_hit_ob_lock(
+    detected: list[DetectedOB],
+    *,
+    symbol: str,
+    tf_group: str,
+    direction: str,
+    htf_df: pd.DataFrame,
+    ltf_df: pd.DataFrame,
+    last_price: float,
+    htf_atr: float,
+    ltf_atr: float,
+    locked_ob_id: str | None = None,
+    touch_lookback_bars: int = 48,
+    break_atr_mult: float = 0.0,
+) -> tuple[DetectedOB | None, str | None, int, set[str], list[DetectedOB]]:
+    """
+    First-Hit OB Locking (No Mega-Merge):
+      1. If `locked_ob_id` is provided and that OB is still valid (NOT BROKEN on HTF body close),
+         keeps that exact OB locked even if newer OBs or subsequent retests appear.
+      2. Otherwise, scans LTF bars chronologically within `touch_lookback_bars` to find the
+         FIRST non-broken OB touched by price (`first_hit_ob_id`).
+      3. Computes `sources_hit` (`X/3`, +1 per distinct indicator) from all non-broken same-direction
+         OBs overlapping the locked OB's price range (WITHOUT merging their boxes!).
+      Returns: `(locked_ob, locked_ob_id, first_touch_idx, sources_hit, overlapping_hit_obs)`.
+    """
+    same_dir = [o for o in detected if o.direction == direction and np.isfinite(o.low) and np.isfinite(o.high) and o.high > o.low]
+    if not same_dir or ltf_df.empty:
+        return None, None, -1, set(), []
+
+    valid_obs = [o for o in same_dir if not _is_ob_broken_on_htf(o, htf_df, htf_atr, break_atr_mult)]
+    if not valid_obs:
+        return None, None, -1, set(), []
+
+    n_ltf = len(ltf_df)
+    start_idx = max(0, n_ltf - max(1, int(touch_lookback_bars)))
+    l_highs = ltf_df["high"].to_numpy(dtype=float)
+    l_lows = ltf_df["low"].to_numpy(dtype=float)
+
+    def _first_touch_idx(ob: DetectedOB) -> int:
+        for i in range(start_idx, n_ltf):
+            if l_lows[i] <= ob.high and l_highs[i] >= ob.low:
+                return i
+        if ob.low <= last_price <= ob.high:
+            return n_ltf - 1
+        return -1
+
+    chosen_ob: DetectedOB | None = None
+    chosen_id: str | None = None
+    chosen_touch_idx = -1
+
+    # 1) Honor existing lock while OB is still unbroken
+    if locked_ob_id:
+        for ob in valid_obs:
+            oid = make_detected_ob_id(ob, symbol, tf_group)
+            if oid == locked_ob_id:
+                chosen_ob = ob
+                chosen_id = oid
+                t_idx = _first_touch_idx(ob)
+                chosen_touch_idx = t_idx if t_idx >= 0 else start_idx
+                break
+
+    # 2) Otherwise find chronological FIRST-HIT valid OB
+    if chosen_ob is None:
+        best_touch: tuple[int, int, DetectedOB, str] | None = None
+        for ob in valid_obs:
+            t_idx = _first_touch_idx(ob)
+            if t_idx < 0:
+                continue
+            oid = make_detected_ob_id(ob, symbol, tf_group)
+            # Earliest touch wins; tie-breaker: oldest OB origin (the original HTF OB)
+            cand = (t_idx, int(ob.origin_ts_ms), ob, oid)
+            if best_touch is None or (cand[0], cand[1]) < (best_touch[0], best_touch[1]):
+                best_touch = cand
+        if best_touch is not None:
+            chosen_touch_idx, _, chosen_ob, chosen_id = best_touch
+
+    if chosen_ob is None or chosen_id is None:
+        return None, None, -1, set(), []
+
+    # 3) Collect distinct sources overlapping the locked OB (strictly NO mega-merge!)
+    hit_obs: list[DetectedOB] = []
+    sources_hit: set[str] = set()
+    for ob in valid_obs:
+        if ob.low <= chosen_ob.high and ob.high >= chosen_ob.low:
+            hit_obs.append(ob)
+            sources_hit.add(ob.source)
+
+    return chosen_ob, chosen_id, chosen_touch_idx, sources_hit, hit_obs
+
+
+def detect_ltf_choch_obs(
+    ltf_df: pd.DataFrame,
+    *,
+    direction: str,
+    htf_low: float,
+    htf_high: float,
+    symbol: str,
+    tf_group: str,
+    first_touch_ts_ms: int | None = None,
+    max_boxes: int = 6,
+) -> list[dict[str, Any]]:
+    """
+    Detects non-merged LTF Order Blocks formed during the CHoCH process on the paired LTF
+    (M15 for 2H/H4, H1 for D1), annotating any overlapping LTF OBs without merging them.
+    """
+    if ltf_df is None or len(ltf_df) < 25:
+        return []
+    l_obs = (
+        detect_ob_breaker_blocks(ltf_df, length=10, show_bull=4, show_bear=4)
+        + detect_ob_volume_detector(ltf_df, length=5, bull_ext_last=4, bear_ext_last=4, mitigation="Wick")
+        + detect_ob_smc_luxalgo(ltf_df, swing_size=30, internal_size=5, atr_len=100, max_per_kind=4, mitigation="Close")
+    )
+    same_dir = [o for o in l_obs if o.direction == direction and not o.breaker]
+    if not same_dir:
+        return []
+
+    # Prioritize LTF OBs formed at/after first touch or overlapping the locked HTF OB
+    if first_touch_ts_ms is not None and first_touch_ts_ms > 0:
+        near_process = [
+            o for o in same_dir
+            if int(o.origin_ts_ms) >= int(first_touch_ts_ms) or (o.low <= htf_high and o.high >= htf_low)
+        ]
+        if near_process:
+            same_dir = near_process
+
+    annotated = annotate_non_merged_ob_boxes(
+        same_dir,
+        symbol=symbol,
+        tf_group=tf_group,
+        prefix="LTF",
+    )
+    return annotated[: max(1, int(max_boxes))]
+
+
+def evaluate_ltf_choch_state_machine(
+    ltf_df: pd.DataFrame,
+    *,
+    direction: str,
+    touch_idx: int,
+    ob_low: float,
+    ob_high: float,
+    ltf_atr: float,
+    choch_min_atr: float = 0.20,
+    internal_size: int = 5,
+    pivot_n: int = 3,
+) -> ChochCheckResult:
+    """
+    LTF CHoCH Retention & Re-Evaluation State Machine:
+      1. Starting strictly after `touch_idx`, detects causal close-body CHoCH (`>= choch_min_atr * ltf_atr`).
+      2. Preserves `first_choch` from the initial reaction.
+      3. If price later makes an opposing LTF BOS (breaks opposite LTF swing on close body)
+         WHILE still inside / not breaking the locked HTF OB `[ob_low, ob_high]`:
+           - Archives the invalidated CHoCH into `archived_chochs` (`RESET_BY_BOS_IN_RANGE`)
+           - Keeps the locked HTF OB intact
+           - Re-arms LTF CHoCH search from the BOS bar onward to catch the next valid CHoCH!
+    """
+    n = len(ltf_df)
+    if n < max(internal_size + 3, 2 * pivot_n + 2) or touch_idx < 0 or touch_idx >= n - 1:
+        return ChochCheckResult(confirmed=False)
+
+    highs = ltf_df["high"].to_numpy(dtype=float)
+    lows = ltf_df["low"].to_numpy(dtype=float)
+    closes = ltf_df["close"].to_numpy(dtype=float)
+    ts_ms = ltf_df["ts_ms"].to_numpy(dtype=np.int64)
+    eff_atr = max(float(ltf_atr), 1e-12)
+    min_dist = max(0.0, float(choch_min_atr)) * eff_atr
+
+    # Pre-compute LuxAlgo internal structure events (causal per bar idx)
+    lux = run_luxalgo_structure(
+        highs,
+        lows,
+        closes,
+        ts_ms,
+        swing_size=min(50, max(10, n // 3)),
+        internal_size=internal_size,
+        atr_len=min(200, max(14, n - 1)),
+    )
+
+    latest_swing_high = np.nan
+    latest_swing_low = np.nan
+    active_choch: dict[str, Any] | None = None
+    first_choch: dict[str, Any] | None = None
+    archived_chochs: list[dict[str, Any]] = []
+    bos_in_range_count = 0
+    search_from_idx = touch_idx
+
+    for idx in range(1, n):
+        # Update causal pivot-N swings (strictly p + pivot_n <= idx)
+        if idx >= 2 * pivot_n:
+            p = idx - pivot_n
+            left_h = highs[p - pivot_n : p]
+            right_h = highs[p + 1 : p + pivot_n + 1]
+            if len(left_h) == pivot_n and len(right_h) == pivot_n:
+                if highs[p] >= float(np.max(left_h)) and highs[p] > float(np.max(right_h)):
+                    latest_swing_high = float(highs[p])
+                if lows[p] <= float(np.min(lows[p - pivot_n : p])) and lows[p] < float(np.min(lows[p + 1 : p + pivot_n + 1])):
+                    latest_swing_low = float(lows[p])
+
+        if idx <= search_from_idx:
+            continue
+
+        # A) If we currently have an active CHoCH, check for opposing LTF BOS while price stays in/above locked OB
+        if active_choch is not None:
+            opposing_bos = False
+            bos_level: float | None = None
+            in_locked_range = False
+            if direction == "BULLISH":
+                # Price pulled back into locked Bullish OB range (or still >= ob_low) and broke LTF swing low
+                in_locked_range = (lows[idx] <= ob_high and closes[idx] >= ob_low)
+                if np.isfinite(latest_swing_low) and closes[idx] < latest_swing_low and closes[idx - 1] >= latest_swing_low:
+                    opposing_bos = True
+                    bos_level = float(latest_swing_low)
+                else:
+                    for ob_ev in lux.obs_by_created_idx.get(idx, []):
+                        if ob_ev.kind == "internal" and ob_ev.direction == "BEARISH" and ob_ev.tag in {"BOS", "CHOCH"}:
+                            opposing_bos = True
+                            bos_level = float(ob_ev.pivot_level)
+                            break
+            else:
+                # Bearish OB: price pulled back into locked Bearish OB range (or still <= ob_high) and broke LTF swing high
+                in_locked_range = (highs[idx] >= ob_low and closes[idx] <= ob_high)
+                if np.isfinite(latest_swing_high) and closes[idx] > latest_swing_high and closes[idx - 1] <= latest_swing_high:
+                    opposing_bos = True
+                    bos_level = float(latest_swing_high)
+                else:
+                    for ob_ev in lux.obs_by_created_idx.get(idx, []):
+                        if ob_ev.kind == "internal" and ob_ev.direction == "BULLISH" and ob_ev.tag in {"BOS", "CHOCH"}:
+                            opposing_bos = True
+                            bos_level = float(ob_ev.pivot_level)
+                            break
+
+            if opposing_bos and in_locked_range:
+                archived_chochs.append(
+                    {
+                        **active_choch,
+                        "status": "RESET_BY_BOS_IN_RANGE",
+                        "bos_level": round(float(bos_level), 8) if bos_level is not None else None,
+                        "bos_ts_ms": int(ts_ms[idx]),
+                    }
+                )
+                active_choch = None
+                bos_in_range_count += 1
+                search_from_idx = idx
+                continue
+
+        # B) Search for valid close-body CHoCH (initial or re-armed after BOS in range)
+        if active_choch is None:
+            found: dict[str, Any] | None = None
+            for ob_ev in lux.obs_by_created_idx.get(idx, []):
+                if ob_ev.kind == "internal" and ob_ev.tag == "CHOCH" and ob_ev.direction == direction:
+                    lvl = float(ob_ev.pivot_level)
+                    dist = (closes[idx] - lvl) if direction == "BULLISH" else (lvl - closes[idx])
+                    if dist >= min_dist:
+                        found = {
+                            "level": round(lvl, 8),
+                            "ts_ms": int(ts_ms[idx]),
+                            "atr_dist": round(dist / eff_atr, 4),
+                            "method": "luxalgo_internal",
+                        }
+                        break
+
+            if found is None:
+                if direction == "BULLISH" and np.isfinite(latest_swing_high):
+                    dist = float(closes[idx]) - latest_swing_high
+                    if dist >= min_dist and closes[idx - 1] <= latest_swing_high:
+                        found = {
+                            "level": round(latest_swing_high, 8),
+                            "ts_ms": int(ts_ms[idx]),
+                            "atr_dist": round(dist / eff_atr, 4),
+                            "method": "pivot_close_body",
+                        }
+                elif direction == "BEARISH" and np.isfinite(latest_swing_low):
+                    dist = latest_swing_low - float(closes[idx])
+                    if dist >= min_dist and closes[idx - 1] >= latest_swing_low:
+                        found = {
+                            "level": round(latest_swing_low, 8),
+                            "ts_ms": int(ts_ms[idx]),
+                            "atr_dist": round(dist / eff_atr, 4),
+                            "method": "pivot_close_body",
+                        }
+
+            if found is not None:
+                active_choch = found
+                if first_choch is None:
+                    first_choch = dict(found)
+
+    if active_choch is not None:
+        return ChochCheckResult(
+            confirmed=True,
+            choch_level=float(active_choch["level"]),
+            choch_ts_ms=int(active_choch["ts_ms"]),
+            choch_atr_dist=float(active_choch["atr_dist"]),
+            choch_state="CONFIRMED_REARMED" if bos_in_range_count > 0 else "CONFIRMED",
+            first_choch=first_choch,
+            archived_chochs=archived_chochs,
+            rearmed_after_bos=bos_in_range_count > 0,
+            bos_in_range_count=bos_in_range_count,
+        )
+
+    return ChochCheckResult(
+        confirmed=False,
+        choch_state="REARMED_AFTER_BOS" if bos_in_range_count > 0 else "AWAITING_CHOCH",
+        first_choch=first_choch,
+        archived_chochs=archived_chochs,
+        rearmed_after_bos=bos_in_range_count > 0,
+        bos_in_range_count=bos_in_range_count,
+    )
 
 
 def select_representative_ltf_ob(
@@ -532,11 +977,7 @@ def classify_ob_reaction(
     l_body_hi = max(l_open, l_close)
     l_body_lo = min(l_open, l_close)
 
-    # 2) IN_RANGE: current price or latest LTF close inside OB range
-    if (cluster.low <= last_price <= cluster.high) or (cluster.low <= l_close <= cluster.high):
-        return "IN_RANGE", 0.0, no_choch
-
-    # 3) Check if LTF touched the OB within recent lookback window
+    # 2) Check LTF touch window first so we can run CHoCH retention even during IN_RANGE pullbacks
     n_ltf = len(ltf_df)
     start_idx = max(0, n_ltf - touch_lookback_bars)
     l_highs = ltf_df["high"].to_numpy(dtype=float)
@@ -547,6 +988,23 @@ def classify_ob_reaction(
         if l_lows[i] <= cluster.high and l_highs[i] >= cluster.low:
             touch_idx = i
             break
+
+    # 3) IN_RANGE: current price or latest LTF close inside OB range
+    if (cluster.low <= last_price <= cluster.high) or (cluster.low <= l_close <= cluster.high):
+        choch_in_range = (
+            evaluate_ltf_choch_state_machine(
+                ltf_df,
+                direction=cluster.direction,
+                touch_idx=touch_idx,
+                ob_low=cluster.low,
+                ob_high=cluster.high,
+                ltf_atr=eff_ltf_atr,
+                choch_min_atr=choch_min_atr,
+            )
+            if touch_idx >= 0
+            else no_choch
+        )
+        return "IN_RANGE", 0.0, choch_in_range
 
     if touch_idx < 0:
         return None, None, no_choch
@@ -561,16 +1019,18 @@ def classify_ob_reaction(
 
     atr_dist = exit_dist / eff_ltf_atr
     if body_exited and atr_dist >= float(bounce_min_atr):
-        choch = detect_ltf_choch_close_body(
+        choch = evaluate_ltf_choch_state_machine(
             ltf_df,
             direction=cluster.direction,
             touch_idx=touch_idx,
+            ob_low=cluster.low,
+            ob_high=cluster.high,
             ltf_atr=eff_ltf_atr,
             choch_min_atr=choch_min_atr,
         )
         if choch.confirmed:
             return "BOUNCE_WITH_CHOCH", atr_dist, choch
-        return "BOUNCE", atr_dist, no_choch
+        return "BOUNCE", atr_dist, choch
 
     # Touched recently and hovering right at the boundary (close body didn't clear ATR yet) -> treat as IN_RANGE if within 0.25 ATR
     if body_exited and atr_dist >= 0.0:
@@ -590,11 +1050,14 @@ def evaluate_ob_radar_group(
     ltf_df: pd.DataFrame,
     last_price: float | None = None,
     cfg: dict[str, Any] | None = None,
+    locked_ob_ids_by_dir: dict[str, str] | None = None,
 ) -> list[ObRadarItem]:
     """
     Runs all 3 OB indicators + native indicators on `(htf_df, ltf_df)` for a single
-    timeframe group (`2H`, `H4`, or `D1`) and returns active radar items meeting the
-    display filter (`>= 1/3 IN_RANGE`, `BOUNCE`, `BOUNCE_WITH_CHOCH`, or `BROKEN`).
+    timeframe group (`2H`, `H4`, or `D1`) using:
+      - First-Hit OB Locking (keeps the first touched valid HTF OB locked until BROKEN)
+      - Non-Merged HTF & LTF OB rendering with explicit overlap annotations (anti-mega-box)
+      - LTF CHoCH Retention & Re-Evaluation State Machine (BOS inside locked OB range re-arms CHoCH search)
     """
     if tf_group not in RADAR_TF_GROUPS:
         raise ValueError(f"Unsupported tf_group={tf_group}; expected one of {tuple(RADAR_TF_GROUPS)}")
@@ -603,6 +1066,7 @@ def evaluate_ob_radar_group(
 
     htf, ltf = RADAR_TF_GROUPS[tf_group]
     cfg = cfg or {}
+    locked_map = locked_ob_ids_by_dir or {}
     cur_px = float(last_price) if last_price is not None else float(ltf_df["close"].iloc[-1])
 
     htf_atr_s = atr(htf_df, 14)
@@ -633,29 +1097,15 @@ def evaluate_ob_radar_group(
         max_per_kind=int(cfg.get("smc_max_per_kind", 5)),
         mitigation=str(cfg.get("smc_mitigation", "Close")),
     )
+    all_detected = obs_1 + obs_2 + obs_3
+    if not all_detected:
+        return []
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    touch_lb = int(cfg.get("touch_lookback_bars", 16))
+    touch_lb = int(cfg.get("touch_lookback_bars", 48))
     bounce_min_atr = float(cfg.get("bounce_min_atr", 0.25))
     choch_min_atr = float(cfg.get("choch_min_atr", 0.20))
     break_atr_mult = float(cfg.get("break_atr_mult", 0.0))
-    hit_merge_tol_atr = float(cfg.get("hit_merge_tol_atr", 0.15))
-
-    hit_clusters, context_clusters = split_active_hit_and_context_obs(
-        obs_1 + obs_2 + obs_3,
-        htf_df=htf_df,
-        ltf_df=ltf_df,
-        last_price=cur_px,
-        htf_atr=htf_atr_v,
-        ltf_atr=ltf_atr_v,
-        touch_lookback_bars=touch_lb,
-        bounce_min_atr=bounce_min_atr,
-        choch_min_atr=choch_min_atr,
-        break_atr_mult=break_atr_mult,
-        hit_merge_tol_atr=hit_merge_tol_atr,
-    )
-    if not hit_clusters:
-        return []
 
     # Compute native context indicators once per symbol/HTF
     ema_snap = compute_ema_stack(htf_df["close"])
@@ -663,15 +1113,128 @@ def evaluate_ob_radar_group(
     adx_snap = compute_adx_di(htf_df, period=14)
     stoch_snap = compute_stoch_rsi(htf_df["close"])
 
-    context_payload = [c.to_box_dict() for c in context_clusters if c.ob_score >= 1]
-    hit_payload = [c.to_box_dict() for c in hit_clusters if c.ob_score >= 1]
-
     items: list[ObRadarItem] = []
-    for cl in hit_clusters:
-        if cl.ob_score < 1:
+
+    for direction in ("BULLISH", "BEARISH"):
+        locked_ob, locked_id, first_touch_idx, sources_hit, hit_obs = select_first_hit_ob_lock(
+            all_detected,
+            symbol=symbol,
+            tf_group=tf_group,
+            direction=direction,
+            htf_df=htf_df,
+            ltf_df=ltf_df,
+            last_price=cur_px,
+            htf_atr=htf_atr_v,
+            ltf_atr=ltf_atr_v,
+            locked_ob_id=locked_map.get(direction),
+            touch_lookback_bars=touch_lb,
+            break_atr_mult=break_atr_mult,
+        )
+
+        # Fallback: check if a BROKEN/Breaker OB exists near price for separate BROKEN display
+        if locked_ob is None or locked_id is None:
+            broken_candidates = [
+                o for o in all_detected
+                if o.direction == direction and _is_ob_broken_on_htf(o, htf_df, htf_atr_v, break_atr_mult)
+            ]
+            if not broken_candidates:
+                continue
+            b_ob = sorted(broken_candidates, key=lambda o: o.origin_ts_ms, reverse=True)[0]
+            b_cl = ObCluster(
+                direction=b_ob.direction,
+                low=b_ob.low,
+                high=b_ob.high,
+                origin_ts_ms=b_ob.origin_ts_ms,
+                sources={b_ob.source},
+                is_breaker=b_ob.breaker,
+                break_ts_ms=b_ob.break_ts_ms,
+            )
+            st_b, _, _ = classify_ob_reaction(
+                b_cl,
+                htf_df=htf_df,
+                ltf_df=ltf_df,
+                last_price=cur_px,
+                htf_atr=htf_atr_v,
+                ltf_atr=ltf_atr_v,
+                touch_lookback_bars=touch_lb,
+                bounce_min_atr=bounce_min_atr,
+                choch_min_atr=choch_min_atr,
+                break_atr_mult=break_atr_mult,
+            )
+            if st_b != "BROKEN":
+                continue
+            b_id = make_detected_ob_id(b_ob, symbol, tf_group)
+            b_boxes = annotate_non_merged_ob_boxes([b_ob], symbol=symbol, tf_group=tf_group, locked_ob_id=b_id, prefix="HTF")
+            ctx_obs = [o for o in all_detected if make_detected_ob_id(o, symbol, tf_group) != b_id]
+            ctx_boxes = annotate_non_merged_ob_boxes(ctx_obs, symbol=symbol, tf_group=tf_group, prefix="CONTEXT")
+            trend_lbl, hint = synthesize_trend_and_hint(
+                direction=b_ob.direction,
+                reaction_state="BROKEN",
+                is_breaker=b_ob.breaker,
+                ob_score=1,
+                ema_snap=ema_snap,
+                ichi=ichi_snap,
+                adx_snap=adx_snap,
+                stoch=stoch_snap,
+            )
+            items.append(
+                ObRadarItem(
+                    radar_key=f"{symbol}:{tf_group}:{direction}",
+                    ob_id=b_id,
+                    symbol=symbol,
+                    tf_group=tf_group,
+                    htf=htf,
+                    ltf=ltf,
+                    direction=direction,
+                    ob_score=1,
+                    sources_hit=[b_ob.source],
+                    reaction_state="BROKEN",
+                    is_breaker=b_ob.breaker,
+                    ob_low=b_ob.low,
+                    ob_high=b_ob.high,
+                    origin_ts_ms=b_ob.origin_ts_ms,
+                    last_price=cur_px,
+                    htf_atr=htf_atr_v,
+                    ltf_atr=ltf_atr_v,
+                    bounce_atr_dist=None,
+                    choch_level=None,
+                    choch_ts_ms=None,
+                    choch_atr_dist=None,
+                    trend_label=trend_lbl,
+                    ema_21=ema_snap.ema_21,
+                    ema_50=ema_snap.ema_50,
+                    ema_200=ema_snap.ema_200,
+                    ema_alignment=ema_snap.alignment,
+                    adx=adx_snap.adx,
+                    plus_di=adx_snap.plus_di,
+                    minus_di=adx_snap.minus_di,
+                    adx_regime=adx_snap.regime,
+                    ichimoku=ichi_snap.to_dict(),
+                    stoch_rsi_k=stoch_snap.k,
+                    stoch_rsi_d=stoch_snap.d,
+                    stoch_rsi_label=stoch_snap.label,
+                    context_hint=hint,
+                    updated_at=now_iso,
+                    first_hit_ob_id=b_id,
+                    htf_ob_boxes=b_boxes,
+                    htf_merged_obs=b_boxes,
+                    context_ob_boxes=ctx_boxes,
+                )
+            )
             continue
+
+        # Classify locked First-Hit OB (exact original locked OB boundaries — NO mega-merge!)
+        locked_cl = ObCluster(
+            direction=locked_ob.direction,
+            low=locked_ob.low,
+            high=locked_ob.high,
+            origin_ts_ms=locked_ob.origin_ts_ms,
+            sources=set(sources_hit) or {locked_ob.source},
+            is_breaker=locked_ob.breaker,
+            break_ts_ms=locked_ob.break_ts_ms,
+        )
         state, bounce_dist, choch = classify_ob_reaction(
-            cl,
+            locked_cl,
             htf_df=htf_df,
             ltf_df=ltf_df,
             last_price=cur_px,
@@ -685,42 +1248,69 @@ def evaluate_ob_radar_group(
         if state is None:
             continue
 
+        ob_score = min(3, max(1, len(sources_hit)))
+        hit_ids = {make_detected_ob_id(o, symbol, tf_group) for o in hit_obs}
+        non_merged_hit_boxes = annotate_non_merged_ob_boxes(
+            hit_obs,
+            symbol=symbol,
+            tf_group=tf_group,
+            locked_ob_id=locked_id,
+            prefix="HTF",
+        )
+        context_obs = [o for o in all_detected if make_detected_ob_id(o, symbol, tf_group) not in hit_ids]
+        non_merged_ctx_boxes = annotate_non_merged_ob_boxes(
+            context_obs,
+            symbol=symbol,
+            tf_group=tf_group,
+            prefix="CONTEXT",
+        )
+
+        first_touch_ts_ms = (
+            int(ltf_df["ts_ms"].iloc[first_touch_idx])
+            if 0 <= first_touch_idx < len(ltf_df)
+            else None
+        )
+        ltf_ob_boxes = detect_ltf_choch_obs(
+            ltf_df,
+            direction=direction,
+            htf_low=locked_ob.low,
+            htf_high=locked_ob.high,
+            symbol=symbol,
+            tf_group=tf_group,
+            first_touch_ts_ms=first_touch_ts_ms,
+            max_boxes=6,
+        )
+        primary_ltf_ob = ltf_ob_boxes[0] if ltf_ob_boxes else None
+
         trend_lbl, hint = synthesize_trend_and_hint(
-            direction=cl.direction,
+            direction=direction,
             reaction_state=state,
-            is_breaker=cl.is_breaker,
-            ob_score=cl.ob_score,
+            is_breaker=locked_ob.breaker,
+            ob_score=ob_score,
             ema_snap=ema_snap,
             ichi=ichi_snap,
             adx_snap=adx_snap,
             stoch=stoch_snap,
         )
-        ob_id = cl.make_ob_id(symbol, tf_group)
-        radar_key = f"{symbol}:{tf_group}:{cl.direction}"
-        ltf_ob_dict = select_representative_ltf_ob(
-            ltf_df,
-            direction=cl.direction,
-            htf_low=cl.low,
-            htf_high=cl.high,
-            ltf_atr=ltf_atr_v,
-            merge_tol_atr=hit_merge_tol_atr,
-        )
+        if choch.rearmed_after_bos and not choch.confirmed:
+            hint = f"{hint} • BOS di dalam range OB: kunci OB & skor {ob_score}/3 dipertahankan, menunggu CHoCH LTF berikutnya."
+
         items.append(
             ObRadarItem(
-                radar_key=radar_key,
-                ob_id=ob_id,
+                radar_key=f"{symbol}:{tf_group}:{direction}",
+                ob_id=locked_id,
                 symbol=symbol,
                 tf_group=tf_group,
                 htf=htf,
                 ltf=ltf,
-                direction=cl.direction,
-                ob_score=cl.ob_score,
-                sources_hit=sorted(cl.sources),
+                direction=direction,
+                ob_score=ob_score,
+                sources_hit=sorted(sources_hit),
                 reaction_state=state,
-                is_breaker=cl.is_breaker,
-                ob_low=cl.low,
-                ob_high=cl.high,
-                origin_ts_ms=cl.origin_ts_ms,
+                is_breaker=locked_ob.breaker,
+                ob_low=locked_ob.low,
+                ob_high=locked_ob.high,
+                origin_ts_ms=locked_ob.origin_ts_ms,
                 last_price=cur_px,
                 htf_atr=htf_atr_v,
                 ltf_atr=ltf_atr_v,
@@ -743,9 +1333,16 @@ def evaluate_ob_radar_group(
                 stoch_rsi_label=stoch_snap.label,
                 context_hint=hint,
                 updated_at=now_iso,
-                ltf_ob=ltf_ob_dict,
-                htf_merged_obs=hit_payload,
-                context_ob_boxes=context_payload,
+                ltf_ob=primary_ltf_ob,
+                ltf_ob_boxes=ltf_ob_boxes,
+                first_hit_ob_id=locked_id,
+                htf_ob_boxes=non_merged_hit_boxes,
+                htf_merged_obs=non_merged_hit_boxes,
+                context_ob_boxes=non_merged_ctx_boxes,
+                choch_state=choch.choch_state,
+                first_choch=choch.first_choch,
+                archived_chochs=choch.archived_chochs,
+                rearmed_after_bos=choch.rearmed_after_bos,
             )
         )
 

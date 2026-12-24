@@ -127,23 +127,26 @@ function AssetChartContent() {
     return radarState?.contextBoxes ?? [];
   }, [radarState]);
 
-  const ltfBox: ObZoneOverlay | null = useMemo(() => {
-    if (radarState?.ltfBox) return radarState.ltfBox;
+  const ltfBoxes: ObZoneOverlay[] = useMemo(() => {
+    if (radarState?.ltfBoxes && radarState.ltfBoxes.length > 0) return radarState.ltfBoxes;
+    if (radarState?.ltfBox) return [radarState.ltfBox];
     if (radarState && loadedCandles.length >= 15) {
       const fb = detectFallbackLtfOb(loadedCandles, activeRadarRow?.direction ?? "BULLISH");
       if (fb) {
-        return {
-          low: fb.low,
-          high: fb.high,
-          direction: activeRadarRow?.direction ?? "BULLISH",
-          label: `LTF OB (${(activeRadarRow?.ltf ?? "15m").toUpperCase()})`,
-          kind: "ltf",
-          startTsMs: fb.originTsMs,
-          borderStyle: "dashed",
-        };
+        return [
+          {
+            low: fb.low,
+            high: fb.high,
+            direction: activeRadarRow?.direction ?? "BULLISH",
+            label: `LTF OB (${(activeRadarRow?.ltf ?? "15m").toUpperCase()})`,
+            kind: "ltf",
+            startTsMs: fb.originTsMs,
+            borderStyle: "dashed",
+          },
+        ];
       }
     }
-    return null;
+    return [];
   }, [radarState, loadedCandles, activeRadarRow]);
 
   return (
@@ -158,7 +161,8 @@ function AssetChartContent() {
       onSelectGroup={setSelectedGroup}
       htfBoxes={htfBoxes}
       contextBoxes={contextBoxes}
-      ltfBox={ltfBox}
+      ltfBoxes={ltfBoxes}
+      ltfBox={ltfBoxes[0] ?? null}
       chochMarkers={radarState?.chochMarkers ?? []}
       checklist={radarState?.checklist ?? null}
       onCandlesLoaded={handleCandlesLoaded}

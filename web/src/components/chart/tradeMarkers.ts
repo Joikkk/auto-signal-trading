@@ -25,9 +25,11 @@ export interface ChochMarker {
   price: number;
   direction: "BULLISH" | "BEARISH";
   label: string;
+  archived?: boolean;
 }
 
 export interface ObZoneOverlay {
+  obId?: string;
   low: number;
   high: number;
   direction: "BULLISH" | "BEARISH";
@@ -38,6 +40,9 @@ export interface ObZoneOverlay {
   score?: number;
   sources?: string[];
   borderStyle?: "solid" | "dashed";
+  isLockedFirstHit?: boolean;
+  overlapNote?: string;
+  overlapsWith?: string[];
 }
 
 const TONE_COLORS: Record<TradeMarker["tone"], string> = {
@@ -128,12 +133,14 @@ export function ensureTradeMarkerOverlay(): void {
         borderColor?: string;
         badgeColor?: string;
         borderStyle?: "solid" | "dashed";
+        borderSize?: number;
         labelAlign?: "top" | "bottom";
       };
-      const fillColor = data.fillColor ?? "rgba(59, 130, 246, 0.16)";
-      const borderColor = data.borderColor ?? "#3b82f6";
+      const fillColor = data.fillColor ?? "rgba(16, 185, 129, 0.16)";
+      const borderColor = data.borderColor ?? "#10b981";
       const badgeColor = data.badgeColor ?? borderColor;
       const isDashed = data.borderStyle === "dashed";
+      const borderSize = typeof data.borderSize === "number" ? data.borderSize : 1.5;
       const box: OverlayFigure = {
         type: "rect",
         attrs: { x: startX, y: yTop, width, height },
@@ -141,7 +148,7 @@ export function ensureTradeMarkerOverlay(): void {
           style: "stroke_fill",
           color: fillColor,
           borderColor,
-          borderSize: isDashed ? 1.5 : 1.5,
+          borderSize,
           borderStyle: isDashed ? "dashed" : "solid",
           borderDashedValue: isDashed ? [5, 4] : [0, 0],
         },
@@ -233,20 +240,23 @@ export function ensureTradeMarkerOverlay(): void {
     needDefaultPointFigure: true,
     needDefaultXAxisFigure: true,
     needDefaultYAxisFigure: true,
-    createPointFigures: ({ coordinates }): OverlayFigure[] => {
+    createPointFigures: ({ overlay, coordinates }): OverlayFigure[] => {
       if (coordinates.length < 2) return [];
       const x1 = Math.min(coordinates[0].x, coordinates[1].x);
       const y1 = Math.min(coordinates[0].y, coordinates[1].y);
       const width = Math.max(2, Math.abs(coordinates[1].x - coordinates[0].x));
       const height = Math.max(2, Math.abs(coordinates[1].y - coordinates[0].y));
+      const ext = (overlay.extendData ?? {}) as { color?: string; fillColor?: string };
+      const borderColor = ext.color ?? "#22d3ee";
+      const fillColor = ext.fillColor ?? "rgba(34, 211, 238, 0.14)";
       return [
         {
           type: "rect",
           attrs: { x: x1, y: y1, width, height },
           styles: {
             style: "stroke_fill",
-            color: "rgba(56, 189, 248, 0.14)",
-            borderColor: "#38bdf8",
+            color: fillColor,
+            borderColor,
             borderSize: 1.5,
           },
         },

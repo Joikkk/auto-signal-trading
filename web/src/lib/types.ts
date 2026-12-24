@@ -265,8 +265,26 @@ export interface ObRadarRow {
     tf_pair?: string;
     ob_score?: string;
     sources_hit?: string[];
+    hit_sources?: string[];
+    first_hit_ob_id?: string | null;
     reaction_state?: string;
     is_breaker?: boolean;
+    choch_state?: string;
+    first_choch?: {
+      level: number;
+      ts_ms: number;
+      atr_dist?: number;
+      method?: string;
+    } | null;
+    archived_chochs?: Array<{
+      level: number;
+      ts_ms: number;
+      atr_dist?: number;
+      status?: string;
+      bos_level?: number | null;
+      bos_ts_ms?: number | null;
+    }>;
+    rearmed_after_bos?: boolean;
     trend?: string;
     ema_alignment?: string;
     ichimoku_context?: string;
@@ -275,46 +293,33 @@ export interface ObRadarRow {
     minus_di?: number;
     stoch_rsi?: string;
     context_hint?: string;
-    ltf_ob?: {
-      low: number;
-      high: number;
-      direction: "BULLISH" | "BEARISH";
-      origin_ts_ms?: number | null;
-      ob_score?: number;
-      sources_hit?: string[];
-    } | null;
-    htf_merged_obs?: Array<{
-      low: number;
-      high: number;
-      direction: "BULLISH" | "BEARISH";
-      origin_ts_ms?: number | null;
-      ob_score?: number;
-      sources_hit?: string[];
-      subtypes?: string[];
-      is_breaker?: boolean;
-    }>;
-    hit_sources?: string[];
-    hit_merged_boxes?: Array<{
-      low: number;
-      high: number;
-      direction: "BULLISH" | "BEARISH";
-      origin_ts_ms?: number | null;
-      ob_score?: number;
-      sources_hit?: string[];
-      subtypes?: string[];
-      is_breaker?: boolean;
-    }>;
-    context_ob_boxes?: Array<{
-      low: number;
-      high: number;
-      direction: "BULLISH" | "BEARISH";
-      origin_ts_ms?: number | null;
-      ob_score?: number;
-      sources_hit?: string[];
-      subtypes?: string[];
-      is_breaker?: boolean;
-    }>;
+    ltf_ob?: ObRadarBoxPayload | null;
+    ltf_ob_boxes?: ObRadarBoxPayload[];
+    htf_ob_boxes?: ObRadarBoxPayload[];
+    htf_merged_obs?: ObRadarBoxPayload[];
+    hit_merged_boxes?: ObRadarBoxPayload[];
+    context_ob_boxes?: ObRadarBoxPayload[];
   } | null;
   updated_at: string;
+}
+
+export interface ObRadarBoxPayload {
+  ob_id?: string;
+  low: number;
+  high: number;
+  direction: "BULLISH" | "BEARISH";
+  origin_ts_ms?: number | null;
+  ob_score?: number;
+  source?: string;
+  subtype?: string | null;
+  source_tag?: string;
+  sources_hit?: string[];
+  subtypes?: string[];
+  is_breaker?: boolean;
+  is_locked_first_hit?: boolean;
+  overlaps_with?: string[];
+  overlap_tags?: string[];
+  overlap_note?: string;
+  box_scope?: string;
 }
 

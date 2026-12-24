@@ -26,12 +26,16 @@ from engine.strategies.ob_radar import (
     RADAR_TF_GROUPS,
     ObCluster,
     ObRadarItem,
+    annotate_non_merged_ob_boxes,
     build_radar_alert_dedup_key,
     classify_ob_reaction,
     cluster_ob_zones,
     detect_ltf_choch_close_body,
+    evaluate_ltf_choch_state_machine,
     filter_radar_items,
     group_radar_items_by_tf,
+    make_detected_ob_id,
+    select_first_hit_ob_lock,
     should_emit_radar_alert,
     sort_radar_items_for_group,
     split_active_hit_and_context_obs,
@@ -505,6 +509,158 @@ def test_trump_usdt_4h_active_hit_scoring_prevents_mega_box() -> None:
     ctx_ranges = sorted((round(c.low, 2), round(c.high, 2)) for c in context_clusters)
     assert ctx_ranges == [(0.72, 0.75), (0.81, 0.86), (0.99, 1.11)]
     assert all(c.sources == {OB_SOURCE_DETECTOR} for c in context_clusters)
+
+
+def test_zro_usdt_2h_no_htf_mega_merge_and_overlap_labels() -> None:
+    """
+    Regression test for ZRO/USDT 2H (Foto 1, 3, 5):
+    - Upper bearish OBs (~0.655-0.675, ~0.725-0.755, ~0.810-0.825) MUST remain 3 separate
+      proportional boxes (NEVER mega-merged into a giant 0.707-0.816 box).
+    - Overlapping lower bullish OBs (~0.585-0.618 and ~0.600-0.625) MUST remain separate boxes
+      with explicit `overlap_note` annotations and `is_locked_first_hit` on the locked OB.
+    """
+    ob_bull_1 = DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=0.585, high=0.618, origin_ts_ms=1000, origin_idx=10)
+    ob_bull_2 = DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=0.600, high=0.625, origin_ts_ms=1010, origin_idx=12, subtype="internal")
+    ob_bear_1 = DetectedOB(source=OB_SOURCE_DETECTOR, direction="BEARISH", low=0.655, high=0.675, origin_ts_ms=1020, origin_idx=15)
+    ob_bear_2 = DetectedOB(source=OB_SOURCE_LUXALGO, direction="BEARISH", low=0.725, high=0.755, origin_ts_ms=1030, origin_idx=18, subtype="swing")
+    ob_bear_3 = DetectedOB(source=OB_SOURCE_BREAKER, direction="BEARISH", low=0.810, high=0.825, origin_ts_ms=1040, origin_idx=20)
+
+    lock_id = make_detected_ob_id(ob_bull_1, "ZROUSDT", "2H")
+    boxes = annotate_non_merged_ob_boxes(
+        [ob_bull_1, ob_bull_2, ob_bear_1, ob_bear_2, ob_bear_3],
+        symbol="ZROUSDT",
+        tf_group="2H",
+        locked_ob_id=lock_id,
+        prefix="HTF",
+    )
+
+    # All 5 boxes stay separate (no mega-merge!)
+    assert len(boxes) == 5
+    bear_boxes = sorted([b for b in boxes if b["direction"] == "BEARISH"], key=lambda x: x["low"])
+    assert [(b["low"], b["high"]) for b in bear_boxes] == [(0.655, 0.675), (0.725, 0.755), (0.81, 0.825)]
+    assert all(b["overlap_note"] == "" for b in bear_boxes)
+
+    # Overlapping lower bullish boxes keep their exact coordinates + explicit Overlap annotation
+    bull_boxes = sorted([b for b in boxes if b["direction"] == "BULLISH"], key=lambda x: x["low"])
+    assert len(bull_boxes) == 2
+    assert bull_boxes[0]["is_locked_first_hit"] is True
+    assert bull_boxes[1]["is_locked_first_hit"] is False
+    assert "Overlap:" in bull_boxes[0]["overlap_note"]
+    assert "LuxSMC-Int" in bull_boxes[0]["overlap_note"]
+    assert "OB&Brk" in bull_boxes[1]["overlap_note"]
+
+
+def test_zro_usdt_2h_first_hit_ob_lock_persists_until_broken() -> None:
+    """
+    First-Hit OB Lock must stay locked to OB #1 (~0.585-0.618) across retests and newer OBs
+    until HTF body close invalidates OB #1 (BROKEN).
+    """
+    htf_df = _make_df([0.65 - i * 0.0005 for i in range(40)], spread=0.005, step_ms=7_200_000)
+    htf_df.loc[htf_df.index[-1], "open"] = 0.620
+    htf_df.loc[htf_df.index[-1], "close"] = 0.628
+
+    # LTF touches OB #1 first (idx 5 at 0.605), bounces, then touches newer OB #2 (idx 15 at 0.622)
+    ltf_df = _make_df(
+        [0.640, 0.635, 0.630, 0.625, 0.615, 0.605, 0.618, 0.635, 0.645, 0.640,
+         0.635, 0.630, 0.628, 0.625, 0.623, 0.622, 0.626, 0.632],
+        spread=0.003,
+        step_ms=900_000,
+    )
+    ob_first = DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=0.585, high=0.618, origin_ts_ms=1000, origin_idx=10)
+    ob_newer = DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=0.620, high=0.630, origin_ts_ms=2000, origin_idx=25)
+
+    first_id = make_detected_ob_id(ob_first, "ZROUSDT", "2H")
+    chosen, chosen_id, _, sources, _ = select_first_hit_ob_lock(
+        [ob_first, ob_newer],
+        symbol="ZROUSDT",
+        tf_group="2H",
+        direction="BULLISH",
+        htf_df=htf_df,
+        ltf_df=ltf_df,
+        last_price=0.632,
+        htf_atr=0.02,
+        ltf_atr=0.008,
+        locked_ob_id=first_id,
+    )
+    assert chosen is not None
+    assert chosen_id == first_id
+    assert chosen.low == pytest.approx(0.585)
+    assert OB_SOURCE_BREAKER in sources
+
+    # Now HTF body closes below 0.585 -> OB #1 is BROKEN and lock must release
+    htf_broken = htf_df.copy()
+    htf_broken.loc[htf_broken.index[-1], "open"] = 0.590
+    htf_broken.loc[htf_broken.index[-1], "close"] = 0.575
+    chosen_after, chosen_id_after, _, _, _ = select_first_hit_ob_lock(
+        [ob_first],
+        symbol="ZROUSDT",
+        tf_group="2H",
+        direction="BULLISH",
+        htf_df=htf_broken,
+        ltf_df=ltf_df,
+        last_price=0.575,
+        htf_atr=0.02,
+        ltf_atr=0.008,
+        locked_ob_id=first_id,
+    )
+    assert chosen_after is None
+    assert chosen_id_after is None
+
+
+def test_zro_usdt_2h_choch_retention_and_bos_in_range_rearm() -> None:
+    """
+    Regression test for ZRO/USDT 2H <-> 15m CHoCH retention (Foto 1 & Foto 4):
+    1) Price hits locked Bullish OB [0.585, 0.625] -> prints First CHoCH on 15m.
+    2) Price pulls back and prints opposing bearish BOS WHILE staying inside [0.585, 0.625].
+       -> Old CHoCH is archived (`RESET_BY_BOS_IN_RANGE`), OB lock stays intact, search re-arms.
+    3) Price then prints a new valid 15m close-body CHoCH -> confirmed (`CONFIRMED_REARMED`).
+    """
+    closes = [
+        # Downtrend into OB [0.585, 0.625] with genuine 3L/3R pivot-3 swing high at idx 5 (0.634)
+        0.650, 0.640, 0.624, 0.625, 0.626, 0.634, 0.624, 0.618, 0.610,  # idx 8 touches OB [0.585, 0.625]
+        # Bounce & First CHoCH above 0.636 (pivot-3 high + spread) -> idx 12 closes 0.646
+        0.618, 0.626, 0.632, 0.646, 0.648, 0.638, 0.628,
+        # Pullback creating genuine 3L/3R pivot-3 swing low at idx 16 (0.614), bounce, then BOS below 0.612 INSIDE OB [0.585, 0.625]
+        0.614, 0.618, 0.622, 0.624, 0.617, 0.605,  # idx 21: close 0.605 < 0.612 (opposing BOS inside OB!)
+        # Re-armed search: genuine 3L/3R pivot-3 swing high at idx 25 (0.622), pullback, then 2nd CHoCH breakout at idx 30 (0.636)
+        0.610, 0.614, 0.617, 0.622, 0.616, 0.613, 0.611, 0.619, 0.636,
+    ]
+    ltf_df = _make_df(closes, spread=0.002, step_ms=900_000)
+
+    # Check right after BOS in range (slice up to idx 22): old CHoCH archived, search re-armed!
+    mid_res = evaluate_ltf_choch_state_machine(
+        ltf_df.iloc[:23].reset_index(drop=True),
+        direction="BULLISH",
+        touch_idx=8,
+        ob_low=0.585,
+        ob_high=0.625,
+        ltf_atr=0.008,
+        choch_min_atr=0.20,
+    )
+    assert mid_res.first_choch is not None
+    assert mid_res.rearmed_after_bos is True
+    assert mid_res.bos_in_range_count >= 1
+    assert len(mid_res.archived_chochs) >= 1
+    assert mid_res.archived_chochs[0]["status"] == "RESET_BY_BOS_IN_RANGE"
+    assert mid_res.choch_state == "REARMED_AFTER_BOS"
+    assert mid_res.confirmed is False
+
+    # Check full series after 2nd CHoCH: confirmed as CONFIRMED_REARMED while retaining first_choch & archive!
+    full_res = evaluate_ltf_choch_state_machine(
+        ltf_df,
+        direction="BULLISH",
+        touch_idx=8,
+        ob_low=0.585,
+        ob_high=0.625,
+        ltf_atr=0.008,
+        choch_min_atr=0.20,
+    )
+    assert full_res.confirmed is True
+    assert full_res.choch_state == "CONFIRMED_REARMED"
+    assert full_res.first_choch is not None
+    assert len(full_res.archived_chochs) >= 1
+    assert full_res.choch_ts_ms is not None and full_res.choch_ts_ms > full_res.first_choch["ts_ms"]
+
 
 
 

@@ -360,6 +360,11 @@ async def run_ob_radar_cycle(
             ldf = tf_dfs.get(ltf)
             if hdf is None or ldf is None or hdf.empty or ldf.empty:
                 continue
+            locked_ids: dict[str, str] = {}
+            for d in ("BULLISH", "BEARISH"):
+                lk = cache.get_state(f"ob_radar_lock:{asset.symbol}:{g}:{d}")
+                if isinstance(lk, str) and lk:
+                    locked_ids[d] = lk
             try:
                 out.extend(
                     evaluate_ob_radar_group(
@@ -369,6 +374,7 @@ async def run_ob_radar_cycle(
                         ltf_df=ldf,
                         last_price=cur_px,
                         cfg=radar_cfg,
+                        locked_ob_ids_by_dir=locked_ids,
                     )
                 )
             except Exception as exc:
@@ -387,10 +393,17 @@ async def run_ob_radar_cycle(
     repo.prune_stale_ob_radar_items(active_keys)
 
     # Transition-based Telegram alerts with per-(symbol, tf_group, ob_id, stage) cooldown/dedup
+    # + First-Hit OB Lock state persistence (cleared only when BROKEN)
     now_ts = datetime.now(timezone.utc).timestamp()
     cd_min = int(radar_cfg.get("telegram_cooldown_minutes", 240))
     alerts_sent = 0
     for it in all_items:
+        lock_key = f"ob_radar_lock:{it.symbol}:{it.tf_group}:{it.direction}"
+        if it.reaction_state == "BROKEN":
+            cache.set_state(lock_key, "")
+        elif it.first_hit_ob_id or it.ob_id:
+            cache.set_state(lock_key, it.first_hit_ob_id or it.ob_id)
+
         state_key = f"ob_radar_state:{it.radar_key}"
         prev_state = cache.get_state(state_key)
         dedup_key = build_radar_alert_dedup_key(it.symbol, it.tf_group, it.ob_id, it.reaction_state)

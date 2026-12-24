@@ -61,10 +61,21 @@ const LEFT_DRAW_TOOLS: DrawToolDef[] = [
   { id: "simpleAnnotation", label: "Text Annotation", short: "Text" },
 ];
 
+export const DRAWING_COLOR_PALETTE = [
+  { name: "Cyan", hex: "#22d3ee" },
+  { name: "Hijau", hex: "#10b981" },
+  { name: "Merah", hex: "#ef4444" },
+  { name: "Kuning", hex: "#f59e0b" },
+  { name: "Biru", hex: "#3b82f6" },
+  { name: "Ungu", hex: "#a855f7" },
+  { name: "Putih", hex: "#f8fafc" },
+] as const;
+
 export interface UserDrawingLayer {
   id: string;
   tool: string;
   label: string;
+  color: string;
   visible: boolean;
   createdAt: number;
 }
@@ -81,10 +92,12 @@ interface IndicatorSettingsState {
   ema50: EmaLineSetting;
   ema200: EmaLineSetting;
   htfObEnabled: boolean;
-  htfObColor: string;
+  bullishObColor: string;
+  bearishObColor: string;
   contextObEnabled: boolean;
   ltfObEnabled: boolean;
-  ltfObColor: string;
+  ltfBullishColor: string;
+  ltfBearishColor: string;
   chochEnabled: boolean;
   stochRsiEnabled: boolean;
   stochParams: [number, number, number, number];
@@ -97,10 +110,12 @@ const DEFAULT_SETTINGS: IndicatorSettingsState = {
   ema50: { enabled: true, period: 50, color: "#22d3ee" },
   ema200: { enabled: true, period: 200, color: "#a855f7" },
   htfObEnabled: true,
-  htfObColor: "#3b82f6",
+  bullishObColor: "#10b981", // Hijau (Bullish OB)
+  bearishObColor: "#ef4444", // Merah (Bearish OB)
   contextObEnabled: false,
   ltfObEnabled: true,
-  ltfObColor: "#f59e0b",
+  ltfBullishColor: "#34d399", // Hijau terang dashed (LTF Bullish OB)
+  ltfBearishColor: "#fb7185", // Merah terang dashed (LTF Bearish OB)
   chochEnabled: true,
   stochRsiEnabled: false,
   stochParams: [14, 14, 3, 3],
@@ -162,6 +177,7 @@ export function VelaChartWorkspace({
   onSelectGroup,
   htfBoxes,
   contextBoxes,
+  ltfBoxes = [],
   ltfBox,
   chochMarkers,
   checklist,
@@ -177,6 +193,7 @@ export function VelaChartWorkspace({
   onSelectGroup: (g: ObRadarTfGroup) => void;
   htfBoxes: ObZoneOverlay[];
   contextBoxes: ObZoneOverlay[];
+  ltfBoxes?: ObZoneOverlay[];
   ltfBox: ObZoneOverlay | null;
   chochMarkers: ChochMarker[];
   checklist: RadarChecklistState | null;
@@ -208,10 +225,16 @@ export function VelaChartWorkspace({
 
   // Ephemeral in-memory user drawing layers (session-only, zero DB/storage writes)
   const [activeTool, setActiveTool] = useState<string | null>(null);
+  const [drawColor, setDrawColor] = useState<string>(DRAWING_COLOR_PALETTE[0].hex);
   const [drawings, setDrawings] = useState<UserDrawingLayer[]>([]);
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
   const [redoStack, setRedoStack] = useState<UserDrawingLayer[]>([]);
   const drawSeqRef = useRef(0);
+
+  const effectiveLtfBoxes = useMemo<ObZoneOverlay[]>(() => {
+    if (ltfBoxes.length > 0) return ltfBoxes;
+    return ltfBox ? [ltfBox] : [];
+  }, [ltfBoxes, ltfBox]);
 
   // Sync TF when user switches radar group (2H -> 2h, H4 -> 4h, D1 -> 1d)
   const handleGroupClick = (g: ObRadarTfGroup) => {
@@ -431,7 +454,14 @@ export function VelaChartWorkspace({
       return loadedRows[lo].timestamp;
     };
 
-    const drawZone = (z: ObZoneOverlay, fillColor: string, borderColor: string, borderStyle: "solid" | "dashed", labelAlign: "top" | "bottom") => {
+    const drawZone = (
+      z: ObZoneOverlay,
+      fillColor: string,
+      borderColor: string,
+      borderStyle: "solid" | "dashed",
+      labelAlign: "top" | "bottom",
+      borderSize = 1.5
+    ) => {
       chart.createOverlay({
         name: OB_ZONE_BOX_OVERLAY,
         groupId: "ob_zone_boxes",
@@ -446,42 +476,52 @@ export function VelaChartWorkspace({
           borderColor,
           badgeColor: borderColor,
           borderStyle,
+          borderSize,
           labelAlign,
         },
       });
     };
 
-    // Context / Non-Hit OBs first (muted background layer)
+    // Context / Non-Hit OBs first (muted semantic green/red background layer, non-merged)
     if (settings.contextObEnabled) {
       for (const z of contextBoxes) {
-        drawZone(z, "rgba(148, 163, 184, 0.08)", "#64748b", "dashed", "top");
+        const baseColor = z.direction === "BULLISH" ? settings.bullishObColor : settings.bearishObColor;
+        drawZone(z, hexToRgba(baseColor, 0.08), hexToRgba(baseColor, 0.65), "dashed", "top", 1.2);
       }
     }
 
-    // Active-Hit Merged HTF OB boxes (single consistent HTF color)
+    // Active / First-Hit Locked HTF OB boxes (semantic Bullish=Hijau, Bearish=Merah, non-merged)
     if (settings.htfObEnabled) {
       for (const z of htfBoxes) {
-        drawZone(z, hexToRgba(settings.htfObColor, 0.16), settings.htfObColor, "solid", "top");
+        const baseColor = z.direction === "BULLISH" ? settings.bullishObColor : settings.bearishObColor;
+        const alpha = z.isLockedFirstHit ? 0.2 : 0.13;
+        const bSize = z.isLockedFirstHit ? 2.2 : 1.4;
+        drawZone(z, hexToRgba(baseColor, alpha), baseColor, "solid", "top", bSize);
       }
     }
 
-    // Distinct LTF OB box (dashed separate hue)
-    if (settings.ltfObEnabled && ltfBox) {
-      drawZone(ltfBox, hexToRgba(settings.ltfObColor, 0.18), settings.ltfObColor, "dashed", "bottom");
+    // Distinct non-merged LTF OB boxes formed during CHoCH (dashed semantic accent)
+    if (settings.ltfObEnabled && effectiveLtfBoxes.length > 0) {
+      for (const z of effectiveLtfBoxes) {
+        const ltfColor = z.direction === "BULLISH" ? settings.ltfBullishColor : settings.ltfBearishColor;
+        drawZone(z, hexToRgba(ltfColor, 0.16), ltfColor, "dashed", "bottom", 1.5);
+      }
     }
   }, [
     htfBoxes,
     contextBoxes,
-    ltfBox,
+    effectiveLtfBoxes,
     loadedRows,
     settings.htfObEnabled,
-    settings.htfObColor,
+    settings.bullishObColor,
+    settings.bearishObColor,
     settings.contextObEnabled,
     settings.ltfObEnabled,
-    settings.ltfObColor,
+    settings.ltfBullishColor,
+    settings.ltfBearishColor,
   ]);
 
-  // 5. Sync CHoCH Close-Body Markers
+  // 5. Sync CHoCH Close-Body Markers (Active + Archived First CHoCH after BOS-in-range)
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
@@ -493,6 +533,11 @@ export function VelaChartWorkspace({
       if (idx < 0) continue;
       const row = loadedRows[idx];
       const isBull = cm.direction === "BULLISH";
+      const markerColor = cm.archived
+        ? "#94a3b8"
+        : isBull
+        ? "#22d3ee"
+        : "#fb7185";
       chart.createOverlay({
         name: CHOCH_MARKER_OVERLAY,
         groupId: "choch_markers",
@@ -500,19 +545,99 @@ export function VelaChartWorkspace({
         points: [{ timestamp: row.timestamp, value: isBull ? row.high : row.low }],
         extendData: {
           text: `${cm.label} ${fmtPrice(cm.price)}`,
-          color: isBull ? "#22d3ee" : "#fb7185",
+          color: markerColor,
           above: isBull,
         },
       });
     }
   }, [chochMarkers, loadedRows, settings.chochEnabled]);
 
-  // 6. Ephemeral Per-Layer User Drawing Actions (In-Memory Only)
-  const startDrawing = (tool: DrawToolDef) => {
+  // 5b. Smooth Chart Scroll & Zoom Animation (Vela / TradingView-style rAF easing)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    let pendingPanX = 0;
+    let pendingZoom = 0;
+    let zoomAnchorX = 0;
+    let zoomAnchorY = 0;
+    let rafId: number | null = null;
+
+    const step = () => {
+      const chart = chartRef.current;
+      if (!chart) {
+        pendingPanX = 0;
+        pendingZoom = 0;
+        rafId = null;
+        return;
+      }
+
+      let active = false;
+      if (Math.abs(pendingPanX) > 0.35) {
+        const dx = pendingPanX * 0.24;
+        pendingPanX -= dx;
+        chart.scrollByDistance(dx, 0);
+        active = true;
+      } else {
+        pendingPanX = 0;
+      }
+
+      if (Math.abs(pendingZoom) > 0.002) {
+        const dz = pendingZoom * 0.24;
+        pendingZoom -= dz;
+        chart.zoomAtCoordinate(dz, { x: zoomAnchorX, y: zoomAnchorY }, 0);
+        active = true;
+      } else {
+        pendingZoom = 0;
+      }
+
+      if (active) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        rafId = null;
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const chart = chartRef.current;
+      if (!chart) return;
+      // Only intercept wheel on the chart canvas; never interfere with mouse drag or drawing clicks
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rect = el.getBoundingClientRect();
+      zoomAnchorX = e.clientX - rect.left;
+      zoomAnchorY = e.clientY - rect.top;
+
+      // Trackpad horizontal swipe OR Shift+Wheel -> smooth horizontal pan
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey) {
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        pendingPanX += -delta * 0.85;
+      } else {
+        // Vertical wheel -> smooth zoom anchored at cursor
+        const zoomStep = e.deltaY < 0 ? 0.14 : -0.14;
+        pendingZoom = Math.max(-0.6, Math.min(0.6, pendingZoom + zoomStep));
+      }
+
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(step);
+      }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    return () => {
+      el.removeEventListener("wheel", onWheel, { capture: true });
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  // 6. Ephemeral Per-Layer User Drawing Actions (In-Memory Only, 7-Color Palette)
+  const startDrawing = (tool: DrawToolDef, colorOverride?: string) => {
     const chart = chartRef.current;
     if (!chart) return;
     drawSeqRef.current += 1;
     const id = `usr_draw_${drawSeqRef.current}`;
+    const chosenColor = colorOverride ?? drawColor;
     setActiveTool(tool.id);
     setRedoStack([]);
 
@@ -520,6 +645,17 @@ export function VelaChartWorkspace({
       id,
       name: tool.id,
       groupId: "user_draw",
+      extendData: {
+        color: chosenColor,
+        fillColor: hexToRgba(chosenColor, 0.14),
+      },
+      styles: {
+        line: { color: chosenColor, size: 1.6 },
+        polygon: { color: hexToRgba(chosenColor, 0.14), borderColor: chosenColor, borderSize: 1.5 },
+        rect: { color: hexToRgba(chosenColor, 0.14), borderColor: chosenColor, borderSize: 1.5 },
+        text: { color: chosenColor },
+        point: { color: chosenColor, borderColor: chosenColor, activeColor: chosenColor, activeBorderColor: chosenColor },
+      },
       onDrawEnd: () => {
         setActiveTool(null);
         return false;
@@ -534,6 +670,7 @@ export function VelaChartWorkspace({
       id,
       tool: tool.id,
       label: `${tool.label} #${drawSeqRef.current}`,
+      color: chosenColor,
       visible: true,
       createdAt: Date.now(),
     };
@@ -924,6 +1061,36 @@ export function VelaChartWorkspace({
 
           <div className="my-0.5 h-px w-6 bg-slate-800" />
 
+          {/* 7-Color Ephemeral Drawing Palette */}
+          <div
+            className="flex flex-col items-center gap-1 py-0.5"
+            role="radiogroup"
+            aria-label="Warna Gambar (7 Pilihan)"
+          >
+            {DRAWING_COLOR_PALETTE.map((swatch) => {
+              const active = drawColor === swatch.hex;
+              return (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  onClick={() => setDrawColor(swatch.hex)}
+                  title={`Warna Gambar: ${swatch.name}`}
+                  aria-label={`Warna ${swatch.name}`}
+                  aria-checked={active}
+                  role="radio"
+                  className={`h-4 w-4 rounded-full border transition ${
+                    active
+                      ? "scale-110 border-white ring-2 ring-white/40"
+                      : "border-slate-700 opacity-80 hover:scale-105 hover:opacity-100"
+                  }`}
+                  style={{ backgroundColor: swatch.hex }}
+                />
+              );
+            })}
+          </div>
+
+          <div className="my-0.5 h-px w-6 bg-slate-800" />
+
           <button
             type="button"
             onClick={undoLastDrawing}
@@ -1144,7 +1311,7 @@ export function VelaChartWorkspace({
                         gear: null,
                       },
                       {
-                        label: `LTF Order Block (${ltfBox ? 1 : 0})`,
+                        label: `LTF Order Blocks (${effectiveLtfBoxes.length})`,
                         on: settings.ltfObEnabled,
                         toggle: () => setSettings((s) => ({ ...s, ltfObEnabled: !s.ltfObEnabled })),
                         gear: () => setSettingsModal("ltfOb"),
@@ -1222,8 +1389,14 @@ export function VelaChartWorkspace({
                               : "border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700"
                           }`}
                         >
-                          <span className={d.visible ? "truncate" : "truncate text-slate-500 line-through"}>
-                            {d.label}
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full border border-slate-700"
+                              style={{ backgroundColor: d.color }}
+                            />
+                            <span className={d.visible ? "truncate" : "truncate text-slate-500 line-through"}>
+                              {d.label}
+                            </span>
                           </span>
                           <div className="flex shrink-0 items-center gap-1">
                             <button
@@ -1275,9 +1448,9 @@ export function VelaChartWorkspace({
                 {settingsModal === "ema"
                   ? "Pengaturan EMA 21 / 50 / 200"
                   : settingsModal === "htfOb"
-                  ? "Pengaturan HTF Order Block"
+                  ? "Pengaturan HTF Order Block (Semantik)"
                   : settingsModal === "ltfOb"
-                  ? "Pengaturan LTF Order Block"
+                  ? "Pengaturan LTF Order Block (Dashed)"
                   : "Pengaturan Stoch RSI"}
               </h3>
               <button
@@ -1335,26 +1508,48 @@ export function VelaChartWorkspace({
             )}
 
             {settingsModal === "htfOb" && (
-              <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
-                <span>Warna Utama Kotak HTF OB</span>
-                <input
-                  type="color"
-                  value={settings.htfObColor}
-                  onChange={(e) => setSettings((s) => ({ ...s, htfObColor: e.target.value }))}
-                  className="h-7 w-10 cursor-pointer rounded border border-slate-700 bg-transparent"
-                />
+              <div className="space-y-2">
+                <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
+                  <span className="text-emerald-300">Bullish OB (Hijau)</span>
+                  <input
+                    type="color"
+                    value={settings.bullishObColor}
+                    onChange={(e) => setSettings((s) => ({ ...s, bullishObColor: e.target.value }))}
+                    className="h-7 w-10 cursor-pointer rounded border border-slate-700 bg-transparent"
+                  />
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
+                  <span className="text-rose-300">Bearish OB (Merah)</span>
+                  <input
+                    type="color"
+                    value={settings.bearishObColor}
+                    onChange={(e) => setSettings((s) => ({ ...s, bearishObColor: e.target.value }))}
+                    className="h-7 w-10 cursor-pointer rounded border border-slate-700 bg-transparent"
+                  />
+                </div>
               </div>
             )}
 
             {settingsModal === "ltfOb" && (
-              <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
-                <span>Warna Kotak LTF OB (Dashed)</span>
-                <input
-                  type="color"
-                  value={settings.ltfObColor}
-                  onChange={(e) => setSettings((s) => ({ ...s, ltfObColor: e.target.value }))}
-                  className="h-7 w-10 cursor-pointer rounded border border-slate-700 bg-transparent"
-                />
+              <div className="space-y-2">
+                <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
+                  <span className="text-emerald-300">LTF Bullish OB (Dashed)</span>
+                  <input
+                    type="color"
+                    value={settings.ltfBullishColor}
+                    onChange={(e) => setSettings((s) => ({ ...s, ltfBullishColor: e.target.value }))}
+                    className="h-7 w-10 cursor-pointer rounded border border-slate-700 bg-transparent"
+                  />
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-slate-900/70 p-2.5">
+                  <span className="text-rose-300">LTF Bearish OB (Dashed)</span>
+                  <input
+                    type="color"
+                    value={settings.ltfBearishColor}
+                    onChange={(e) => setSettings((s) => ({ ...s, ltfBearishColor: e.target.value }))}
+                    className="h-7 w-10 cursor-pointer rounded border border-slate-700 bg-transparent"
+                  />
+                </div>
               </div>
             )}
 
