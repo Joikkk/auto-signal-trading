@@ -869,5 +869,42 @@ class SupabaseRepo:
             logger.debug("smc_watchlist delete skipped (%r)", exc)
             return 0
 
+    def upsert_ob_radar_items(self, rows: list[dict[str, Any]]) -> int:
+        """Upserts deterministic OB Radar items into public.ob_radar_items."""
+        if not self.client or not rows:
+            return 0
+        try:
+            # Batch in chunks of 200 to stay well within PostgREST payload limits
+            total = 0
+            for i in range(0, len(rows), 200):
+                chunk = rows[i : i + 200]
+                self.client.table("ob_radar_items").upsert(chunk, on_conflict="radar_key").execute()
+                total += len(chunk)
+            return total
+        except Exception as exc:
+            logger.warning(
+                "ob_radar_items upsert skipped (%r) — run supabase/migrations/20261224000001_ob_radar.sql",
+                exc,
+            )
+            return 0
+
+    def prune_stale_ob_radar_items(self, active_keys: set[str]) -> int:
+        """Removes radar rows that are no longer active in the latest full scan."""
+        if not self.client:
+            return 0
+        try:
+            resp = self.client.table("ob_radar_items").select("radar_key").limit(2000).execute()
+            existing = [str(r["radar_key"]) for r in (resp.data or []) if r.get("radar_key")]
+            stale = [k for k in existing if k not in active_keys]
+            if not stale:
+                return 0
+            for i in range(0, len(stale), 200):
+                self.client.table("ob_radar_items").delete().in_("radar_key", stale[i : i + 200]).execute()
+            return len(stale)
+        except Exception as exc:
+            logger.debug("ob_radar_items prune skipped (%r)", exc)
+            return 0
+
+
 
 

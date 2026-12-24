@@ -1,0 +1,287 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from engine.indicators.ob_radar_indicators import (
+    OB_SOURCE_BREAKER,
+    OB_SOURCE_DETECTOR,
+    OB_SOURCE_LUXALGO,
+    DetectedOB,
+    compute_adx_di,
+    compute_ema_stack,
+    compute_ichimoku,
+    compute_stoch_rsi,
+    detect_ob_breaker_blocks,
+    detect_ob_smc_luxalgo,
+    detect_ob_volume_detector,
+)
+from engine.notifications.telegram_bot import format_ob_radar_telegram_message
+from engine.runners.main import _publish_drafts
+from engine.strategies.ob_radar import (
+    RADAR_TF_GROUPS,
+    ObCluster,
+    ObRadarItem,
+    build_radar_alert_dedup_key,
+    classify_ob_reaction,
+    cluster_ob_zones,
+    detect_ltf_choch_close_body,
+    group_radar_items_by_tf,
+    should_emit_radar_alert,
+    sort_radar_items_for_group,
+)
+
+
+def _make_df(closes: list[float], *, spread: float = 0.5, step_ms: int = 900_000, vols: list[float] | None = None) -> pd.DataFrame:
+    n = len(closes)
+    opens = [closes[0]] + closes[:-1]
+    highs = [max(o, c) + spread for o, c in zip(opens, closes)]
+    lows = [min(o, c) - spread for o, c in zip(opens, closes)]
+    ts = [1_700_000_000_000 + i * step_ms for i in range(n)]
+    v = vols if vols is not None else [1000.0] * n
+    return pd.DataFrame(
+        {"ts_ms": ts, "open": opens, "high": highs, "low": lows, "close": closes, "volume": v}
+    )
+
+
+def test_timeframe_groups_strictly_2h_h4_d1_without_h1_m5() -> None:
+    assert set(RADAR_TF_GROUPS.keys()) == {"2H", "H4", "D1"}
+    assert RADAR_TF_GROUPS["2H"] == ("2h", "15m")
+    assert RADAR_TF_GROUPS["H4"] == ("4h", "15m")
+    assert RADAR_TF_GROUPS["D1"] == ("1d", "1h")
+
+
+def test_ob_scoring_caps_one_point_per_indicator_max_3_of_3() -> None:
+    detected = [
+        DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=100.0, high=102.0, origin_ts_ms=1000, origin_idx=10, subtype="internal"),
+        DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=100.2, high=101.8, origin_ts_ms=1001, origin_idx=11, subtype="swing"),
+        DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=100.5, high=102.3, origin_ts_ms=1002, origin_idx=12),
+        DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=99.8, high=101.5, origin_ts_ms=1003, origin_idx=13),
+    ]
+    clusters = cluster_ob_zones(detected, htf_atr=2.0, merge_tol_atr=0.5)
+    assert len(clusters) == 1
+    assert clusters[0].ob_score == 3
+    assert clusters[0].sources == {OB_SOURCE_BREAKER, OB_SOURCE_DETECTOR, OB_SOURCE_LUXALGO}
+
+    # Two SMC_LUXALGO OBs alone must score only 1/3 (never 2/3)
+    lux_only = cluster_ob_zones(detected[:2], htf_atr=2.0, merge_tol_atr=0.5)
+    assert len(lux_only) == 1
+    assert lux_only[0].ob_score == 1
+
+
+def test_two_stage_bounce_in_range_bounce_choch_and_broken() -> None:
+    # Build an HTF dataframe where latest bar is healthy above bullish OB [100, 102]
+    htf_df = _make_df([105.0 + i * 0.1 for i in range(40)], spread=0.4, step_ms=14_400_000)
+    cl = ObCluster(
+        direction="BULLISH",
+        low=100.0,
+        high=102.0,
+        origin_ts_ms=1_700_000_000_000,
+        sources={OB_SOURCE_BREAKER, OB_SOURCE_LUXALGO},
+    )
+
+    # 1) IN_RANGE: price inside [100, 102]
+    ltf_in = _make_df([104.0] * 15 + [101.2], spread=0.3)
+    st_in, _, _ = classify_ob_reaction(cl, htf_df=htf_df, ltf_df=ltf_in, last_price=101.2, htf_atr=1.5, ltf_atr=0.8)
+    assert st_in == "IN_RANGE"
+
+    # 2) Wick-only bounce (close body stays inside OB) must NOT become BOUNCE
+    ltf_wick = _make_df([104.0] * 14 + [101.0, 101.8], spread=0.3)
+    ltf_wick.loc[ltf_wick.index[-1], "high"] = 104.5  # long upper wick, close still 101.8 inside OB
+    st_wick, _, _ = classify_ob_reaction(cl, htf_df=htf_df, ltf_df=ltf_wick, last_price=101.8, htf_atr=1.5, ltf_atr=0.8)
+    assert st_wick == "IN_RANGE"
+
+    # 3) BOUNCE (Stage 1): touched OB, close body exits >= 0.25 ATR above 102, NO CHoCH yet
+    ltf_bounce = _make_df([106.0] * 12 + [103.5, 101.2, 102.8], spread=0.3)
+    st_b, b_dist, ch_b = classify_ob_reaction(
+        cl, htf_df=htf_df, ltf_df=ltf_bounce, last_price=102.8, htf_atr=1.5, ltf_atr=0.8, bounce_min_atr=0.25
+    )
+    assert st_b == "BOUNCE"
+    assert b_dist is not None and b_dist >= 0.25
+    assert ch_b.confirmed is False
+
+    # 4) BOUNCE_WITH_CHOCH (Stage 2): downtrend into OB -> genuine 3L/3R swing high pivot (104.8) -> close body breaks pivot + ATR
+    ltf_closes = [
+        112.0, 110.0, 108.0, 106.5, 105.5, 104.2, 103.8, 103.4,
+        103.0, 103.3, 104.8, 103.2, 102.4, 101.2,  # genuine pivot-3 high at idx 10 (104.8), touch OB at idx 13 (101.2)
+        102.5, 103.6, 104.2, 106.5,                 # strong close body breakout above 104.8 + ATR
+    ]
+    ltf_choch = _make_df(ltf_closes, spread=0.25)
+    st_c, _, ch_c = classify_ob_reaction(
+        cl,
+        htf_df=htf_df,
+        ltf_df=ltf_choch,
+        last_price=106.5,
+        htf_atr=1.5,
+        ltf_atr=0.8,
+        bounce_min_atr=0.25,
+        choch_min_atr=0.20,
+    )
+    assert st_c == "BOUNCE_WITH_CHOCH"
+    assert ch_c.confirmed is True
+    assert ch_c.choch_level is not None
+    assert ch_c.choch_atr_dist is not None and ch_c.choch_atr_dist >= 0.20
+
+    # 5) BROKEN: HTF body close breaks below OB low (or breaker flag set)
+    htf_broken = htf_df.copy()
+    htf_broken.loc[htf_broken.index[-1], "open"] = 100.5
+    htf_broken.loc[htf_broken.index[-1], "close"] = 99.0
+    st_brk, _, _ = classify_ob_reaction(cl, htf_df=htf_broken, ltf_df=ltf_bounce, last_price=99.0, htf_atr=1.5, ltf_atr=0.8)
+    assert st_brk == "BROKEN"
+
+    # Breaker flag from OB Source #1 forces BROKEN even if price retests
+    cl_breaker = ObCluster(
+        direction="BULLISH", low=100.0, high=102.0, origin_ts_ms=1_700_000_000_000,
+        sources={OB_SOURCE_BREAKER}, is_breaker=True,
+    )
+    st_brkr, _, _ = classify_ob_reaction(cl_breaker, htf_df=htf_df, ltf_df=ltf_in, last_price=101.2, htf_atr=1.5, ltf_atr=0.8)
+    assert st_brkr == "BROKEN"
+
+
+def test_choch_atr_filter_rejects_micro_breakout() -> None:
+    ltf_closes = [
+        112.0, 111.0, 110.0, 109.0, 108.0, 107.0, 106.0, 105.0,
+        104.0, 103.5, 104.8, 103.2, 102.4, 101.2,
+        102.5, 103.6, 104.5, 105.08,  # barely above 105.05 high, < 0.20 * ATR(2.0) = 0.40
+    ]
+    df = _make_df(ltf_closes, spread=0.25)
+    res = detect_ltf_choch_close_body(df, direction="BULLISH", touch_idx=13, ltf_atr=2.0, choch_min_atr=0.20)
+    assert res.confirmed is False
+
+
+def test_per_timeframe_grouping_and_pinning_order() -> None:
+    def _mk(sym: str, group: str, state: str, score: int) -> ObRadarItem:
+        htf, ltf = RADAR_TF_GROUPS[group]
+        return ObRadarItem(
+            radar_key=f"{sym}:{group}:BULLISH",
+            ob_id=f"ob-{sym}-{group}",
+            symbol=sym,
+            tf_group=group,
+            htf=htf,
+            ltf=ltf,
+            direction="BULLISH",
+            ob_score=score,
+            sources_hit=[OB_SOURCE_BREAKER][:score],
+            reaction_state=state,
+            is_breaker=(state == "BROKEN"),
+            ob_low=100.0,
+            ob_high=102.0,
+            origin_ts_ms=1_700_000_000_000,
+            last_price=101.0,
+            htf_atr=1.0,
+            ltf_atr=0.5,
+            bounce_atr_dist=0.5,
+            choch_level=103.0 if state == "BOUNCE_WITH_CHOCH" else None,
+            choch_ts_ms=1_700_000_900_000 if state == "BOUNCE_WITH_CHOCH" else None,
+            choch_atr_dist=0.4 if state == "BOUNCE_WITH_CHOCH" else None,
+            trend_label="UP",
+            ema_21=102.0,
+            ema_50=101.0,
+            ema_200=99.0,
+            ema_alignment="BULL_FULL",
+            adx=28.0,
+            plus_di=30.0,
+            minus_di=12.0,
+            adx_regime="STRONG_TREND",
+            ichimoku={"context": "Harga di atas Kumo hijau"},
+            stoch_rsi_k=18.0,
+            stoch_rsi_d=22.0,
+            stoch_rsi_label="OVERSOLD",
+            context_hint="Pantulan OB searah tren UP",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    items = [
+        _mk("AAA", "H4", "IN_RANGE", 1),
+        _mk("BBB", "H4", "BOUNCE", 1),
+        _mk("CCC", "H4", "BOUNCE_WITH_CHOCH", 2),
+        _mk("DDD", "H4", "BOUNCE_WITH_CHOCH", 3),
+        _mk("EEE", "H4", "BOUNCE", 3),
+        _mk("FFF", "H4", "IN_RANGE", 3),
+        _mk("GGG", "H4", "BROKEN", 3),
+        _mk("HHH", "2H", "BOUNCE", 2),
+        _mk("III", "D1", "BOUNCE_WITH_CHOCH", 3),
+    ]
+    grouped = group_radar_items_by_tf(items)
+    assert [x.symbol for x in grouped["H4"]] == ["DDD", "CCC", "EEE", "BBB", "FFF", "AAA", "GGG"]
+    assert [x.symbol for x in grouped["2H"]] == ["HHH"]
+    assert [x.symbol for x in grouped["D1"]] == ["III"]
+
+    # Telegram format tags check
+    msg_2h = format_ob_radar_telegram_message(grouped["2H"][0], "https://app.example")
+    msg_d1 = format_ob_radar_telegram_message(grouped["D1"][0], "https://app.example")
+    assert "[2H][BOUNCE]" in msg_2h
+    assert "[D1][BOUNCE_WITH_CHOCH]" in msg_d1
+    assert "OB Score: 2/3" in msg_2h
+    assert "Stoch RSI:" in msg_d1
+
+
+def test_telegram_anti_spam_dedup_and_stage_transitions() -> None:
+    now = 1_700_000_000.0
+    # IN_RANGE -> BOUNCE emits
+    assert should_emit_radar_alert(prev_state="IN_RANGE", new_state="BOUNCE", last_sent_ts=None, now_ts=now) is True
+    # BOUNCE -> BOUNCE does NOT re-emit
+    assert should_emit_radar_alert(prev_state="BOUNCE", new_state="BOUNCE", last_sent_ts=None, now_ts=now) is False
+    # BOUNCE -> BOUNCE_WITH_CHOCH emits (stage 2 transition)
+    assert should_emit_radar_alert(prev_state="BOUNCE", new_state="BOUNCE_WITH_CHOCH", last_sent_ts=None, now_ts=now) is True
+    # Cooldown blocks duplicate alert within 240m
+    assert should_emit_radar_alert(
+        prev_state="IN_RANGE", new_state="BOUNCE", last_sent_ts=now - 600.0, now_ts=now, cooldown_minutes=240
+    ) is False
+    # After cooldown expires, allowed again
+    assert should_emit_radar_alert(
+        prev_state="IN_RANGE", new_state="BOUNCE", last_sent_ts=now - 241 * 60.0, now_ts=now, cooldown_minutes=240
+    ) is True
+    # IN_RANGE and BROKEN never trigger bounce Telegram alerts
+    assert should_emit_radar_alert(prev_state=None, new_state="IN_RANGE", last_sent_ts=None, now_ts=now) is False
+    assert should_emit_radar_alert(prev_state="IN_RANGE", new_state="BROKEN", last_sent_ts=None, now_ts=now) is False
+    # Dedup key includes symbol + tf_group + ob_id + stage
+    k1 = build_radar_alert_dedup_key("BTCUSDT", "H4", "abc123", "BOUNCE")
+    k2 = build_radar_alert_dedup_key("BTCUSDT", "H4", "abc123", "BOUNCE_WITH_CHOCH")
+    assert k1 != k2
+
+
+def test_native_indicators_and_pine_ports_smoke() -> None:
+    # 120-bar trending + oscillating series
+    xs = [100.0 + i * 0.4 + 2.0 * np.sin(i / 4.0) for i in range(120)]
+    vols = [1000.0 + (5000.0 if i % 13 == 0 else 0.0) for i in range(120)]
+    df = _make_df(xs, spread=0.6, vols=vols)
+
+    stoch = compute_stoch_rsi(df["close"])
+    assert 0.0 <= stoch.k <= 100.0 and 0.0 <= stoch.d <= 100.0
+    assert stoch.label in {"OVERSOLD", "OVERBOUGHT", "NEUTRAL"}
+
+    ichi = compute_ichimoku(df)
+    assert ichi.price_vs_kumo in {"ABOVE_KUMO", "INSIDE_KUMO", "BELOW_KUMO"}
+    assert ichi.kumo_twist in {"BULLISH_TWIST", "BEARISH_TWIST", "NONE"}
+
+    adx_s = compute_adx_di(df)
+    assert adx_s.adx >= 0.0
+    assert adx_s.regime in {"STRONG_TREND", "WEAK_TREND", "SIDEWAYS"}
+
+    ema_s = compute_ema_stack(df["close"])
+    assert ema_s.alignment == "BULL_FULL"
+
+    # Smoke test all 3 OB detectors run causally without errors
+    _ = detect_ob_breaker_blocks(df)
+    _ = detect_ob_volume_detector(df)
+    _ = detect_ob_smc_luxalgo(df)
+
+
+def test_publish_drafts_hard_disabled_in_ob_radar_mode() -> None:
+    class _DummyRepo:
+        pass
+
+    res = asyncio.run(
+        _publish_drafts(
+            repo=_DummyRepo(),  # type: ignore[arg-type]
+            asset_id="asset-1",
+            drafts=[object()],
+            params={"ob_radar": {"disable_all_signal_calls": True}},
+        )
+    )
+    assert res == 0

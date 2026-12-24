@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { LineChart, Lock, SlidersHorizontal, Star } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
+import { ObRadarBoard } from "@/components/radar/ObRadarBoard";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
@@ -14,12 +15,12 @@ import {
   isSmc3ProfileVersion,
   isSmcV4LVersion,
 } from "@/lib/smc-profiles";
-import type { AssetRow, Market, ObWatchlistRow, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
+import type { AssetRow, Market, ObRadarRow, ObWatchlistRow, ScoreCalibrationRow, ScoreMode, SignalRow, StrategyType } from "@/lib/types";
 import { computeLiveValidity, formatRelativeAge } from "@/lib/validity";
 
 export default function HomePage() {
   const [market, setMarket] = useState<Market>("crypto");
-  const [viewTab, setViewTab] = useState<"signals" | "watchlist" | "universe">("signals");
+  const [viewTab, setViewTab] = useState<"radar" | "signals" | "watchlist" | "universe">("radar");
   const [scoreMode, setScoreMode] = useState<ScoreMode>("combined");
   const [modeFilter, setModeFilter] = useState<string>("all");
   const [strategyFilter, setStrategyFilter] = useState<"all" | StrategyType>("all");
@@ -36,6 +37,7 @@ export default function HomePage() {
   const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
   const [calibrationRows, setCalibrationRows] = useState<ScoreCalibrationRow[]>([]);
   const [prepareZones, setPrepareZones] = useState<ObWatchlistRow[]>([]);
+  const [obRadarItems, setObRadarItems] = useState<ObRadarRow[]>([]);
   const [obMonitorFilter, setObMonitorFilter] = useState<"all" | "PREPARE_FOR_ENTRY" | "WATCHLIST">("all");
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -125,6 +127,25 @@ export default function HomePage() {
         });
       }
 
+      // Deterministic OB Radar & Screener (2H, H4, D1 — No Auto-Trade / No Calls)
+      let radarData: ObRadarRow[] = [];
+      if (market === "crypto") {
+        try {
+          const radarResp = await supabase
+            .from("ob_radar_items")
+            .select("*")
+            .in("tf_group", ["2H", "H4", "D1"])
+            .order("ob_score", { ascending: false })
+            .order("updated_at", { ascending: false })
+            .limit(600);
+          if (!radarResp.error && Array.isArray(radarResp.data)) {
+            radarData = radarResp.data as ObRadarRow[];
+          }
+        } catch {
+          // migration not applied yet
+        }
+      }
+
       if (!cancelled) {
         setSignals((sigResp.data as SignalRow[]) ?? []);
         setAssets((assetResp.data as AssetRow[]) ?? []);
@@ -132,6 +153,7 @@ export default function HomePage() {
         setActiveTradeAssetIds(runningIds);
         setCalibrationRows(calData);
         setPrepareZones(prepData);
+        setObRadarItems(radarData);
         setLoading(false);
       }
     };
@@ -142,6 +164,11 @@ export default function HomePage() {
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "signals", filter: `market=eq.${market}` },
+        () => void loadAll()
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "ob_radar_items" },
         () => void loadAll()
       )
       .subscribe();
@@ -252,10 +279,23 @@ export default function HomePage() {
         {/* Compact View Tabs & Summary */}
         <section className="rounded-xl border border-slate-800 bg-[#121826] p-2 md:flex md:flex-wrap md:items-center md:justify-between md:gap-3 md:p-4">
           <div
-            className="grid grid-cols-3 gap-1 text-[11px] font-medium md:flex md:flex-wrap md:items-center md:gap-2 md:text-xs"
+            className="grid grid-cols-2 gap-1 text-[11px] font-medium sm:grid-cols-4 md:flex md:flex-wrap md:items-center md:gap-2 md:text-xs"
             role="tablist"
             aria-label="Tampilan Board"
           >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewTab === "radar"}
+              onClick={() => setViewTab("radar")}
+              className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
+                viewTab === "radar"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              }`}
+            >
+              OB Radar <span className="font-mono">({obRadarItems.length})</span>
+            </button>
             <button
               type="button"
               role="tab"
@@ -263,11 +303,11 @@ export default function HomePage() {
               onClick={() => setViewTab("signals")}
               className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
                 viewTab === "signals"
-                  ? "bg-emerald-500/20 text-emerald-300"
+                  ? "bg-slate-700/80 text-slate-100"
                   : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               }`}
             >
-              Top 50 <span className="font-mono">({top50Signals.length})</span>
+              Arsip Sinyal <span className="font-mono">({top50Signals.length})</span>
             </button>
             <button
               type="button"
@@ -452,6 +492,11 @@ export default function HomePage() {
               </label>
             </div>
           </section>
+        )}
+
+        {/* Primary Deterministic OB Radar & Screener (2H, H4, D1 — No Auto-Trade / No Calls) */}
+        {viewTab === "radar" && !authRequired && (
+          <ObRadarBoard items={obRadarItems} loading={loading} />
         )}
 
         {/* Stage 1 (WATCHLIST) & Stage 2 (PREPARE_FOR_ENTRY) SMC OB Monitor */}

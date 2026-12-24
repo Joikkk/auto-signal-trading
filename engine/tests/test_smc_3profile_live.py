@@ -39,15 +39,17 @@ def _make_trend_df(n: int = 230, *, bullish: bool = True, tf_ms: int = 14_400_00
 
 def test_config_coexistence_and_3profile_spec() -> None:
     params = load_strategy_params()
-    # Existing active strategies MUST remain ON, inactive legacy_intraday MUST remain OFF
-    assert params["trend_live"]["enabled"] is True
-    assert params["shadow_versions"]["enabled"] is True
-    assert params["smc_ob"]["enabled"] is True
+    # In v2.0.0-ob-radar (No Auto-Trade / No Calls), all call-emitting modes MUST be OFF
+    assert params["ob_radar"]["enabled"] is True
+    assert params["ob_radar"]["disable_all_signal_calls"] is True
+    assert params["ob_radar"]["disable_auto_trade"] is True
+    assert params["trend_live"]["enabled"] is False
+    assert params["smc_ob"]["enabled"] is False
     assert params["legacy_intraday"]["enabled"] is False
 
-    # New 3-profile scanner strictly D1_H1 & H4_M15 only
+    # 6-profile SMC spec constants remain intact (disabled for live calls)
     cfg3 = params["smc_3profile"]
-    assert cfg3["enabled"] is True
+    assert cfg3["enabled"] is False
     assert tuple(cfg3["tf_pairs"]) == ("D1_H1", "H4_M15")
     assert LIVE_SMC_TF_PAIRS == ("D1_H1", "H4_M15")
     assert cfg3["luxalgo_swing_length"] == 50

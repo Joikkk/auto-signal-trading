@@ -28,7 +28,7 @@ def test_variant_rules_match_the_old_versions():
     d1, d2 = variant_params(p, "v1.1.0-dev.1"), variant_params(p, "v1.1.0-dev.2")
     assert d1["strategy_version"] == "v1.1.0-dev.1" and d2["strategy_version"] == "v1.1.0-dev.2"
     # main params untouched
-    assert p["strategy_version"] == "v1.1.0-dev.3" and p["strategies"]["swing"]["disable_timeout"] is True
+    assert p["strategy_version"] == "v2.0.0-ob-radar" and p["strategies"]["swing"]["disable_timeout"] is True
     # dev.1: sr_touches bonus on, old Watch Zone rule, gate before context
     assert d1["scoring"]["zone_sr_touches_bonus"] is True and d2["scoring"]["zone_sr_touches_bonus"] is False
     assert effective_missed_ratio("limit_watch", d1) == p["general"]["missed_progress_ratio"]

@@ -30,11 +30,12 @@ export interface SignalOverlayProps {
   resistanceZones?: ChartZoneOverlay[];
 }
 
-const CRYPTO_TFS = ["5m", "15m", "1h", "4h", "1d", "1w"];
+const CRYPTO_TFS = ["5m", "15m", "1h", "2h", "4h", "1d", "1w"];
 const TF_MS: Record<string, number> = {
   "5m": 300_000,
   "15m": 900_000,
   "1h": 3_600_000,
+  "2h": 7_200_000,
   "4h": 14_400_000,
   "1d": 86_400_000,
   "1w": 604_800_000,

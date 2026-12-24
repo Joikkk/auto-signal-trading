@@ -58,12 +58,21 @@ from engine.strategies.smc_profiles_live import (
     stage1_scan_htf_both_engines,
     stage2_and_3_evaluate_live_item,
 )
+from engine.strategies.ob_radar import (
+    RADAR_TF_GROUPS,
+    ObRadarItem,
+    build_radar_alert_dedup_key,
+    evaluate_ob_radar_group,
+    group_radar_items_by_tf,
+    should_emit_radar_alert,
+)
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
 from engine.strategies.vetoes import check_funding_veto
 
 from engine.notifications.dispatcher import (
     dispatch_active_trade_telegram,
     dispatch_new_signal_notifications,
+    dispatch_ob_radar_transition_alert,
     dispatch_signal_outcome_notifications,
     run_idx_next_day_email_digest,
 )
@@ -86,6 +95,8 @@ async def _publish_drafts(
     is_next_day_plan: bool = False,
     notify: bool = True,
 ) -> int:
+    if bool((params.get("ob_radar") or {}).get("disable_all_signal_calls", False)):
+        return 0
     published = 0
     now = datetime.now(timezone.utc)
     ks_enabled = bool(params.get("kill_switch", {}).get("enabled", True))
@@ -286,11 +297,146 @@ async def _publish_trend_drafts(
     return published
 
 
+async def run_ob_radar_cycle(
+    params: dict[str, Any],
+    cache: LocalDataCache,
+    repo: SupabaseRepo,
+) -> int:
+    """
+    Deterministic OB Radar & Screener cycle (No Auto-Trade / No Calls).
+    Scans ALL crypto perpetual pairs independently across:
+      - Group 2H: 2h (HTF/OB) <-> 15m (LTF/CHoCH)
+      - Group H4: 4h (HTF/OB) <-> 15m (LTF/CHoCH)
+      - Group D1: 1d (HTF/OB) <-> 1h  (LTF/CHoCH)
+    Upserts active items (IN_RANGE, BOUNCE, BOUNCE_WITH_CHOCH, BROKEN) to `public.ob_radar_items`
+    and dispatches per-group Telegram alerts on transitions into BOUNCE or BOUNCE_WITH_CHOCH.
+    """
+    cfg = params["stage1_filters"]["crypto"]
+    radar_cfg = params.get("ob_radar") or {}
+    min_quote_vol = float(cfg["min_quote_volume_24h_usd"])
+    tf_groups = [
+        str(g) for g in radar_cfg.get("tf_groups", list(RADAR_TF_GROUPS.keys()))
+        if str(g) in RADAR_TF_GROUPS
+    ]
+    if not tf_groups:
+        tf_groups = list(RADAR_TF_GROUPS.keys())
+
+    provider = BinanceFuturesProvider(
+        min_quote_volume_usd=min_quote_vol,
+        exclude_bases=set(cfg["exclude_bases"]),
+        max_candidates=None,
+        include_illiquid=True,
+    )
+    candidates = await provider.fetch_universe()
+    repo.upsert_assets(candidates)
+
+    needed_tfs: set[str] = set()
+    for g in tf_groups:
+        htf, ltf = RADAR_TF_GROUPS[g]
+        needed_tfs.update((htf, ltf))
+
+    sem = asyncio.Semaphore(8)
+
+    async def _scan_one_radar(asset: Any) -> list[ObRadarItem]:
+        tf_dfs: dict[str, Any] = {}
+        async with sem:
+            try:
+                for tf in needed_tfs:
+                    if tf == "1d":
+                        candles = await _fetch_cached_htf_candles(provider, cache, asset.symbol, "1d", limit=250)
+                        tf_dfs[tf] = candles_to_df(candles)
+                    else:
+                        lim = 250 if tf in {"2h", "4h"} else 180
+                        candles = await provider.fetch_ohlcv(asset.symbol, tf, limit=lim)
+                        tf_dfs[tf] = candles_to_df(candles[:-1]) if len(candles) > 1 else candles_to_df(candles)
+            except Exception:
+                return []
+
+        cur_px = float(asset.last_price) if asset.last_price is not None else None
+        out: list[ObRadarItem] = []
+        for g in tf_groups:
+            htf, ltf = RADAR_TF_GROUPS[g]
+            hdf = tf_dfs.get(htf)
+            ldf = tf_dfs.get(ltf)
+            if hdf is None or ldf is None or hdf.empty or ldf.empty:
+                continue
+            try:
+                out.extend(
+                    evaluate_ob_radar_group(
+                        symbol=asset.symbol,
+                        tf_group=g,
+                        htf_df=hdf,
+                        ltf_df=ldf,
+                        last_price=cur_px,
+                        cfg=radar_cfg,
+                    )
+                )
+            except Exception as exc:
+                logger.debug("OB Radar eval failed %s %s: %r", asset.symbol, g, exc)
+        return out
+
+    results = await asyncio.gather(*[_scan_one_radar(a) for a in candidates])
+    all_items: list[ObRadarItem] = []
+    for batch in results:
+        all_items.extend(batch)
+
+    # Persist to Supabase and prune stale entries
+    db_rows = [it.to_db_row() for it in all_items]
+    active_keys = {it.radar_key for it in all_items}
+    repo.upsert_ob_radar_items(db_rows)
+    repo.prune_stale_ob_radar_items(active_keys)
+
+    # Transition-based Telegram alerts with per-(symbol, tf_group, ob_id, stage) cooldown/dedup
+    now_ts = datetime.now(timezone.utc).timestamp()
+    cd_min = int(radar_cfg.get("telegram_cooldown_minutes", 240))
+    alerts_sent = 0
+    for it in all_items:
+        state_key = f"ob_radar_state:{it.radar_key}"
+        prev_state = cache.get_state(state_key)
+        dedup_key = build_radar_alert_dedup_key(it.symbol, it.tf_group, it.ob_id, it.reaction_state)
+        last_sent_ts = cache.get_state(dedup_key)
+
+        if should_emit_radar_alert(
+            prev_state=str(prev_state) if prev_state is not None else None,
+            new_state=it.reaction_state,
+            last_sent_ts=float(last_sent_ts) if last_sent_ts is not None else None,
+            now_ts=now_ts,
+            cooldown_minutes=cd_min,
+        ):
+            sent = await dispatch_ob_radar_transition_alert(repo=repo, item=it)
+            if sent > 0:
+                cache.set_state(dedup_key, now_ts)
+                alerts_sent += sent
+        cache.set_state(state_key, it.reaction_state)
+
+    grouped = group_radar_items_by_tf(all_items)
+    summary = " | ".join(
+        f"{g}: total={len(grouped[g])} "
+        f"(choch={sum(1 for x in grouped[g] if x.reaction_state == 'BOUNCE_WITH_CHOCH')}, "
+        f"bounce={sum(1 for x in grouped[g] if x.reaction_state == 'BOUNCE')}, "
+        f"in_range={sum(1 for x in grouped[g] if x.reaction_state == 'IN_RANGE')}, "
+        f"broken={sum(1 for x in grouped[g] if x.reaction_state == 'BROKEN')})"
+        for g in tf_groups
+    )
+    logger.info(
+        "OB Radar cycle selesai: %d koin dipindai, %d zona aktif, %d alert Telegram | %s",
+        len(candidates),
+        len(all_items),
+        alerts_sent,
+        summary,
+    )
+    return len(all_items)
+
+
 async def run_crypto_cycle(
     params: dict[str, Any],
     cache: LocalDataCache,
     repo: SupabaseRepo,
 ) -> int:
+    radar_cfg = params.get("ob_radar") or {}
+    if bool(radar_cfg.get("enabled", False)) and bool(radar_cfg.get("disable_all_signal_calls", False)):
+        return await run_ob_radar_cycle(params, cache, repo)
+
     cfg = params["stage1_filters"]["crypto"]
     min_quote_vol = float(cfg["min_quote_volume_24h_usd"])
     pipeline_mode = str(params.get("engine", {}).get("pipeline", "v1_0"))
@@ -933,6 +1079,9 @@ async def run_idx_cycle(
     cache: LocalDataCache,
     repo: SupabaseRepo,
 ) -> int:
+    if bool((params.get("ob_radar") or {}).get("disable_all_signal_calls", False)):
+        logger.debug("IDX signal calls disabled (OB Radar mode — No Auto-Trade / No Calls)")
+        return 0
     cfg = params["stage1_filters"]["idx"]
     pipeline_mode = str(params.get("engine", {}).get("pipeline", "v1_0"))
     holidays = repo.fetch_idx_holidays()
@@ -1142,6 +1291,9 @@ async def run_candle_eval_cycle(
     M1: Evaluates signal validity, shadow forward-test (`signal_performance`), and active trades
     using strictly CLOSED OHLC candles (Crypto 5m, IDX 1d after 16:15 WIB).
     """
+    if bool((params.get("ob_radar") or {}).get("disable_auto_trade", False)):
+        logger.debug("Auto-trade & TP/SL eval disabled (OB Radar mode — No Auto-Trade / No Calls)")
+        return
     if not repo.enabled:
         return
     now = datetime.now(timezone.utc)

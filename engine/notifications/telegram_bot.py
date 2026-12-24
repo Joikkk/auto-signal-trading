@@ -124,6 +124,50 @@ def format_signal_outcome_telegram_message(
     )
 
 
+def format_ob_radar_telegram_message(
+    item: Any,
+    app_base_url: str,
+) -> str:
+    """
+    Formats a strictly non-call OB Radar transition alert for Telegram:
+      - Tags: `[2H][BOUNCE]`, `[H4][BOUNCE]`, `[D1][BOUNCE]`
+              `[2H][BOUNCE_WITH_CHOCH]`, `[H4][BOUNCE_WITH_CHOCH]`, `[D1][BOUNCE_WITH_CHOCH]`
+      - Full checklist: Group/TF + LTF pair, OB Score (X/3), Reaction State, Trend (EMA+Ichimoku+ADX),
+        Stoch RSI, Context Hint (non-call), and disclaimer.
+    """
+    tag = f"[{item.tf_group}][{item.reaction_state}]"
+    icon = "🔥" if item.reaction_state == "BOUNCE_WITH_CHOCH" else "🔔"
+    dir_lbl = "BULLISH OB" if item.direction == "BULLISH" else "BEARISH OB"
+    sources_str = ", ".join(item.sources_hit)
+    choch_line = (
+        f"\n✅ LTF CHoCH ({item.ltf.upper()}): {item.choch_level:.6g} (+{item.choch_atr_dist:.2f} ATR)"
+        if item.choch_level is not None and item.choch_atr_dist is not None
+        else ""
+    )
+    ichi_ctx = (item.ichimoku or {}).get("context", "-")
+    chart_url = (
+        f"{app_base_url.rstrip('/')}/chart/{item.symbol}"
+        f"?market=crypto&tf={item.htf}"
+        f"&obLow={item.ob_low}&obHigh={item.ob_high}"
+        f"&obDir={item.direction}&obTs={item.origin_ts_ms}"
+        f"&obTf={item.tf_group}_{item.ltf.upper()}"
+    )
+    return (
+        f"{icon} {tag} {item.symbol} — {dir_lbl}\n"
+        f"• Group/TF: {item.tf_group} ({item.htf.upper()} ↔ {item.ltf.upper()})\n"
+        f"• OB Score: {item.ob_score}/3 ({sources_str})\n"
+        f"• Area OB: {item.ob_low:.6g} – {item.ob_high:.6g} | Harga: {item.last_price:.6g}\n"
+        f"• State: {item.reaction_state}"
+        f"{choch_line}\n"
+        f"• Trend: {item.trend_label} | EMA: {item.ema_alignment} | ADX: {item.adx:.1f} (+DI {item.plus_di:.1f} / -DI {item.minus_di:.1f})\n"
+        f"• Ichimoku: {ichi_ctx}\n"
+        f"• Stoch RSI: K {item.stoch_rsi_k:.1f} / D {item.stoch_rsi_d:.1f} ({item.stoch_rsi_label})\n"
+        f"• Context: {item.context_hint}\n"
+        f"🔗 Chart: {chart_url}\n"
+        f"{DISCLAIMER}"
+    )
+
+
 async def send_telegram_message(chat_id: str, text: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or not chat_id:

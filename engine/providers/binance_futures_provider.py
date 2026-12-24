@@ -261,7 +261,7 @@ class BinanceFuturesProvider(MarketDataProvider):
                     logger.warning("Binance klines unavailable (%r); pausing 30m", exc)
             if not _is_circuit_open("bybit_linear"):
                 try:
-                    tf_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D", "1w": "W"}
+                    tf_map = {"5m": "5", "15m": "15", "1h": "60", "2h": "120", "4h": "240", "1d": "D", "1w": "W"}
                     resp = await client.get(
                         f"{self.bybit_base}/v5/market/kline",
                         params={

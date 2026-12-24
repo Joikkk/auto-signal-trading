@@ -1,0 +1,489 @@
+"use client";
+
+import Link from "next/link";
+import { useMemo, useState } from "react";
+import { BookOpen, LineChart, Pin, Radar, Search, ShieldAlert } from "lucide-react";
+import type { ObRadarRow, ObRadarTfGroup } from "@/lib/types";
+import { formatRelativeAge } from "@/lib/validity";
+
+const TF_GROUPS: Array<{ id: ObRadarTfGroup; label: string; pair: string }> = [
+  { id: "2H", label: "Group 2H", pair: "2H ↔ M15" },
+  { id: "H4", label: "Group H4", pair: "H4 ↔ M15" },
+  { id: "D1", label: "Group D1", pair: "D1 ↔ H1" },
+];
+
+const SOURCE_LABELS: Record<string, { short: string; cls: string }> = {
+  OB_BREAKER: {
+    short: "OB & Breaker",
+    cls: "border-blue-500/40 bg-blue-500/15 text-blue-300",
+  },
+  OB_DETECTOR: {
+    short: "Vol OB Detector",
+    cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  },
+  SMC_LUXALGO: {
+    short: "SMC LuxAlgo",
+    cls: "border-violet-500/40 bg-violet-500/15 text-violet-300",
+  },
+};
+
+function sortByScoreDesc(rows: ObRadarRow[]): ObRadarRow[] {
+  return [...rows].sort((a, b) => {
+    if (b.ob_score !== a.ob_score) return b.ob_score - a.ob_score;
+    return a.symbol.localeCompare(b.symbol);
+  });
+}
+
+function fmtPrice(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  if (n >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (n >= 1) return n.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  return n.toLocaleString("en-US", { maximumFractionDigits: 6 });
+}
+
+function RadarCard({ item }: { item: ObRadarRow }) {
+  const isBull = item.direction === "BULLISH";
+  const stateBadge =
+    item.reaction_state === "BOUNCE_WITH_CHOCH"
+      ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+      : item.reaction_state === "BOUNCE"
+      ? "border-amber-400/60 bg-amber-500/20 text-amber-200"
+      : item.reaction_state === "BROKEN"
+      ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
+      : "border-sky-500/45 bg-sky-500/15 text-sky-200";
+
+  const trendBadge =
+    item.trend_label === "UP"
+      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+      : item.trend_label === "DOWN"
+      ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+      : "border-slate-600 bg-slate-800 text-slate-300";
+
+  const stochBadge =
+    item.stoch_rsi_label === "OVERSOLD"
+      ? "text-emerald-300"
+      : item.stoch_rsi_label === "OVERBOUGHT"
+      ? "text-rose-300"
+      : "text-slate-300";
+
+  const chartHref = `/chart/${encodeURIComponent(item.symbol)}?market=crypto&tf=${encodeURIComponent(
+    item.htf
+  )}&obLow=${item.ob_low}&obHigh=${item.ob_high}&obDir=${item.direction}&obTs=${
+    item.origin_ts_ms
+  }&obTf=${encodeURIComponent(`${item.tf_group}_${item.ltf.toUpperCase()}`)}`;
+
+  return (
+    <article className="flex flex-col justify-between gap-2.5 rounded-xl border border-slate-800/90 bg-[#101726] p-3 text-xs transition hover:border-slate-700">
+      {/* Header: Symbol, TF Pair, Score X/3, State */}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-mono text-sm font-bold text-slate-100">{item.symbol}</span>
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                isBull ? "bg-emerald-500/20 text-emerald-300" : "bg-rose-500/20 text-rose-300"
+              }`}
+            >
+              {isBull ? "BULLISH OB" : "BEARISH OB"}
+            </span>
+            <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+              {item.tf_group} ({item.htf.toUpperCase()} ↔ {item.ltf.toUpperCase()})
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${stateBadge}`}>
+              {item.reaction_state}
+            </span>
+            {item.is_breaker && (
+              <span className="rounded border border-orange-500/50 bg-orange-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-orange-200">
+                BREAKER
+              </span>
+            )}
+            <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${trendBadge}`}>
+              Trend: {item.trend_label}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-col items-end gap-1">
+          <span
+            className={`rounded-lg border px-2 py-0.5 font-mono text-xs font-bold ${
+              item.ob_score >= 3
+                ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                : item.ob_score === 2
+                ? "border-sky-400/50 bg-sky-500/15 text-sky-200"
+                : "border-slate-700 bg-slate-900 text-slate-300"
+            }`}
+          >
+            OB {item.ob_score}/3
+          </span>
+          <span className="text-[10px] text-slate-500">{formatRelativeAge(item.updated_at)}</span>
+        </div>
+      </div>
+
+      {/* Active OB Sources */}
+      <div className="flex flex-wrap items-center gap-1">
+        {(item.sources_hit ?? []).map((src) => {
+          const meta = SOURCE_LABELS[src] ?? {
+            short: src,
+            cls: "border-slate-700 bg-slate-900 text-slate-300",
+          };
+          return (
+            <span key={src} className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${meta.cls}`}>
+              ✓ {meta.short}
+            </span>
+          );
+        })}
+      </div>
+
+      {/* Checklist Grid */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-800/80 bg-slate-950/50 p-2 font-mono text-[11px]">
+        <div>
+          <div className="text-[10px] text-slate-500">Area OB / Harga</div>
+          <div className="text-slate-200">
+            {fmtPrice(item.ob_low)} – {fmtPrice(item.ob_high)}
+          </div>
+          <div className="text-[10px] text-sky-300">Last: {fmtPrice(item.last_price)}</div>
+        </div>
+        <div>
+          <div className="text-[10px] text-slate-500">Stoch RSI</div>
+          <div className={stochBadge}>
+            K {item.stoch_rsi_k?.toFixed(1) ?? "—"} / D {item.stoch_rsi_d?.toFixed(1) ?? "—"}
+          </div>
+          <div className={`text-[10px] font-semibold ${stochBadge}`}>{item.stoch_rsi_label}</div>
+        </div>
+        <div>
+          <div className="text-[10px] text-slate-500">EMA 21/50/200 &amp; ADX</div>
+          <div className="text-slate-200">{item.ema_alignment ?? "—"}</div>
+          <div className="text-[10px] text-slate-400">
+            ADX {item.adx?.toFixed(1) ?? "—"} (+{item.plus_di?.toFixed(0) ?? "—"} / -{item.minus_di?.toFixed(0) ?? "—"})
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-slate-500">Ichimoku / LTF CHoCH</div>
+          <div className="truncate text-slate-200" title={item.ichimoku_json?.context ?? ""}>
+            {item.ichimoku_json?.price_vs_kumo?.replace("_", " ") ?? "—"}
+            {item.ichimoku_json?.kumo_twist && item.ichimoku_json.kumo_twist !== "NONE"
+              ? ` • ${item.ichimoku_json.kumo_twist.replace("_", " ")}`
+              : ""}
+          </div>
+          <div className="text-[10px] text-emerald-300">
+            {item.choch_level != null
+              ? `CHoCH ${fmtPrice(item.choch_level)} (+${item.choch_atr_dist?.toFixed(2) ?? "0"} ATR)`
+              : item.bounce_atr_dist != null && item.bounce_atr_dist > 0
+              ? `Bounce +${item.bounce_atr_dist.toFixed(2)} ATR`
+              : "Menunggu reaksi"}
+          </div>
+        </div>
+      </div>
+
+      {/* Context Hint (Non-Call) + Chart Action */}
+      <div className="flex items-center justify-between gap-2 pt-0.5">
+        <p className="line-clamp-2 text-[11px] text-slate-400">{item.context_hint}</p>
+        <Link
+          href={chartHref}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+        >
+          <LineChart className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+          Chart
+        </Link>
+      </div>
+    </article>
+  );
+}
+
+export function ObRadarBoard({
+  items,
+  loading,
+}: {
+  items: ObRadarRow[];
+  loading: boolean;
+}) {
+  const [activeGroup, setActiveGroup] = useState<ObRadarTfGroup>("H4");
+  const [search, setSearch] = useState("");
+  const [dirFilter, setDirFilter] = useState<"ALL" | "BULLISH" | "BEARISH">("ALL");
+  const [minScore, setMinScore] = useState<1 | 2 | 3>(1);
+  const [showBroken, setShowBroken] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
+
+  const countsByGroup = useMemo(() => {
+    const map: Record<ObRadarTfGroup, { choch: number; bounce: number; inRange: number; broken: number }> = {
+      "2H": { choch: 0, bounce: 0, inRange: 0, broken: 0 },
+      H4: { choch: 0, bounce: 0, inRange: 0, broken: 0 },
+      D1: { choch: 0, bounce: 0, inRange: 0, broken: 0 },
+    };
+    for (const r of items) {
+      const bucket = map[r.tf_group];
+      if (!bucket) continue;
+      if (r.reaction_state === "BOUNCE_WITH_CHOCH") bucket.choch += 1;
+      else if (r.reaction_state === "BOUNCE") bucket.bounce += 1;
+      else if (r.reaction_state === "IN_RANGE") bucket.inRange += 1;
+      else if (r.reaction_state === "BROKEN") bucket.broken += 1;
+    }
+    return map;
+  }, [items]);
+
+  const groupRows = useMemo(() => {
+    const q = search.trim().toUpperCase();
+    return items.filter((r) => {
+      if (r.tf_group !== activeGroup) return false;
+      if (dirFilter !== "ALL" && r.direction !== dirFilter) return false;
+      if (r.ob_score < minScore) return false;
+      if (q && !r.symbol.toUpperCase().includes(q)) return false;
+      return true;
+    });
+  }, [items, activeGroup, dirFilter, minScore, search]);
+
+  const pinnedChoch = useMemo(
+    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "BOUNCE_WITH_CHOCH")),
+    [groupRows]
+  );
+  const pinnedBounce = useMemo(
+    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "BOUNCE")),
+    [groupRows]
+  );
+  const inRangeRows = useMemo(
+    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "IN_RANGE")),
+    [groupRows]
+  );
+  const brokenRows = useMemo(
+    () => sortByScoreDesc(groupRows.filter((r) => r.reaction_state === "BROKEN")),
+    [groupRows]
+  );
+
+  return (
+    <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#0d1320] p-3.5 md:p-5">
+      {/* Header + No Auto-Trade / No Calls Banner */}
+      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Radar className="h-5 w-5 text-emerald-400" aria-hidden="true" />
+            <h1 className="text-base font-bold text-slate-100 md:text-lg">
+              Deterministic OB Radar &amp; Screener
+            </h1>
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-200">
+              No Auto-Trade • No Signal Calls
+            </span>
+          </div>
+          <p className="text-xs text-slate-400">
+            Skoring 3 indikator OB (OB &amp; Breaker, Volume OB Detector, SMC LuxAlgo) + 2-stage bounce (Close Body + ATR) + Checklist EMA 21/50/200, Ichimoku, ADX (+DI/-DI), &amp; Stoch RSI.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowGuide((v) => !v)}
+          className="inline-flex items-center gap-1.5 self-start rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+        >
+          <BookOpen className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+          {showGuide ? "Tutup Panduan" : "Panduan Baca Indikator"}
+        </button>
+      </div>
+
+      {/* Collapsible Native Indicators Reading Guide */}
+      {showGuide && (
+        <div className="grid gap-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-[11px] text-slate-300 md:grid-cols-3">
+          <div className="space-y-1">
+            <div className="font-semibold text-sky-300">Ichimoku Cloud (9/26/52)</div>
+            <p className="text-slate-400">
+              Harga di atas Kumo hijau menandakan struktur naik; di bawah Kumo merah struktur turun; di dalam Kumo = transisi/range. <strong>Kumo Twist</strong> (persilangan Senkou A &amp; B masa depan) memberi sinyal awal perubahan rezim tren.
+            </p>
+          </div>
+          <div className="space-y-1">
+            <div className="font-semibold text-emerald-300">ADX (+DI / -DI) &amp; EMA 21/50/200</div>
+            <p className="text-slate-400">
+              <strong>ADX &lt; 20</strong> menandakan pasar sideways/choppy (rawan whipsaw); <strong>ADX &ge; 25</strong> tren kuat dengan arah dari +DI vs -DI. <strong>EMA 21/50/200</strong> memberi konfirmasi multi-level (Full Alignment vs Caution).
+            </p>
+          </div>
+          <div className="space-y-1">
+            <div className="font-semibold text-amber-300">Stoch RSI &amp; 2-Stage Bounce</div>
+            <p className="text-slate-400">
+              <strong>Stoch RSI</strong> (%K/%D, 14/14/3/3): &le;20 OVERSOLD, &ge;80 OVERBOUGHT. <strong>BOUNCE</strong> = close body keluar OB (&ge;0.25 ATR) menunggu CHoCH LTF; <strong>BOUNCE_WITH_CHOCH</strong> = terkonfirmasi CHoCH close body + filter ATR di LTF pasangan.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* 3 Independent Timeframe Group Tabs: 2H, H4, D1 */}
+      <div className="grid gap-2 sm:grid-cols-3" role="tablist" aria-label="Grup Timeframe OB Radar">
+        {TF_GROUPS.map((g) => {
+          const c = countsByGroup[g.id];
+          const active = activeGroup === g.id;
+          return (
+            <button
+              key={g.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveGroup(g.id)}
+              className={`flex flex-col gap-1.5 rounded-xl border p-3 text-left transition ${
+                active
+                  ? "border-emerald-500/60 bg-emerald-500/10 text-slate-100"
+                  : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-sm font-bold">{g.label}</span>
+                <span className="rounded bg-slate-950/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {g.pair}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                <span className="text-emerald-300">CHoCH: {c.choch}</span>
+                <span className="text-amber-300">Bounce: {c.bounce}</span>
+                <span className="text-sky-300">In-Range: {c.inRange}</span>
+                <span className="text-rose-400">Broken: {c.broken}</span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Compact Filters */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Cari koin (misal BTC, ETH)..."
+            className="w-full rounded-lg border border-slate-800 bg-slate-950 py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+          />
+        </div>
+
+        <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+          {(["ALL", "BULLISH", "BEARISH"] as const).map((d) => (
+            <button
+              key={d}
+              type="button"
+              onClick={() => setDirFilter(d)}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                dirFilter === d ? "bg-slate-800 text-slate-100" : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {d === "ALL" ? "Semua Arah" : d}
+            </button>
+          ))}
+        </div>
+
+        <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+          {([1, 2, 3] as const).map((sc) => (
+            <button
+              key={sc}
+              type="button"
+              onClick={() => setMinScore(sc)}
+              className={`rounded-md px-2.5 py-1 font-mono font-medium transition ${
+                minScore === sc ? "bg-emerald-500/20 text-emerald-300" : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              &ge;{sc}/3
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowBroken((v) => !v)}
+          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
+            showBroken
+              ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
+              : "border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+          BROKEN / Breaker ({brokenRows.length})
+        </button>
+      </div>
+
+      {loading ? (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-6 text-center text-xs text-slate-400">
+          Memuat data OB Radar ({activeGroup})...
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {/* Pinned #1: BOUNCE_WITH_CHOCH */}
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Pinned #1 — BOUNCE_WITH_CHOCH ({pinnedChoch.length})</span>
+              <span className="text-[10px] font-normal text-slate-400">Urut 3/3 → 1/3</span>
+            </div>
+            {pinnedChoch.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">
+                Belum ada koin dengan konfirmasi BOUNCE_WITH_CHOCH di grup {activeGroup}.
+              </div>
+            ) : (
+              <div className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                {pinnedChoch.map((item) => (
+                  <RadarCard key={item.radar_key} item={item} />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Pinned #2: BOUNCE (Menunggu CHoCH) */}
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+              <Pin className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Pinned #2 — BOUNCE / Menunggu CHoCH ({pinnedBounce.length})</span>
+              <span className="text-[10px] font-normal text-slate-400">Urut 3/3 → 1/3</span>
+            </div>
+            {pinnedBounce.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">
+                Belum ada koin dalam tahap pantulan awal (BOUNCE) di grup {activeGroup}.
+              </div>
+            ) : (
+              <div className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                {pinnedBounce.map((item) => (
+                  <RadarCard key={item.radar_key} item={item} />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Main List: IN_RANGE */}
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
+              <span>Main List — IN_RANGE ({inRangeRows.length})</span>
+              <span className="text-[10px] font-normal text-slate-400">Urut 3/3 → 2/3 → 1/3</span>
+            </div>
+            {inRangeRows.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">
+                Belum ada koin yang sedang berada di dalam area OB di grup {activeGroup}.
+              </div>
+            ) : (
+              <div className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                {inRangeRows.map((item) => (
+                  <RadarCard key={item.radar_key} item={item} />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Separate Section: BROKEN / Invalidasi (with Breaker flag) */}
+          {showBroken && (
+            <div className="space-y-2 border-t border-slate-800 pt-4">
+              <div className="flex items-center gap-2 text-xs font-semibold text-rose-300">
+                <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Terpisah — BROKEN / Invalidasi OB ({brokenRows.length})</span>
+              </div>
+              {brokenRows.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-800 p-3 text-[11px] text-slate-500">
+                  Tidak ada zona OB tertembus/breaker di grup {activeGroup}.
+                </div>
+              ) : (
+                <div className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+                  {brokenRows.map((item) => (
+                    <RadarCard key={item.radar_key} item={item} />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

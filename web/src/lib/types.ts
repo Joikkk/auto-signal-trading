@@ -210,3 +210,56 @@ export interface IdxFundamentalRow {
   data_source: string;
   fiscal_period: string | null;
 }
+
+export type ObRadarTfGroup = "2H" | "H4" | "D1";
+export type ObRadarReactionState = "IN_RANGE" | "BOUNCE" | "BOUNCE_WITH_CHOCH" | "BROKEN";
+
+export interface ObRadarRow {
+  radar_key: string;
+  ob_id: string;
+  symbol: string;
+  tf_group: ObRadarTfGroup;
+  htf: "2h" | "4h" | "1d";
+  ltf: "15m" | "1h";
+  direction: "BULLISH" | "BEARISH";
+  ob_score: number;
+  sources_hit: string[];
+  reaction_state: ObRadarReactionState;
+  is_breaker: boolean;
+  ob_low: number;
+  ob_high: number;
+  origin_ts_ms: number;
+  last_price: number | null;
+  htf_atr: number | null;
+  ltf_atr: number | null;
+  bounce_atr_dist: number | null;
+  choch_level: number | null;
+  choch_ts_ms: number | null;
+  choch_atr_dist: number | null;
+  trend_label: "UP" | "DOWN" | "SIDEWAYS";
+  ema_21: number | null;
+  ema_50: number | null;
+  ema_200: number | null;
+  ema_alignment: string | null;
+  adx: number | null;
+  plus_di: number | null;
+  minus_di: number | null;
+  adx_regime: string | null;
+  ichimoku_json: {
+    tenkan?: number;
+    kijun?: number;
+    senkou_a?: number;
+    senkou_b?: number;
+    price_vs_kumo?: string;
+    kumo_bias?: string;
+    kumo_twist?: string;
+    tk_cross?: string;
+    context?: string;
+  } | null;
+  stoch_rsi_k: number | null;
+  stoch_rsi_d: number | null;
+  stoch_rsi_label: "OVERSOLD" | "OVERBOUGHT" | "NEUTRAL";
+  context_hint: string;
+  updated_at: string;
+}
+

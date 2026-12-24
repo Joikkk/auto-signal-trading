@@ -22,7 +22,7 @@ def _cfg(strategy: str) -> dict:
 def test_yaml_hybrid_timeout_values():
     p = load_strategy_params()
     s = p["strategies"]
-    assert p["strategy_version"] == "v1.1.0-dev.3"
+    assert p["strategy_version"] == "v2.0.0-ob-radar"
     assert s["scalping"]["max_hold_hours_crypto"] == 4 and s["scalping"]["max_hold_hours_idx"] == 4
     assert s["intraday"]["max_hold_days_crypto"] == 3 and "max_hold_hours_crypto" not in s["intraday"]
     assert s["intraday"]["max_hold_trading_days_idx"] == 3 and "max_hold_same_day_idx" not in s["intraday"]

@@ -14,6 +14,7 @@ from engine.notifications.email_digest import (
 )
 from engine.notifications.telegram_bot import (
     format_active_trade_telegram_message,
+    format_ob_radar_telegram_message,
     format_signal_outcome_telegram_message,
     format_signal_telegram_message,
     send_telegram_message,
@@ -338,3 +339,62 @@ def run_idx_next_day_email_digest(
             logger.info("Sent IDX Next-Day Buy Plan email (%d stocks) to %s", len(signals), to_email)
 
     return sent_count
+
+
+async def dispatch_ob_radar_transition_alert(
+    *,
+    repo: SupabaseRepo,
+    item: Any,
+) -> int:
+    """
+    Sends Telegram alert for OB Radar transitions into `BOUNCE` or `BOUNCE_WITH_CHOCH`,
+    separated per timeframe group (`[2H][BOUNCE]`, `[H4][BOUNCE_WITH_CHOCH]`, etc.).
+    Dedup/cooldown per `symbol + tf_group + ob_id + stage` is enforced by caller.
+    """
+    app_url = os.getenv("APP_BASE_URL", "https://joautotradealgo.vercel.app")
+    now_utc = datetime.now(timezone.utc)
+    prefs_list = repo.fetch_all_user_preferences()
+    if not prefs_list:
+        return 0
+
+    text = format_ob_radar_telegram_message(item, app_url)
+    sent = 0
+    for pref in prefs_list:
+        uid = str(pref["user_id"])
+        tg_enabled = bool(pref.get("telegram_enabled"))
+        chat_id = str(pref.get("telegram_chat_id") or "").strip()
+        allowed, reason = can_send_telegram_notification(
+            category="NEW_SIGNAL",
+            score=100.0,
+            min_score=0,
+            telegram_enabled=tg_enabled,
+            chat_id=chat_id,
+            now_utc=now_utc,
+            quiet_start=pref.get("quiet_hours_start"),
+            quiet_end=pref.get("quiet_hours_end"),
+            timezone_name=str(pref.get("timezone") or "Asia/Jakarta"),
+            bypass_quiet_for_active_trades=bool(pref.get("bypass_quiet_for_active_trades", True)),
+            sent_in_last_hour=0,
+            max_per_hour=999,
+            in_asset_cooldown=False,
+        )
+        if allowed:
+            if await send_telegram_message(chat_id, text):
+                sent += 1
+                repo.log_notification(
+                    user_id=uid,
+                    channel="telegram",
+                    category="SYSTEM",
+                    strategy_type="ob_radar",
+                    direction=str(item.direction),
+                )
+        else:
+            logger.debug(
+                "OB Radar Telegram skipped [%s][%s] %s: %s",
+                item.tf_group,
+                item.reaction_state,
+                item.symbol,
+                reason,
+            )
+    return sent
+

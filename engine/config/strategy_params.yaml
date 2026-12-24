@@ -1,6 +1,29 @@
-# Auto-Signal Trading — Deterministic Strategy Parameters (PRD v1.1 Lampiran A)
-# Bump `strategy_version` whenever any parameter changes so forward-test metrics stay comparable.
-strategy_version: "v1.1.0-dev.3"
+# Auto-Signal Trading — Deterministic OB Radar & Screener (No Auto-Trade / No Calls)
+# Bump `strategy_version` whenever any parameter changes.
+strategy_version: "v2.0.0-ob-radar"
+
+ob_radar:
+  enabled: true
+  disable_all_signal_calls: true        # Hard-disable all buy/sell signal publishing across all versions/profiles
+  disable_auto_trade: true              # Hard-disable auto-entry / auto-TP-SL / forward-test execution
+  tf_groups: ["2H", "H4", "D1"]         # Strictly 2h<->15m, 4h<->15m, 1d<->1h (no H1/M5)
+  ob_breaker_length: 10
+  ob_breaker_show: 3
+  ob_breaker_use_body: false
+  ob_detector_length: 5
+  ob_detector_show: 3
+  ob_detector_mitigation: "Wick"
+  smc_swing_size: 50
+  smc_internal_size: 5
+  smc_atr_len: 200
+  smc_max_per_kind: 5
+  smc_mitigation: "Close"
+  cluster_merge_tol_atr: 0.5
+  touch_lookback_bars: 16
+  bounce_min_atr: 0.25                  # Close body must clear OB edge by >= 0.25x LTF ATR
+  choch_min_atr: 0.20                   # LTF CHoCH close body must clear pivot by >= 0.20x LTF ATR
+  break_atr_mult: 0.0                   # HTF body close breaking OB edge = BROKEN
+  telegram_cooldown_minutes: 240        # Dedup per symbol + tf_group + ob_id + stage
 
 engine:
   pipeline: "v1_1"
@@ -258,42 +281,39 @@ legacy_intraday:
   version: "v1.0.0-intraday"
   top_n_liquid: 250                # only the 250 most liquid pairs by 24h quote volume (null = all pairs)
 
-# Live trend-following forward test (crypto only). Signals are stored with strategy_version = version.
+# Live trend-following forward test (disabled in v2.0.0-ob-radar: No Auto-Trade / No Calls).
 trend_live:
-  enabled: true
+  enabled: false
   version: "trend-0.1"
   strategies: ["trend_1d", "trend_4h"]
-  only_liquid: false                 # scan ALL coins; illiquid ones (24h volume < stage-1 minimum) are tier 'watchlist'
-                                     # (labelled, still notified like every trend signal)
-  max_new_per_day_per_direction: null  # null = no daily limit (number = cap per strategy/direction/24h for liquid coins)
-  display_score: 80                  # fixed board/Telegram score (trend signals are not scored)
+  only_liquid: false
+  max_new_per_day_per_direction: null
+  display_score: 80
 
-# SMC Order Block + Engulfing (Track A) / CHoCH + LTF OB (Track B) — 3-Stage Live Scanner & 16-Combo Matrix
-# Own version label (`smc-ob-0.1`) so existing v1.1 / v1.0 intraday / trend-0.1 strategies remain untouched.
+# SMC Order Block legacy call mode (disabled in v2.0.0-ob-radar: No Auto-Trade / No Calls).
 smc_ob:
-  enabled: true
+  enabled: false
   version: "smc-ob-0.1"
-  tf_pairs: ["D1_H1", "H4_M15", "H1_M5"]   # strictly 3 Cross-TF pairs (never M15->M1)
-  htf_pivot_n: 5                           # 5 left / 5 right for HTF BOS & swing TP
-  ltf_pivot_n: 3                           # 3 left / 3 right for LTF CHoCH & Swing SL
+  tf_pairs: ["D1_H1", "H4_M15", "H1_M5"]
+  htf_pivot_n: 5
+  ltf_pivot_n: 3
   max_ob_lookback_bars: 15
   min_htf_ema_bars: 200
-  max_entries_per_htf_ob: 2                # max re-entry per valid HTF OB
-  abnormal_candle_atr_mult: 2.0            # Track A: body > 2.0x ATR -> Limit at Fib 50% instead of Market
-  limit_ttl_bars: 15                       # Limit order expires -> CANCELED after 15 LTF bars
+  max_entries_per_htf_ob: 2
+  abnormal_candle_atr_mult: 2.0
+  limit_ttl_bars: 15
   touch_memory_bars: 24
-  score_normal: 85.0                       # EMA21/50/200 Full Alignment
-  score_caution: 70.0                      # EMA50/200 aligned, EMA21 Caution
-  live_track: "A"                          # A (Engulfing) | B (CHoCH + OB) — update after 16-combo matrix test
-  live_sl_mode: "SL_50_ATR"                # SL_50_ATR | SL_100_ATR
-  live_tp_mode: "TP_RR_2"                  # TP_RR_2 | TP_RR_3 | TP_RR_5 | TP_FIBO_786
-  live_publish_signals: true               # Stage 3 SIGNAL_ENTRY publish (requires migration 20261223000001_smc_ob.sql)
+  score_normal: 85.0
+  score_caution: 70.0
+  live_track: "A"
+  live_sl_mode: "SL_50_ATR"
+  live_tp_mode: "TP_RR_2"
+  live_publish_signals: false
 
-# 6-Profile SMC Track B Live Monitor & Forward-Test (Paper Trading — 3 V3 TTL + 3 V4L Conditional Multi-Layer)
-# Runs in parallel alongside all existing active strategies (including smc-ob-0.1) without altering their ON/OFF status.
+# 6-Profile SMC Track B call mode (disabled in v2.0.0-ob-radar: No Auto-Trade / No Calls).
 smc_3profile:
-  enabled: true
-  tf_pairs: ["D1_H1", "H4_M15"]            # ONLY D1_H1 and H4_M15 (never H1_M5 or M15_M1)
+  enabled: false
+  tf_pairs: ["D1_H1", "H4_M15"]
   profiles:
     - "PIVOT_50_BEP"
     - "LUX_100_OFF"
@@ -303,15 +323,15 @@ smc_3profile:
     - "LUX_100_RR3_ON_V4L"
   htf_pivot_n: 5
   ltf_pivot_n: 3
-  luxalgo_swing_length: 50                 # locked at 50 per V3/V4 brief
+  luxalgo_swing_length: 50
   luxalgo_internal_length: 5
   max_ob_lookback_bars: 15
   min_htf_ema_bars: 200
   max_entries_per_htf_ob: 2
-  limit_ttl_bars: 15                       # TTL 15 LTF bars for old 3 profiles; V4L uses Conditional Cancel (TP_HIT / HTF_INVALIDATED)
+  limit_ttl_bars: 15
   touch_memory_bars: 24
   display_score: 85.0
-  live_publish_signals: true               # requires migration 20261223000002_smc_3profile.sql
+  live_publish_signals: false
 
 # ---------------------------------------------------------------------------
 # S/R Reaction engine (RESEARCH ONLY — not used by the live runner yet).

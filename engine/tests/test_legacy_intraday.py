@@ -61,6 +61,7 @@ def test_only_top_n_liquid_pairs_are_scanned(monkeypatch, tmp_path):
 
     params = load_strategy_params()
     assert params["legacy_intraday"]["top_n_liquid"] == 250
+    params["ob_radar"]["disable_all_signal_calls"] = False
     params["legacy_intraday"]["enabled"] = True
     params["legacy_intraday"]["top_n_liquid"] = 3
     params["trend_live"]["enabled"] = False
