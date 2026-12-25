@@ -1,0 +1,42 @@
+# Git & editor metadata
+.git
+.github
+.gitignore
+.agents
+.vscode
+.idea
+
+# Non-engine workspace directories (never needed inside engine container)
+web
+docs
+supabase
+
+# Python caches, test & research directories (not imported at runtime)
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.venv
+venv
+engine/.venv
+engine/tests
+engine/research
+
+# Runtime data & local artifacts (mounted via volume ./engine/data:/app/data)
+engine/data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.parquet
+*.csv
+*.log
+
+# Secrets & docs
+.env
+.env.*
+*.md
