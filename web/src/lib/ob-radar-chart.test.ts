@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   OB_SEMANTIC_COLORS,
+  buildOverlapBoundedLtfObZones,
   computeWheelZoomScale,
   getDynamicPricePrecision,
   getObSemanticColor,
@@ -78,4 +79,66 @@ test("ALGO/USDT 2H edge-trimmed OB overlap: 3/3 Bullish clipped [min(low), min(h
   assert.equal(bearTrimmed[0].high, 0.1173);
   assert.equal(bearTrimmed[0].score, 2);
   assert.equal(bearTrimmed[0].isLockedFirstHit, true);
+});
+
+test("LTF OB overlap-bounded zone: BIO/USDT 2H<->15M target Foto #3, ALGO/USDT Bullish, and SOL/USDT single fallback", () => {
+  // 1) BIO/USDT (2H <-> 15M Bearish): extreme overlapping LTF cluster + separate lower BOS block
+  const bioHtf = [
+    {
+      low: 0.01299,
+      high: 0.01327,
+      direction: "BEARISH" as const,
+      label: "★ LOCK • HTF OB 2/3",
+      kind: "htf" as const,
+      isLockedFirstHit: true,
+    },
+  ];
+  const bioLtf = buildOverlapBoundedLtfObZones(
+    [
+      { low: 0.01320, high: 0.01325, direction: "BEARISH", sources: ["SMC_LUXALGO"], originTsMs: 1000 },
+      { low: 0.01314, high: 0.01325, direction: "BEARISH", sources: ["OB_DETECTOR"], originTsMs: 1010 },
+      { low: 0.01310, high: 0.01325, direction: "BEARISH", sources: ["OB_BREAKER"], originTsMs: 1020 },
+      // Separate lower BOS/CHoCH block — MUST NOT drag the extreme zone down
+      { low: 0.01294, high: 0.01307, direction: "BEARISH", sources: ["OB_BREAKER"], originTsMs: 1050 },
+    ],
+    bioHtf
+  );
+  assert.equal(bioLtf.length, 1);
+  assert.equal(bioLtf[0].high, 0.01325);
+  assert.equal(bioLtf[0].low, 0.01314);
+  assert.ok(bioLtf[0].overlapNote?.startsWith("Overlap:"));
+
+  // 2) ALGO/USDT (2H <-> 15M Bullish): extreme lower overlap cluster + separate upper BOS block
+  const algoHtf = [
+    {
+      low: 0.1048,
+      high: 0.1080,
+      direction: "BULLISH" as const,
+      label: "★ LOCK • HTF OB 3/3",
+      kind: "htf" as const,
+      isLockedFirstHit: true,
+    },
+  ];
+  const algoLtf = buildOverlapBoundedLtfObZones(
+    [
+      { low: 0.1050, high: 0.1060, direction: "BULLISH", sources: ["OB_BREAKER"], originTsMs: 2000 },
+      { low: 0.1050, high: 0.1068, direction: "BULLISH", sources: ["OB_DETECTOR"], originTsMs: 2010 },
+      { low: 0.1050, high: 0.1076, direction: "BULLISH", sources: ["SMC_LUXALGO"], originTsMs: 2020 },
+      // Separate higher BOS block — MUST NOT drag zone up
+      { low: 0.1095, high: 0.1105, direction: "BULLISH", sources: ["OB_BREAKER"], originTsMs: 2050 },
+    ],
+    algoHtf
+  );
+  assert.equal(algoLtf.length, 1);
+  assert.equal(algoLtf[0].low, 0.1050);
+  assert.equal(algoLtf[0].high, 0.1068);
+
+  // 3) SOL/USDT (H4 <-> 15M): single LTF OB without overlap -> fallback preserves single OB unchanged
+  const solLtf = buildOverlapBoundedLtfObZones(
+    [{ low: 142.5, high: 144.0, direction: "BULLISH", sources: ["SMC_LUXALGO"], originTsMs: 3000 }],
+    []
+  );
+  assert.equal(solLtf.length, 1);
+  assert.equal(solLtf[0].low, 142.5);
+  assert.equal(solLtf[0].high, 144.0);
 });

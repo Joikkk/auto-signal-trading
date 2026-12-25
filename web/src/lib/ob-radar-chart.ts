@@ -239,6 +239,174 @@ export function trimOverlappingObBoxes(boxes: RawObBox[]): RawObBox[] {
   return out;
 }
 
+/**
+ * LTF OB Overlap-Bounded Zone Builder (UI/overlay-only, target Foto #3 BIOUSDT 15M):
+ * - Detects overlapping same-direction LTF OB candidates around the extreme/HTF area.
+ * - Unifies each direct-overlap cluster into 1 measured zone bounded by the last relevant overlap:
+ *     * Bearish: `top = max(high)` of cluster, `bottom = min(max(a.low, b.low))` across overlapping pairs
+ *       (e.g. BIOUSDT 15M: [0.01320-0.01325] + [0.01314-0.01325] + [0.01310-0.01325] -> [0.01314-0.01325],
+ *        never dragged down to a lower BOS/CHoCH base like 0.01294-0.01307).
+ *     * Bullish: `bottom = min(low)` of cluster, `top = max(min(a.high, b.high))` across overlapping pairs.
+ * - When an HTF-overlapping extreme LTF cluster exists, excludes non-overlapping lower BOS/CHoCH boxes
+ *   unless explicitly flagged `isPostChochFresh`.
+ * - Fallback: if no overlap exists, returns the single LTF OB unchanged (never blanks the chart).
+ */
+export function buildOverlapBoundedLtfObZones(
+  boxes: RawObBox[],
+  htfBoxes: ObZoneOverlay[] = []
+): RawObBox[] {
+  const valid = boxes.filter(
+    (b) => Number.isFinite(b.low) && Number.isFinite(b.high) && b.high > b.low
+  );
+  if (!valid.length) return [];
+
+  const seen = new Set<string>();
+  const dedup: RawObBox[] = [];
+  for (const b of valid) {
+    const key = `${b.direction}|${b.low.toFixed(6)}|${b.high.toFixed(6)}|${b.originTsMs ?? 0}|${shortSourceLabel(b)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dedup.push({ ...b });
+  }
+
+  // Anchor extreme blocks first: highest `high` for BEARISH, lowest `low` for BULLISH
+  dedup.sort((a, b) => {
+    if (a.direction === b.direction) {
+      return a.direction === "BEARISH" ? b.high - a.high : a.low - b.low;
+    }
+    return (b.originTsMs ?? 0) - (a.originTsMs ?? 0);
+  });
+
+  const used = new Array<boolean>(dedup.length).fill(false);
+  const clusters: Array<{ box: RawObBox; memberCount: number }> = [];
+
+  for (let i = 0; i < dedup.length; i++) {
+    if (used[i]) continue;
+    used[i] = true;
+    const anchor = dedup[i];
+    const grp: RawObBox[] = [anchor];
+
+    for (let j = i + 1; j < dedup.length; j++) {
+      if (used[j]) continue;
+      const cand = dedup[j];
+      if (cand.direction !== anchor.direction) continue;
+      // Direct overlap with extreme anchor ONLY (prevents chaining down to lower BOS/CHoCH base)
+      if (cand.low <= anchor.high && cand.high >= anchor.low) {
+        used[j] = true;
+        grp.push(cand);
+      }
+    }
+
+    const tags: string[] = [];
+    const srcSet = new Set<string>();
+    const ovIds: string[] = [];
+    for (const item of grp) {
+      const t = shortSourceLabel(item);
+      if (!tags.includes(t)) tags.push(t);
+      for (const s of item.sources) srcSet.add(s);
+      if (item.obId && item.obId !== anchor.obId) ovIds.push(item.obId);
+    }
+
+    const score = Math.min(3, Math.max(1, srcSet.size, ...grp.map((g) => g.score ?? 1)));
+    const isPostChochFresh = grp.some((g) => Boolean(g.isPostChochFresh));
+    const origins = grp.map((g) => g.originTsMs).filter((t): t is number => typeof t === "number" && t > 0);
+    const originTsMs = origins.length > 0 ? Math.min(...origins) : anchor.originTsMs ?? null;
+
+    if (grp.length === 1) {
+      clusters.push({
+        memberCount: 1,
+        box: {
+          ...anchor,
+          sources: Array.from(srcSet).sort(),
+          score,
+          isPostChochFresh,
+          originTsMs,
+        },
+      });
+      continue;
+    }
+
+    // Compute pairwise overlap bounds across all overlapping pairs in the cluster
+    const pairOverlapLows: number[] = [];
+    const pairOverlapHighs: number[] = [];
+    for (let a = 0; a < grp.length; a++) {
+      for (let b = a + 1; b < grp.length; b++) {
+        const lo = Math.max(grp[a].low, grp[b].low);
+        const hi = Math.min(grp[a].high, grp[b].high);
+        if (hi > lo) {
+          pairOverlapLows.push(lo);
+          pairOverlapHighs.push(hi);
+        }
+      }
+    }
+
+    const lows = grp.map((g) => g.low);
+    const highs = grp.map((g) => g.high);
+    let tLow: number;
+    let tHigh: number;
+
+    if (anchor.direction === "BEARISH") {
+      tHigh = Math.max(...highs);
+      // Lowest boundary where >=2 blocks still overlap (last relevant overlap bottom)
+      tLow = pairOverlapLows.length > 0 ? Math.min(...pairOverlapLows) : Math.max(...lows);
+      if (tLow >= tHigh) tLow = Math.min(...lows);
+    } else {
+      tLow = Math.min(...lows);
+      // Highest boundary where >=2 blocks still overlap (last relevant overlap top)
+      tHigh = pairOverlapHighs.length > 0 ? Math.max(...pairOverlapHighs) : Math.min(...highs);
+      if (tHigh <= tLow) tHigh = Math.max(...highs);
+    }
+
+    const existingNote = grp.map((g) => g.overlapNote).find((n) => Boolean(n && n.length > 0));
+    const overlapNote = existingNote || (tags.length > 1 ? `Overlap: ${tags.join(" + ")}` : "");
+
+    clusters.push({
+      memberCount: grp.length,
+      box: {
+        obId: anchor.obId,
+        low: tLow,
+        high: tHigh,
+        direction: anchor.direction,
+        sources: Array.from(srcSet).sort(),
+        sourceTag: tags.join(" + "),
+        originTsMs,
+        isBreaker: grp.some((g) => Boolean(g.isBreaker)),
+        isLockedFirstHit: false,
+        isPostChochFresh,
+        overlapNote,
+        overlapsWith: ovIds,
+        score,
+      },
+    });
+  }
+
+  // Prefer extreme HTF-intersecting overlap clusters so separate lower BOS/CHoCH blocks
+  // don't clutter the extreme LTF OB zone; keep fallback if none intersect HTF.
+  if (htfBoxes.length > 0) {
+    const intersectsHtf = (b: RawObBox) =>
+      htfBoxes.some((h) => h.direction === b.direction && b.low <= h.high && b.high >= h.low);
+
+    const htfOverlapClusters = clusters.filter((c) => c.memberCount >= 2 && intersectsHtf(c.box));
+    if (htfOverlapClusters.length > 0) {
+      const kept = htfOverlapClusters.map((c) => c.box);
+      // Preserve distinct fresh post-CHoCH LTF OBs that are separate from the extreme cluster
+      for (const c of clusters) {
+        if (c.box.isPostChochFresh && !kept.includes(c.box) && intersectsHtf(c.box)) {
+          kept.push(c.box);
+        }
+      }
+      return kept;
+    }
+
+    const htfSingle = clusters.filter((c) => intersectsHtf(c.box));
+    if (htfSingle.length > 0) {
+      return htfSingle.map((c) => c.box);
+    }
+  }
+
+  return clusters.map((c) => c.box);
+}
+
 function payloadToRaw(b: ObRadarBoxPayload, fallbackSources: string[] = ["OB"]): RawObBox {
   return {
     obId: b.ob_id,
@@ -385,7 +553,7 @@ export function buildRadarChartState(
     };
   });
 
-  // 3. Edge-Trimmed LTF OB overlays (includes ALL Post-CHoCH Fresh LTF OBs)
+  // 3. Overlap-Bounded LTF OB overlays (HTF OB left untouched; fallback to single LTF OB if no overlap)
   const rawLtf: RawObBox[] = [];
   const ltfBoxesPayload = primary.checklist_json?.ltf_ob_boxes;
   if (Array.isArray(ltfBoxesPayload) && ltfBoxesPayload.length > 0) {
@@ -395,8 +563,8 @@ export function buildRadarChartState(
   } else if (primary.checklist_json?.ltf_ob) {
     rawLtf.push(payloadToRaw(primary.checklist_json.ltf_ob));
   }
-  const trimmedLtf = trimOverlappingObBoxes(rawLtf);
-  const ltfBoxes: ObZoneOverlay[] = trimmedLtf.map((m) => {
+  const boundedLtf = buildOverlapBoundedLtfObZones(rawLtf, htfBoxes);
+  const ltfBoxes: ObZoneOverlay[] = boundedLtf.map((m) => {
     const srcTag = shortSourceLabel(m);
     const freshTag = m.isPostChochFresh ? " • Fresh Post-CHoCH" : "";
     const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
