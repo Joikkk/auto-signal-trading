@@ -141,4 +141,26 @@ test("LTF OB overlap-bounded zone: BIO/USDT 2H<->15M target Foto #3, ALGO/USDT B
   assert.equal(solLtf.length, 1);
   assert.equal(solLtf[0].low, 142.5);
   assert.equal(solLtf[0].high, 144.0);
+
+  // 4) BIO/USDT Foto #2 exact DB payload: engine already pre-trimmed 3 overlapping LTF OBs to 0.01320-0.01327
+  //    with rawLow=0.01314, rawHigh=0.01327 -> UI restores 0.01314-0.01327 (matching the blue target box!)
+  const bioPreTrimmed = buildOverlapBoundedLtfObZones(
+    [
+      {
+        low: 0.01320,
+        high: 0.01327,
+        rawLow: 0.01314,
+        rawHigh: 0.01327,
+        trimmed: true,
+        direction: "BEARISH",
+        sources: ["SMC_LUXALGO", "OB_BREAKER", "OB_DETECTOR"],
+        overlapNote: "Overlap: LuxSMC-Int + OB&Brk-ob + VolOB-volume_pivot",
+        originTsMs: 1000,
+      },
+    ],
+    bioHtf
+  );
+  assert.equal(bioPreTrimmed.length, 1);
+  assert.equal(bioPreTrimmed[0].low, 0.01314);
+  assert.equal(bioPreTrimmed[0].high, 0.01327);
 });

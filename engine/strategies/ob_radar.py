@@ -633,15 +633,36 @@ def trim_overlapping_ob(
         else:
             lows = [float(o.low) for o in grp]
             highs = [float(o.high) for o in grp]
-            if anchor.direction == "BULLISH":
-                # Support: outer bottom min(low) up to last overlap boundary min(high)
+            if prefix == "LTF":
+                # LTF OB overlap-bounded zone: outer extreme to last relevant pairwise overlap boundary
+                pair_lows: list[float] = []
+                pair_highs: list[float] = []
+                for a_idx in range(len(grp)):
+                    for b_idx in range(a_idx + 1, len(grp)):
+                        lo = max(float(grp[a_idx].low), float(grp[b_idx].low))
+                        hi = min(float(grp[a_idx].high), float(grp[b_idx].high))
+                        if hi > lo:
+                            pair_lows.append(lo)
+                            pair_highs.append(hi)
+                if anchor.direction == "BEARISH":
+                    t_high = max(highs)
+                    t_low = min(pair_lows) if pair_lows else max(lows)
+                    if t_low >= t_high:
+                        t_low = min(lows)
+                else:
+                    t_low = min(lows)
+                    t_high = max(pair_highs) if pair_highs else min(highs)
+                    if t_high <= t_low:
+                        t_high = max(highs)
+            elif anchor.direction == "BULLISH":
+                # HTF Support: outer bottom min(low) up to last overlap boundary min(high)
                 t_low = min(lows)
                 t_high = min(highs)
                 if t_high <= t_low:
                     sorted_hi = sorted(highs)
                     t_high = next((h for h in sorted_hi if h > t_low), max(highs))
             else:
-                # Resistance: last overlap boundary max(low) up to outer top max(high)
+                # HTF Resistance: last overlap boundary max(low) up to outer top max(high)
                 t_high = max(highs)
                 t_low = max(lows)
                 if t_low >= t_high:

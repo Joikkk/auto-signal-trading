@@ -62,6 +62,9 @@ export interface RawObBox {
   isBreaker?: boolean;
   isLockedFirstHit?: boolean;
   isPostChochFresh?: boolean;
+  trimmed?: boolean;
+  rawLow?: number;
+  rawHigh?: number;
   overlapNote?: string;
   overlapsWith?: string[];
   score?: number;
@@ -313,10 +316,35 @@ export function buildOverlapBoundedLtfObZones(
     const originTsMs = origins.length > 0 ? Math.min(...origins) : anchor.originTsMs ?? null;
 
     if (grp.length === 1) {
+      let resolvedLow = anchor.low;
+      let resolvedHigh = anchor.high;
+
+      // If engine already pre-trimmed an overlapping LTF OB cluster using strict `max(low)` / `min(high)`,
+      // restore the overlap-bounded span from `rawLow`/`rawHigh` (safely bounded within HTF OB so it
+      // matches the full overlap zone like BIOUSDT 0.01314-0.01327 without bleeding into lower BOS).
+      if (anchor.trimmed && anchor.overlapNote) {
+        const matchingHtf = htfBoxes.find(
+          (h) => h.direction === anchor.direction && anchor.low <= h.high && anchor.high >= h.low
+        );
+        if (anchor.direction === "BEARISH" && anchor.rawLow != null && Number.isFinite(anchor.rawLow) && anchor.rawLow < anchor.low) {
+          resolvedLow = matchingHtf ? Math.max(matchingHtf.low, anchor.rawLow) : anchor.rawLow;
+          if (anchor.rawHigh != null && Number.isFinite(anchor.rawHigh)) {
+            resolvedHigh = Math.max(anchor.high, anchor.rawHigh);
+          }
+        } else if (anchor.direction === "BULLISH" && anchor.rawHigh != null && Number.isFinite(anchor.rawHigh) && anchor.rawHigh > anchor.high) {
+          resolvedHigh = matchingHtf ? Math.min(matchingHtf.high, anchor.rawHigh) : anchor.rawHigh;
+          if (anchor.rawLow != null && Number.isFinite(anchor.rawLow)) {
+            resolvedLow = Math.min(anchor.low, anchor.rawLow);
+          }
+        }
+      }
+
       clusters.push({
-        memberCount: 1,
+        memberCount: anchor.trimmed && anchor.overlapNote ? Math.max(2, score) : 1,
         box: {
           ...anchor,
+          low: resolvedLow,
+          high: resolvedHigh,
           sources: Array.from(srcSet).sort(),
           score,
           isPostChochFresh,
@@ -412,6 +440,9 @@ function payloadToRaw(b: ObRadarBoxPayload, fallbackSources: string[] = ["OB"]):
     obId: b.ob_id,
     low: Number(b.low),
     high: Number(b.high),
+    rawLow: b.raw_low != null && Number.isFinite(Number(b.raw_low)) ? Number(b.raw_low) : undefined,
+    rawHigh: b.raw_high != null && Number.isFinite(Number(b.raw_high)) ? Number(b.raw_high) : undefined,
+    trimmed: Boolean(b.trimmed),
     direction: b.direction,
     sources: Array.isArray(b.sources_hit) && b.sources_hit.length > 0 ? b.sources_hit : b.source ? [b.source] : fallbackSources,
     sourceTag: b.source_tag,
