@@ -379,7 +379,7 @@ async def dispatch_ob_radar_transition_alert(
             in_asset_cooldown=False,
         )
         if allowed:
-            if await send_telegram_message(chat_id, text):
+            if await send_telegram_message(chat_id, text, parse_mode="HTML"):
                 sent += 1
                 repo.log_notification(
                     user_id=uid,

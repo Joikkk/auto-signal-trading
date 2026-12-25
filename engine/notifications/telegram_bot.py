@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 import os
 from datetime import datetime
@@ -124,61 +125,137 @@ def format_signal_outcome_telegram_message(
     )
 
 
+def _fmt_px_compact(v: float | None) -> str:
+    if v is None:
+        return "-"
+    val = float(v)
+    abs_v = abs(val)
+    if abs_v >= 1000:
+        return f"{val:.2f}".rstrip("0").rstrip(".")
+    if abs_v >= 1:
+        return f"{val:.4f}".rstrip("0").rstrip(".")
+    if abs_v >= 0.01:
+        return f"{val:.5f}".rstrip("0").rstrip(".")
+    if abs_v >= 0.0001:
+        return f"{val:.6f}".rstrip("0").rstrip(".")
+    return f"{val:.8f}".rstrip("0").rstrip(".")
+
+
+def _short_ema_label(alignment: str | None) -> str:
+    a = (alignment or "").upper()
+    if a == "BULL_FULL":
+        return "EMA Bull"
+    if a == "BULL_CAUTION":
+        return "EMA Bull*"
+    if a == "BEAR_FULL":
+        return "EMA Bear"
+    if a == "BEAR_CAUTION":
+        return "EMA Bear*"
+    return "EMA Mix"
+
+
+def _short_kumo_label(ichimoku: dict[str, Any] | None) -> str:
+    ichi = ichimoku or {}
+    pos = str(ichi.get("price_vs_kumo") or "").upper()
+    if pos == "ABOVE_KUMO":
+        return "Above Kumo"
+    if pos == "BELOW_KUMO":
+        return "Below Kumo"
+    if pos == "INSIDE_KUMO":
+        return "In Kumo"
+    ctx = str(ichi.get("context") or "").lower()
+    if "atas" in ctx:
+        return "Above Kumo"
+    if "bawah" in ctx:
+        return "Below Kumo"
+    if "dalam" in ctx:
+        return "In Kumo"
+    return "Kumo -"
+
+
 def format_ob_radar_telegram_message(
     item: Any,
     app_base_url: str,
 ) -> str:
     """
-    Formats a strictly non-call OB Radar transition alert for Telegram:
-      - Tags: `[2H][BOUNCE]`, `[H4][BOUNCE]`, `[D1][BOUNCE]`
-              `[2H][BOUNCE_WITH_CHOCH]`, `[H4][BOUNCE_WITH_CHOCH]`, `[D1][BOUNCE_WITH_CHOCH]`
-      - Full checklist: Group/TF + LTF pair, OB Score (X/3), Reaction State, Trend (EMA+Ichimoku+ADX),
-        Stoch RSI, Context Hint (non-call), and disclaimer.
+    Formats a concise HTML non-call OB Radar alert for Telegram (`parse_mode="HTML"`):
+      - With CHoCH (`BOUNCE_WITH_CHOCH`): 🔥 header + CHoCH price/ATR
+      - Without CHoCH (`BOUNCE`): 🔔 header + Wait CHoCH LTF
+      - Includes compact Trend summary, clickable Chart link, and disclaimer footer.
     """
-    tag = f"[{item.tf_group}][{item.reaction_state}]"
-    icon = "🔥" if item.reaction_state == "BOUNCE_WITH_CHOCH" else "🔔"
-    dir_lbl = "BULLISH OB" if item.direction == "BULLISH" else "BEARISH OB"
-    sources_str = ", ".join(item.sources_hit)
-    choch_line = (
-        f"\n✅ LTF CHoCH ({item.ltf.upper()}): {item.choch_level:.6g} (+{item.choch_atr_dist:.2f} ATR)"
-        if item.choch_level is not None and item.choch_atr_dist is not None
-        else ""
-    )
-    ichi_ctx = (item.ichimoku or {}).get("context", "-")
-    chart_url = (
+    is_choch = item.reaction_state == "BOUNCE_WITH_CHOCH"
+    sym = html.escape(str(item.symbol))
+    group_tf = html.escape(str(item.tf_group))
+    ob_dir_title = "Bullish" if str(item.direction).upper() == "BULLISH" else "Bearish"
+    score = int(item.ob_score)
+
+    ob_low = _fmt_px_compact(item.ob_low)
+    ob_high = _fmt_px_compact(item.ob_high)
+    price = _fmt_px_compact(item.last_price)
+
+    trend_raw = str(item.trend_label or "SIDEWAYS").upper()
+    trend_short = "Up" if trend_raw == "UP" else "Down" if trend_raw == "DOWN" else "Sideways"
+    ema_short = html.escape(_short_ema_label(getattr(item, "ema_alignment", None)))
+    adx_val = f"{float(item.adx):.0f}" if item.adx is not None else "-"
+    kumo_short = html.escape(_short_kumo_label(getattr(item, "ichimoku", None)))
+    stoch_k = f"{float(item.stoch_rsi_k):.0f}" if item.stoch_rsi_k is not None else "-"
+    stoch_d = f"{float(item.stoch_rsi_d):.0f}" if item.stoch_rsi_d is not None else "-"
+
+    chart_url_raw = (
         f"{app_base_url.rstrip('/')}/chart/{item.symbol}"
         f"?market=crypto&tf={item.htf}"
         f"&obLow={item.ob_low}&obHigh={item.ob_high}"
         f"&obDir={item.direction}&obTs={item.origin_ts_ms}"
         f"&obTf={item.tf_group}_{item.ltf.upper()}"
     )
-    return (
-        f"{icon} {tag} {item.symbol} — {dir_lbl}\n"
-        f"• Group/TF: {item.tf_group} ({item.htf.upper()} ↔ {item.ltf.upper()})\n"
-        f"• OB Score: {item.ob_score}/3 ({sources_str})\n"
-        f"• Area OB: {item.ob_low:.6g} – {item.ob_high:.6g} | Harga: {item.last_price:.6g}\n"
-        f"• State: {item.reaction_state}"
-        f"{choch_line}\n"
-        f"• Trend: {item.trend_label} | EMA: {item.ema_alignment} | ADX: {item.adx:.1f} (+DI {item.plus_di:.1f} / -DI {item.minus_di:.1f})\n"
-        f"• Ichimoku: {ichi_ctx}\n"
-        f"• Stoch RSI: K {item.stoch_rsi_k:.1f} / D {item.stoch_rsi_d:.1f} ({item.stoch_rsi_label})\n"
-        f"• Context: {item.context_hint}\n"
-        f"🔗 Chart: {chart_url}\n"
-        f"{DISCLAIMER}"
+    chart_url = html.escape(chart_url_raw, quote=True)
+
+    if is_choch:
+        choch_px = _fmt_px_compact(item.choch_level)
+        choch_atr = (
+            f"+{float(item.choch_atr_dist):.2f} ATR"
+            if item.choch_atr_dist is not None
+            else "-"
+        )
+        header = f"🔥 <b>{sym}</b> · {group_tf} · {ob_dir_title} OB (<code>{score}/3</code> · CHoCH ✅)"
+        zone_line = (
+            f"• Zone: <code>{ob_low}–{ob_high}</code> | Px: <code>{price}</code> | "
+            f"CHoCH: <code>{choch_px}</code> ({html.escape(choch_atr)})"
+        )
+    else:
+        header = f"🔔 <b>{sym}</b> · {group_tf} · {ob_dir_title} OB (<code>{score}/3</code> · Bounce)"
+        zone_line = f"• Zone: <code>{ob_low}–{ob_high}</code> | Px: <code>{price}</code> | Wait CHoCH LTF"
+
+    trend_line = (
+        f"• Trend: {trend_short} ({ema_short}, ADX <code>{adx_val}</code>, "
+        f"{kumo_short}, Stoch <code>{stoch_k}/{stoch_d}</code>)"
     )
+    chart_line = f'• <a href="{chart_url}">Chart</a>'
+    footer = "<i>Bukan rekomendasi investasi.</i>"
+
+    return f"{header}\n{zone_line}\n{trend_line}\n{chart_line}\n\n{footer}"
 
 
-async def send_telegram_message(chat_id: str, text: str) -> bool:
+async def send_telegram_message(
+    chat_id: str,
+    text: str,
+    *,
+    parse_mode: str | None = None,
+) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or not chat_id:
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                url,
-                json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-            )
+            resp = await client.post(url, json=payload)
             if resp.status_code != 200:
                 logger.warning("Telegram sendMessage failed (%d): %s", resp.status_code, resp.text[:200])
                 return False

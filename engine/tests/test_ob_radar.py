@@ -219,13 +219,18 @@ def test_per_timeframe_grouping_and_pinning_order() -> None:
     assert [x.symbol for x in grouped["2H"]] == ["HHH"]
     assert [x.symbol for x in grouped["D1"]] == ["III"]
 
-    # Telegram format tags check
+    # Telegram concise HTML format + footer check (with & without CHoCH)
     msg_2h = format_ob_radar_telegram_message(grouped["2H"][0], "https://app.example")
     msg_d1 = format_ob_radar_telegram_message(grouped["D1"][0], "https://app.example")
-    assert "[2H][BOUNCE]" in msg_2h
-    assert "[D1][BOUNCE_WITH_CHOCH]" in msg_d1
-    assert "OB Score: 2/3" in msg_2h
-    assert "Stoch RSI:" in msg_d1
+    assert "🔔 <b>HHH</b> · 2H · Bullish OB (<code>2/3</code> · Bounce)" in msg_2h
+    assert "Wait CHoCH LTF" in msg_2h
+    assert "🔥 <b>III</b> · D1 · Bullish OB (<code>3/3</code> · CHoCH ✅)" in msg_d1
+    assert "CHoCH: <code>103</code> (+0.40 ATR)" in msg_d1
+    assert "Stoch <code>18/22</code>" in msg_d1
+    assert '<a href="https://app.example/chart/III' in msg_d1
+    assert "&amp;obLow=" in msg_d1
+    assert "<i>Bukan rekomendasi investasi.</i>" in msg_2h
+    assert "<i>Bukan rekomendasi investasi.</i>" in msg_d1
 
 
 def test_telegram_anti_spam_dedup_and_stage_transitions() -> None:
