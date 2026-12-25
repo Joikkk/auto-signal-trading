@@ -223,8 +223,9 @@ def test_per_timeframe_grouping_and_pinning_order() -> None:
     msg_2h = format_ob_radar_telegram_message(grouped["2H"][0], "https://app.example")
     msg_d1 = format_ob_radar_telegram_message(grouped["D1"][0], "https://app.example")
     assert "🔔 <b>HHH</b> · 2H · Bullish OB (<code>2/3</code> · Bounce)" in msg_2h
+    assert "1/2" not in msg_2h and "2/2" not in msg_2h
     assert "Wait CHoCH LTF" in msg_2h
-    assert "🔥 <b>III</b> · D1 · Bullish OB (<code>3/3</code> · CHoCH ✅)" in msg_d1
+    assert "🔥 <b>III</b> · D1 · Bullish OB (<code>3/3</code> · CHoCH <code>1/2</code> ✅)" in msg_d1
     assert "CHoCH: <code>103</code> (+0.40 ATR)" in msg_d1
     assert "Stoch <code>18/22</code>" in msg_d1
     assert '<a href="https://app.example/chart/III' in msg_d1
@@ -784,6 +785,121 @@ def test_algo_usdt_2h_edge_trimmed_ob_1_2_3_indicators_and_keep_lock() -> None:
     assert distant["high"] == pytest.approx(0.1220)
     assert distant["ob_score"] == 1
     assert distant["trimmed"] is False
+
+
+def test_ltf_choch_pending_atr_confirms_on_bar_2_and_rejects_fakeout() -> None:
+    """
+    BIO/USDT 15M pattern:
+    - Bar 1 closes thinly below pivot low (< 0.20 ATR) -> enters pending_break.
+    - Bar 2 plunges strongly below pivot (>= 0.20 ATR) -> confirms CHoCH!
+    - If instead Bar 2 closes back above pivot -> fakeout is cancelled (not confirmed).
+    """
+    from engine.strategies.ob_radar import evaluate_ltf_choch_state_machine
+
+    # Uptrend into bearish OB at ~108, swing low at index 10 (~105.0 - 0.15 = 104.85)
+    base_closes = [
+        100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0,
+        106.2, 105.6, 105.0, 106.0, 107.2, 108.0,  # idx 13 touches bearish OB [107.5, 109.0]
+        106.5, 105.5,
+    ]
+    # Bar 16: closes thinly below swing low (104.80 vs ~104.85, dist=0.05 < 0.20*1.0=0.20)
+    # Bar 17: plunges to 104.20 (dist=0.65 >= 0.20 ATR) -> should confirm!
+    df_confirm = _make_df(base_closes + [104.80, 104.20], spread=0.15)
+    res_ok = evaluate_ltf_choch_state_machine(
+        df_confirm,
+        direction="BEARISH",
+        touch_idx=13,
+        ltf_atr=1.0,
+        ob_low=107.5,
+        ob_high=109.0,
+        choch_min_atr=0.20,
+        pending_max_bars=3,
+    )
+    assert res_ok.confirmed is True
+    assert res_ok.choch_atr_dist is not None and res_ok.choch_atr_dist >= 0.20
+
+    # Fakeout: Bar 16 closes thinly below pivot (104.80), Bar 17 bounces back above pivot (105.40)
+    df_fakeout = _make_df(base_closes + [104.80, 105.40], spread=0.15)
+    res_fake = evaluate_ltf_choch_state_machine(
+        df_fakeout,
+        direction="BEARISH",
+        touch_idx=13,
+        ltf_atr=1.0,
+        ob_low=107.5,
+        ob_high=109.0,
+        choch_min_atr=0.20,
+        pending_max_bars=3,
+    )
+    assert res_fake.confirmed is False
+
+
+def test_two_belt_choch_1of2_and_2of2_and_plain_bounce() -> None:
+    """
+    Order-agnostic 2-belt CHoCH:
+    - 0/2 -> plain BOUNCE (choch_badge=None, no 1/2 or 2/2 in Telegram).
+    - 1/2 (HTF_SMC only or LTF_ATR only) -> BOUNCE_WITH_CHOCH, badge '1/2'.
+    - 2/2 (HTF_SMC + LTF_ATR) -> BOUNCE_WITH_CHOCH, badge '2/2' + 'HTF+LTF' in Telegram.
+    """
+    def _mk_item(state: str, choch_score: int, choch_sources: list[str]) -> ObRadarItem:
+        return ObRadarItem(
+            radar_key="BIOUSDT:2H:BEARISH",
+            ob_id="ob-bio-2h",
+            symbol="BIOUSDT",
+            tf_group="2H",
+            htf="2h",
+            ltf="15m",
+            direction="BEARISH",
+            ob_score=2,
+            sources_hit=[OB_SOURCE_DETECTOR, OB_SOURCE_LUXALGO],
+            reaction_state=state,
+            is_breaker=False,
+            ob_low=0.01314,
+            ob_high=0.01327,
+            origin_ts_ms=1_700_000_000_000,
+            last_price=0.01300,
+            htf_atr=0.00025,
+            ltf_atr=0.00010,
+            bounce_atr_dist=0.56,
+            choch_level=0.01305 if choch_score > 0 else None,
+            choch_ts_ms=1_700_000_900_000 if choch_score > 0 else None,
+            choch_atr_dist=0.35 if choch_score > 0 else None,
+            trend_label="DOWN",
+            ema_21=0.01310,
+            ema_50=0.01320,
+            ema_200=0.01350,
+            ema_alignment="BEAR_FULL",
+            adx=25.0,
+            plus_di=14.0,
+            minus_di=28.0,
+            adx_regime="STRONG_TREND",
+            ichimoku={"context": "Di bawah Kumo merah"},
+            stoch_rsi_k=78.0,
+            stoch_rsi_d=72.0,
+            stoch_rsi_label="OVERBOUGHT",
+            context_hint="Pantulan bearish OB",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            choch_score=choch_score,
+            choch_sources=choch_sources,
+        )
+
+    item_bounce = _mk_item("BOUNCE", 0, [])
+    row_bounce = item_bounce.to_db_row()
+    assert row_bounce["checklist_json"]["choch_score"] == 0
+    assert row_bounce["checklist_json"]["choch_badge"] is None
+    msg_bounce = format_ob_radar_telegram_message(item_bounce, "https://app.example")
+    assert "Bounce)" in msg_bounce
+    assert "1/2" not in msg_bounce and "2/2" not in msg_bounce
+
+    item_htf_only = _mk_item("BOUNCE_WITH_CHOCH", 1, ["HTF_SMC"])
+    assert item_htf_only.to_db_row()["checklist_json"]["choch_badge"] == "1/2"
+    msg_htf = format_ob_radar_telegram_message(item_htf_only, "https://app.example")
+    assert "CHoCH <code>1/2</code> HTF ✅" in msg_htf
+
+    item_both = _mk_item("BOUNCE_WITH_CHOCH", 2, ["HTF_SMC", "LTF_ATR"])
+    assert item_both.to_db_row()["checklist_json"]["choch_badge"] == "2/2"
+    msg_both = format_ob_radar_telegram_message(item_both, "https://app.example")
+    assert "CHoCH <code>2/2</code> HTF+LTF ✅" in msg_both
+
 
 
 

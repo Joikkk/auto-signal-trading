@@ -211,13 +211,25 @@ def format_ob_radar_telegram_message(
     chart_url = html.escape(chart_url_raw, quote=True)
 
     if is_choch:
+        choch_score = int(getattr(item, "choch_score", 0) or 0)
+        if choch_score <= 0:
+            choch_score = 1
+        choch_sources = list(getattr(item, "choch_sources", None) or [])
+        belt_tags = [
+            "HTF" if s == "HTF_SMC" else "LTF" if s == "LTF_ATR" else s
+            for s in choch_sources
+        ]
+        belt_suffix = f" {'+'.join(belt_tags)}" if belt_tags else ""
         choch_px = _fmt_px_compact(item.choch_level)
         choch_atr = (
             f"+{float(item.choch_atr_dist):.2f} ATR"
             if item.choch_atr_dist is not None
             else "-"
         )
-        header = f"🔥 <b>{sym}</b> · {group_tf} · {ob_dir_title} OB (<code>{score}/3</code> · CHoCH ✅)"
+        header = (
+            f"🔥 <b>{sym}</b> · {group_tf} · {ob_dir_title} OB "
+            f"(<code>{score}/3</code> · CHoCH <code>{choch_score}/2</code>{html.escape(belt_suffix)} ✅)"
+        )
         zone_line = (
             f"• Zone: <code>{ob_low}–{ob_high}</code> | Px: <code>{price}</code> | "
             f"CHoCH: <code>{choch_px}</code> ({html.escape(choch_atr)})"

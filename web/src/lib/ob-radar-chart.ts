@@ -81,6 +81,9 @@ export interface RadarChecklistState {
   reactionState: string;
   isBreaker: boolean;
   chochState: string;
+  chochScore: number;
+  chochBadge: "1/2" | "2/2" | null;
+  chochSources: string[];
   rearmedAfterBos: boolean;
   archivedChochCount: number;
   trendLabel: "UP" | "DOWN" | "SIDEWAYS";
@@ -615,17 +618,50 @@ export function buildRadarChartState(
     };
   });
 
-  // 4. CHoCH markers on chart (active CHoCH + archived first CHoCH after BOS-in-range)
+  // 4. CHoCH markers on chart (2-belt: HTF SMC internal + LTF Pending-ATR, plus archived CHoCH)
   const chochMarkers: ChochMarker[] = [];
   for (const r of rowsInGroup) {
-    if (r.choch_level != null && r.choch_ts_ms != null && Number(r.choch_ts_ms) > 0) {
+    const score =
+      r.checklist_json?.choch_score ??
+      (r.reaction_state === "BOUNCE_WITH_CHOCH" ? 1 : 0);
+    const badge: "1/2" | "2/2" | null =
+      r.reaction_state === "BOUNCE_WITH_CHOCH"
+        ? (r.checklist_json?.choch_badge ?? (score >= 2 ? "2/2" : "1/2"))
+        : null;
+    const badgeSuffix = badge ? ` [${badge}]` : "";
+    const htfChoch = r.checklist_json?.htf_choch ?? null;
+    const ltfChoch = r.checklist_json?.ltf_choch ?? null;
+    const rearmTag = r.checklist_json?.rearmed_after_bos ? " [Re-Armed]" : "";
+
+    let addedBeltMarker = false;
+    if (ltfChoch && Number.isFinite(Number(ltfChoch.level)) && Number(ltfChoch.ts_ms) > 0) {
+      const atrTag = ltfChoch.atr_dist != null ? ` (+${Number(ltfChoch.atr_dist).toFixed(2)} ATR)` : "";
+      chochMarkers.push({
+        timeMs: Number(ltfChoch.ts_ms),
+        price: Number(ltfChoch.level),
+        direction: r.direction,
+        label: `CHoCH ${r.ltf.toUpperCase()}${badgeSuffix}${rearmTag}${atrTag}`,
+        archived: false,
+      });
+      addedBeltMarker = true;
+    }
+    if (htfChoch && Number.isFinite(Number(htfChoch.level)) && Number(htfChoch.ts_ms) > 0) {
+      chochMarkers.push({
+        timeMs: Number(htfChoch.ts_ms),
+        price: Number(htfChoch.level),
+        direction: r.direction,
+        label: `CHoCH ${r.htf.toUpperCase()} SMC${badgeSuffix}`,
+        archived: false,
+      });
+      addedBeltMarker = true;
+    }
+    if (!addedBeltMarker && r.choch_level != null && r.choch_ts_ms != null && Number(r.choch_ts_ms) > 0) {
       const atrTag = r.choch_atr_dist != null ? ` (+${Number(r.choch_atr_dist).toFixed(2)} ATR)` : "";
-      const rearmTag = r.checklist_json?.rearmed_after_bos ? " [Re-Armed]" : "";
       chochMarkers.push({
         timeMs: Number(r.choch_ts_ms),
         price: Number(r.choch_level),
         direction: r.direction,
-        label: `CHoCH ${r.ltf.toUpperCase()}${rearmTag}${atrTag}`,
+        label: `CHoCH ${r.ltf.toUpperCase()}${badgeSuffix}${rearmTag}${atrTag}`,
         archived: false,
       });
     }
@@ -642,6 +678,19 @@ export function buildRadarChartState(
       }
     }
   }
+
+  const primaryChochScore =
+    primary.reaction_state === "BOUNCE_WITH_CHOCH"
+      ? (primary.checklist_json?.choch_score ?? 1)
+      : 0;
+  const primaryChochBadge: "1/2" | "2/2" | null =
+    primary.reaction_state === "BOUNCE_WITH_CHOCH"
+      ? (primary.checklist_json?.choch_badge ?? (primaryChochScore >= 2 ? "2/2" : "1/2"))
+      : null;
+  const primaryChochSources =
+    primary.reaction_state === "BOUNCE_WITH_CHOCH"
+      ? (primary.checklist_json?.choch_sources ?? [])
+      : [];
 
   return {
     htfBoxes,
@@ -660,6 +709,9 @@ export function buildRadarChartState(
       reactionState: primary.reaction_state,
       isBreaker: Boolean(primary.is_breaker),
       chochState: primary.checklist_json?.choch_state ?? (primary.choch_level != null ? "CONFIRMED" : "AWAITING_CHOCH"),
+      chochScore: primaryChochScore,
+      chochBadge: primaryChochBadge,
+      chochSources: primaryChochSources,
       rearmedAfterBos: Boolean(primary.checklist_json?.rearmed_after_bos),
       archivedChochCount: (primary.checklist_json?.archived_chochs ?? []).length,
       trendLabel: primary.trend_label,

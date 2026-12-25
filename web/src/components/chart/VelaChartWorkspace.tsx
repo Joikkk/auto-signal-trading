@@ -1292,6 +1292,20 @@ export function VelaChartWorkspace({
                       <div className="rounded-lg bg-slate-900/70 p-2">
                         <div className="text-[10px] text-slate-500">State</div>
                         <div className="font-semibold text-slate-100">{checklist.reactionState}</div>
+                        {checklist.chochBadge && (
+                          <div
+                            className={`text-[10px] font-bold ${
+                              checklist.chochBadge === "2/2" ? "text-emerald-300" : "text-cyan-300"
+                            }`}
+                          >
+                            CHoCH {checklist.chochBadge}
+                            {checklist.chochSources.length > 0
+                              ? ` (${checklist.chochSources
+                                  .map((s) => (s === "HTF_SMC" ? "HTF" : s === "LTF_ATR" ? "LTF" : s))
+                                  .join("+")})`
+                              : ""}
+                          </div>
+                        )}
                         {checklist.isBreaker && (
                           <div className="text-[10px] font-semibold text-orange-300">BREAKER</div>
                         )}

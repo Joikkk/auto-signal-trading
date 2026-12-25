@@ -105,6 +105,26 @@ function RadarCard({ item }: { item: ObRadarRow }) {
             <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${stateBadge}`}>
               {item.reaction_state}
             </span>
+            {item.reaction_state === "BOUNCE_WITH_CHOCH" && (() => {
+              const badge =
+                item.checklist_json?.choch_badge ??
+                (item.checklist_json?.choch_score === 2 ? "2/2" : "1/2");
+              const sources = item.checklist_json?.choch_sources ?? [];
+              const beltTags: string[] = [];
+              if (sources.includes("HTF_SMC")) beltTags.push("HTF");
+              if (sources.includes("LTF_ATR")) beltTags.push("LTF");
+              const beltHint = beltTags.length > 0 ? ` ${beltTags.join("+")}` : "";
+              const cls =
+                badge === "2/2"
+                  ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                  : "border-cyan-400/50 bg-cyan-500/15 text-cyan-200";
+              return (
+                <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold ${cls}`}>
+                  CHoCH {badge}
+                  {beltHint}
+                </span>
+              );
+            })()}
             {item.is_breaker && (
               <span className="rounded border border-orange-500/50 bg-orange-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-orange-200">
                 BREAKER

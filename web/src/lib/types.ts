@@ -270,6 +270,23 @@ export interface ObRadarRow {
     reaction_state?: string;
     is_breaker?: boolean;
     choch_state?: string;
+    choch_score?: number;
+    choch_badge?: "1/2" | "2/2" | null;
+    choch_sources?: string[];
+    htf_choch?: {
+      level: number;
+      ts_ms: number;
+      atr_dist?: number;
+      method?: string;
+      tf?: string;
+    } | null;
+    ltf_choch?: {
+      level: number;
+      ts_ms: number;
+      atr_dist?: number;
+      method?: string;
+      tf?: string;
+    } | null;
     first_choch?: {
       level: number;
       ts_ms: number;

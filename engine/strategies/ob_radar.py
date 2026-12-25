@@ -104,6 +104,10 @@ class ChochCheckResult:
     archived_chochs: list[dict[str, Any]] = field(default_factory=list)
     rearmed_after_bos: bool = False
     bos_in_range_count: int = 0
+    choch_score: int = 0                 # 0 | 1 | 2 (HTF_SMC + LTF_ATR)
+    choch_sources: list[str] = field(default_factory=list)
+    htf_choch: dict[str, Any] | None = None
+    ltf_choch: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -154,9 +158,19 @@ class ObRadarItem:
     first_choch: dict[str, Any] | None = None
     archived_chochs: list[dict[str, Any]] = field(default_factory=list)
     rearmed_after_bos: bool = False
+    choch_score: int = 0
+    choch_sources: list[str] = field(default_factory=list)
+    htf_choch: dict[str, Any] | None = None
+    ltf_choch: dict[str, Any] | None = None
 
     def to_db_row(self) -> dict[str, Any]:
         non_merged_htf = self.htf_ob_boxes if self.htf_ob_boxes else self.htf_merged_obs
+        eff_choch_score = (
+            int(self.choch_score)
+            if self.choch_score > 0
+            else (1 if self.reaction_state == "BOUNCE_WITH_CHOCH" else 0)
+        )
+        choch_badge = f"{eff_choch_score}/2" if eff_choch_score > 0 else None
         return {
             "radar_key": self.radar_key,
             "ob_id": self.ob_id,
@@ -203,6 +217,11 @@ class ObRadarItem:
                 "reaction_state": self.reaction_state,
                 "is_breaker": self.is_breaker,
                 "choch_state": self.choch_state,
+                "choch_score": eff_choch_score,
+                "choch_badge": choch_badge,
+                "choch_sources": self.choch_sources,
+                "htf_choch": self.htf_choch,
+                "ltf_choch": self.ltf_choch,
                 "first_choch": self.first_choch,
                 "archived_chochs": self.archived_chochs,
                 "rearmed_after_bos": self.rearmed_after_bos,
@@ -799,6 +818,64 @@ def detect_ltf_choch_obs(
     return trimmed_boxes[:cap]
 
 
+def detect_htf_internal_choch(
+    htf_df: pd.DataFrame,
+    *,
+    direction: str,
+    ob_low: float,
+    ob_high: float,
+    htf_atr: float,
+    internal_size: int = 5,
+    lookback_bars: int = 12,
+) -> dict[str, Any] | None:
+    """
+    Belt A — HTF SMC Internal Structure CHoCH:
+    Uses LuxAlgo internal structure (`size = internal_size`, close-body crossover/crossunder)
+    on HTF strictly AFTER the HTF OB `[ob_low, ob_high]` was touched within `lookback_bars`.
+    """
+    n = len(htf_df)
+    if n < internal_size + 3:
+        return None
+
+    highs = htf_df["high"].to_numpy(dtype=float)
+    lows = htf_df["low"].to_numpy(dtype=float)
+    closes = htf_df["close"].to_numpy(dtype=float)
+    ts_ms = htf_df["ts_ms"].to_numpy(dtype=np.int64)
+    eff_atr = max(float(htf_atr), 1e-12)
+
+    start_idx = max(0, n - max(1, int(lookback_bars)))
+    htf_touch_idx = -1
+    for i in range(start_idx, n):
+        if lows[i] <= ob_high and highs[i] >= ob_low:
+            htf_touch_idx = i
+            break
+    if htf_touch_idx < 0 or htf_touch_idx >= n - 1:
+        return None
+
+    lux = run_luxalgo_structure(
+        highs,
+        lows,
+        closes,
+        ts_ms,
+        swing_size=min(50, max(10, n // 3)),
+        internal_size=internal_size,
+        atr_len=min(200, max(14, n - 1)),
+    )
+    for idx in range(htf_touch_idx + 1, n):
+        for ob_ev in lux.obs_by_created_idx.get(idx, []):
+            if ob_ev.kind == "internal" and ob_ev.tag == "CHOCH" and ob_ev.direction == direction:
+                lvl = float(ob_ev.pivot_level)
+                dist = (closes[idx] - lvl) if direction == "BULLISH" else (lvl - closes[idx])
+                if dist > 0.0:
+                    return {
+                        "level": round(lvl, 8),
+                        "ts_ms": int(ts_ms[idx]),
+                        "atr_dist": round(dist / eff_atr, 4),
+                        "method": "htf_smc_internal",
+                    }
+    return None
+
+
 def evaluate_ltf_choch_state_machine(
     ltf_df: pd.DataFrame,
     *,
@@ -808,18 +885,20 @@ def evaluate_ltf_choch_state_machine(
     ob_high: float,
     ltf_atr: float,
     choch_min_atr: float = 0.20,
+    pending_max_bars: int = 3,
     internal_size: int = 5,
     pivot_n: int = 3,
 ) -> ChochCheckResult:
     """
-    LTF CHoCH Retention & Re-Evaluation State Machine:
+    Belt B — LTF CHoCH Retention & Re-Evaluation State Machine (with 1-3 bar Pending ATR):
       1. Starting strictly after `touch_idx`, detects causal close-body CHoCH (`>= choch_min_atr * ltf_atr`).
-      2. Preserves `first_choch` from the initial reaction.
-      3. If price later makes an opposing LTF BOS (breaks opposite LTF swing on close body)
-         WHILE still inside / not breaking the locked HTF OB `[ob_low, ob_high]`:
-           - Archives the invalidated CHoCH into `archived_chochs` (`RESET_BY_BOS_IN_RANGE`)
-           - Keeps the locked HTF OB intact
-           - Re-arms LTF CHoCH search from the BOS bar onward to catch the next valid CHoCH!
+      2. Pending 1-3 bar confirmation: if the initial close-body break is thin (`0 < dist < min_dist`),
+         holds it as `pending_break` for up to `pending_max_bars` candles; confirms if a follow-through
+         close reaches `>= min_dist` without reverting across the pivot (fixes 2-candle breakout miss).
+      3. Preserves `first_choch` from the initial reaction.
+      4. If price later makes an opposing LTF BOS WHILE still inside / not breaking the locked HTF OB:
+           - Archives the invalidated CHoCH (`RESET_BY_BOS_IN_RANGE`)
+           - Keeps the locked HTF OB intact and re-arms LTF CHoCH search!
     """
     n = len(ltf_df)
     if n < max(internal_size + 3, 2 * pivot_n + 2) or touch_idx < 0 or touch_idx >= n - 1:
@@ -831,6 +910,7 @@ def evaluate_ltf_choch_state_machine(
     ts_ms = ltf_df["ts_ms"].to_numpy(dtype=np.int64)
     eff_atr = max(float(ltf_atr), 1e-12)
     min_dist = max(0.0, float(choch_min_atr)) * eff_atr
+    max_pend = max(0, int(pending_max_bars))
 
     # Pre-compute LuxAlgo internal structure events (causal per bar idx)
     lux = run_luxalgo_structure(
@@ -846,6 +926,7 @@ def evaluate_ltf_choch_state_machine(
     latest_swing_high = np.nan
     latest_swing_low = np.nan
     active_choch: dict[str, Any] | None = None
+    pending_break: dict[str, Any] | None = None
     first_choch: dict[str, Any] | None = None
     archived_chochs: list[dict[str, Any]] = []
     bos_in_range_count = 0
@@ -872,7 +953,6 @@ def evaluate_ltf_choch_state_machine(
             bos_level: float | None = None
             in_locked_range = False
             if direction == "BULLISH":
-                # Price pulled back into locked Bullish OB range (or still >= ob_low) and broke LTF swing low
                 in_locked_range = (lows[idx] <= ob_high and closes[idx] >= ob_low)
                 if np.isfinite(latest_swing_low) and closes[idx] < latest_swing_low and closes[idx - 1] >= latest_swing_low:
                     opposing_bos = True
@@ -884,7 +964,6 @@ def evaluate_ltf_choch_state_machine(
                             bos_level = float(ob_ev.pivot_level)
                             break
             else:
-                # Bearish OB: price pulled back into locked Bearish OB range (or still <= ob_high) and broke LTF swing high
                 in_locked_range = (highs[idx] >= ob_low and closes[idx] <= ob_high)
                 if np.isfinite(latest_swing_high) and closes[idx] > latest_swing_high and closes[idx - 1] <= latest_swing_high:
                     opposing_bos = True
@@ -906,45 +985,78 @@ def evaluate_ltf_choch_state_machine(
                     }
                 )
                 active_choch = None
+                pending_break = None
                 bos_in_range_count += 1
                 search_from_idx = idx
                 continue
 
-        # B) Search for valid close-body CHoCH (initial or re-armed after BOS in range)
+        # B) Search for valid close-body CHoCH (immediate OR 1-3 bar pending ATR follow-through)
         if active_choch is None:
             found: dict[str, Any] | None = None
-            for ob_ev in lux.obs_by_created_idx.get(idx, []):
-                if ob_ev.kind == "internal" and ob_ev.tag == "CHOCH" and ob_ev.direction == direction:
-                    lvl = float(ob_ev.pivot_level)
-                    dist = (closes[idx] - lvl) if direction == "BULLISH" else (lvl - closes[idx])
-                    if dist >= min_dist:
-                        found = {
-                            "level": round(lvl, 8),
-                            "ts_ms": int(ts_ms[idx]),
-                            "atr_dist": round(dist / eff_atr, 4),
-                            "method": "luxalgo_internal",
-                        }
-                        break
 
+            # B1) Check if an existing pending close-body break reached >= min_dist within 1-3 bars
+            if pending_break is not None:
+                age = idx - int(pending_break["break_idx"])
+                p_lvl = float(pending_break["level"])
+                p_dist = (float(closes[idx]) - p_lvl) if direction == "BULLISH" else (p_lvl - float(closes[idx]))
+                if age > max_pend or p_dist <= 0.0:
+                    # Expired or reverted back across pivot -> fakeout filtered
+                    pending_break = None
+                elif p_dist >= min_dist:
+                    found = {
+                        "level": round(p_lvl, 8),
+                        "ts_ms": int(ts_ms[idx]),
+                        "atr_dist": round(p_dist / eff_atr, 4),
+                        "method": f"{pending_break['method']}_pending",
+                    }
+                    pending_break = None
+
+            # B2) Check LuxAlgo internal CHoCH at current bar
+            if found is None:
+                for ob_ev in lux.obs_by_created_idx.get(idx, []):
+                    if ob_ev.kind == "internal" and ob_ev.tag == "CHOCH" and ob_ev.direction == direction:
+                        lvl = float(ob_ev.pivot_level)
+                        dist = (float(closes[idx]) - lvl) if direction == "BULLISH" else (lvl - float(closes[idx]))
+                        if dist >= min_dist:
+                            found = {
+                                "level": round(lvl, 8),
+                                "ts_ms": int(ts_ms[idx]),
+                                "atr_dist": round(dist / eff_atr, 4),
+                                "method": "luxalgo_internal",
+                            }
+                            pending_break = None
+                            break
+                        elif dist > 0.0 and max_pend > 0:
+                            pending_break = {"level": lvl, "break_idx": idx, "method": "luxalgo_internal"}
+
+            # B3) Check causal pivot-N close-body break
             if found is None:
                 if direction == "BULLISH" and np.isfinite(latest_swing_high):
                     dist = float(closes[idx]) - latest_swing_high
-                    if dist >= min_dist and closes[idx - 1] <= latest_swing_high:
-                        found = {
-                            "level": round(latest_swing_high, 8),
-                            "ts_ms": int(ts_ms[idx]),
-                            "atr_dist": round(dist / eff_atr, 4),
-                            "method": "pivot_close_body",
-                        }
+                    if closes[idx - 1] <= latest_swing_high:
+                        if dist >= min_dist:
+                            found = {
+                                "level": round(latest_swing_high, 8),
+                                "ts_ms": int(ts_ms[idx]),
+                                "atr_dist": round(dist / eff_atr, 4),
+                                "method": "pivot_close_body",
+                            }
+                            pending_break = None
+                        elif dist > 0.0 and max_pend > 0:
+                            pending_break = {"level": latest_swing_high, "break_idx": idx, "method": "pivot_close_body"}
                 elif direction == "BEARISH" and np.isfinite(latest_swing_low):
                     dist = latest_swing_low - float(closes[idx])
-                    if dist >= min_dist and closes[idx - 1] >= latest_swing_low:
-                        found = {
-                            "level": round(latest_swing_low, 8),
-                            "ts_ms": int(ts_ms[idx]),
-                            "atr_dist": round(dist / eff_atr, 4),
-                            "method": "pivot_close_body",
-                        }
+                    if closes[idx - 1] >= latest_swing_low:
+                        if dist >= min_dist:
+                            found = {
+                                "level": round(latest_swing_low, 8),
+                                "ts_ms": int(ts_ms[idx]),
+                                "atr_dist": round(dist / eff_atr, 4),
+                                "method": "pivot_close_body",
+                            }
+                            pending_break = None
+                        elif dist > 0.0 and max_pend > 0:
+                            pending_break = {"level": latest_swing_low, "break_idx": idx, "method": "pivot_close_body"}
 
             if found is not None:
                 active_choch = found
@@ -962,6 +1074,9 @@ def evaluate_ltf_choch_state_machine(
             archived_chochs=archived_chochs,
             rearmed_after_bos=bos_in_range_count > 0,
             bos_in_range_count=bos_in_range_count,
+            choch_score=1,
+            choch_sources=["LTF_ATR"],
+            ltf_choch=dict(active_choch),
         )
 
     return ChochCheckResult(
@@ -971,6 +1086,8 @@ def evaluate_ltf_choch_state_machine(
         archived_chochs=archived_chochs,
         rearmed_after_bos=bos_in_range_count > 0,
         bos_in_range_count=bos_in_range_count,
+        choch_score=0,
+        choch_sources=[],
     )
 
 
@@ -1218,7 +1335,7 @@ def classify_ob_reaction(
 
     atr_dist = exit_dist / eff_ltf_atr
     if body_exited and atr_dist >= float(bounce_min_atr):
-        choch = evaluate_ltf_choch_state_machine(
+        ltf_res = evaluate_ltf_choch_state_machine(
             ltf_df,
             direction=cluster.direction,
             touch_idx=touch_idx,
@@ -1227,9 +1344,43 @@ def classify_ob_reaction(
             ltf_atr=eff_ltf_atr,
             choch_min_atr=choch_min_atr,
         )
-        if choch.confirmed:
-            return "BOUNCE_WITH_CHOCH", atr_dist, choch
-        return "BOUNCE", atr_dist, choch
+        htf_res = detect_htf_internal_choch(
+            htf_df,
+            direction=cluster.direction,
+            ob_low=cluster.low,
+            ob_high=cluster.high,
+            htf_atr=eff_htf_atr,
+        )
+
+        sources: list[str] = []
+        if htf_res is not None:
+            sources.append("HTF_SMC")
+        if ltf_res.confirmed:
+            sources.append("LTF_ATR")
+
+        choch_score = len(sources)
+        if choch_score >= 1:
+            # Show whichever confirmed first/primary: LTF_ATR if present, else HTF_SMC
+            prim_lvl = ltf_res.choch_level if ltf_res.confirmed else float(htf_res["level"])  # type: ignore[index]
+            prim_ts = ltf_res.choch_ts_ms if ltf_res.confirmed else int(htf_res["ts_ms"])     # type: ignore[index]
+            prim_atr = ltf_res.choch_atr_dist if ltf_res.confirmed else float(htf_res["atr_dist"])  # type: ignore[index]
+            combined = ChochCheckResult(
+                confirmed=True,
+                choch_level=prim_lvl,
+                choch_ts_ms=prim_ts,
+                choch_atr_dist=prim_atr,
+                choch_state=ltf_res.choch_state if ltf_res.confirmed else "CONFIRMED_HTF",
+                first_choch=ltf_res.first_choch or htf_res,
+                archived_chochs=ltf_res.archived_chochs,
+                rearmed_after_bos=ltf_res.rearmed_after_bos,
+                bos_in_range_count=ltf_res.bos_in_range_count,
+                choch_score=choch_score,
+                choch_sources=sources,
+                htf_choch=htf_res,
+                ltf_choch=ltf_res.ltf_choch,
+            )
+            return "BOUNCE_WITH_CHOCH", atr_dist, combined
+        return "BOUNCE", atr_dist, ltf_res
 
     # Touched recently and hovering right at the boundary (close body didn't clear ATR yet) -> treat as IN_RANGE if within 0.25 ATR
     if body_exited and atr_dist >= 0.0:
@@ -1543,6 +1694,10 @@ def evaluate_ob_radar_group(
                 first_choch=choch.first_choch,
                 archived_chochs=choch.archived_chochs,
                 rearmed_after_bos=choch.rearmed_after_bos,
+                choch_score=choch.choch_score,
+                choch_sources=choch.choch_sources,
+                htf_choch=choch.htf_choch,
+                ltf_choch=choch.ltf_choch,
             )
         )
 
