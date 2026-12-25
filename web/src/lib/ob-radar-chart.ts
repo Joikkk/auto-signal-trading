@@ -61,6 +61,7 @@ export interface RawObBox {
   originTsMs?: number | null;
   isBreaker?: boolean;
   isLockedFirstHit?: boolean;
+  isPostChochFresh?: boolean;
   overlapNote?: string;
   overlapsWith?: string[];
   score?: number;
@@ -116,12 +117,15 @@ function shortSourceLabel(box: RawObBox): string {
 }
 
 /**
- * Non-Merge OB Box Annotator (strictly NO mega-merging!):
- * - Preserves every OB's exact original `[low, high, originTsMs]` coordinates.
- * - Deduplicates only exact coordinate duplicates (`direction + low + high + originTsMs`).
- * - Computes explicit `overlapNote` (e.g. `Overlap: VolOB + LuxSMC`) for boxes that overlap.
+ * Edge-Trimmed OB Overlap & 3/3 Clipping (mirrors Python `trim_overlapping_ob`):
+ * - Strictly NO full-union mega-box across distant zones (groups direct anchor overlaps only).
+ * - Case 1 (1 indicator / no overlap): keeps exact original `[low, high]`.
+ * - Case 2 & 3 (2 or 3 indicators overlapping):
+ *     * Bullish / Support   : `[min(low), min(high)]` (outer bottom -> last overlap boundary)
+ *     * Bearish / Resistance: `[max(low), max(high)]` (last overlap boundary -> outer top)
+ * - Preserves `isLockedFirstHit` (`LOCK` text), `score` (`1..3`), and explicit `overlapNote`.
  */
-export function annotateNonMergedObBoxes(boxes: RawObBox[]): RawObBox[] {
+export function trimOverlappingObBoxes(boxes: RawObBox[]): RawObBox[] {
   const valid = boxes.filter(
     (b) => Number.isFinite(b.low) && Number.isFinite(b.high) && b.high > b.low
   );
@@ -134,25 +138,105 @@ export function annotateNonMergedObBoxes(boxes: RawObBox[]): RawObBox[] {
     dedup.push({ ...b });
   }
 
-  return dedup.map((box, i) => {
-    if (box.overlapNote) return box;
-    const ovTags: string[] = [];
-    const ovIds: string[] = [];
-    for (let j = 0; j < dedup.length; j++) {
-      if (i === j) continue;
-      const other = dedup[j];
-      if (box.low <= other.high && box.high >= other.low) {
-        const tag = shortSourceLabel(other);
-        if (!ovTags.includes(tag)) ovTags.push(tag);
-        if (other.obId) ovIds.push(other.obId);
+  // Anchor locked First-Hit OB first so it leads its direct-overlap group
+  dedup.sort((a, b) => {
+    const la = a.isLockedFirstHit ? 0 : 1;
+    const lb = b.isLockedFirstHit ? 0 : 1;
+    if (la !== lb) return la - lb;
+    return (b.originTsMs ?? 0) - (a.originTsMs ?? 0);
+  });
+
+  const used = new Array<boolean>(dedup.length).fill(false);
+  const out: RawObBox[] = [];
+
+  for (let i = 0; i < dedup.length; i++) {
+    if (used[i]) continue;
+    used[i] = true;
+    const anchor = dedup[i];
+    const grp: RawObBox[] = [anchor];
+
+    for (let j = i + 1; j < dedup.length; j++) {
+      if (used[j]) continue;
+      const cand = dedup[j];
+      if (cand.direction !== anchor.direction) continue;
+      if (cand.low <= anchor.high && cand.high >= anchor.low) {
+        used[j] = true;
+        grp.push(cand);
       }
     }
-    return {
-      ...box,
-      overlapsWith: box.overlapsWith?.length ? box.overlapsWith : ovIds,
-      overlapNote: ovTags.length > 0 ? `Overlap: ${ovTags.join(" + ")}` : "",
-    };
-  });
+
+    const tags: string[] = [];
+    const srcSet = new Set<string>();
+    const ovIds: string[] = [];
+    for (const item of grp) {
+      const t = shortSourceLabel(item);
+      if (!tags.includes(t)) tags.push(t);
+      for (const s of item.sources) srcSet.add(s);
+      if (item.obId && item.obId !== anchor.obId) ovIds.push(item.obId);
+    }
+
+    const score = Math.min(3, Math.max(1, srcSet.size, ...grp.map((g) => g.score ?? 1)));
+    const isLocked = grp.some((g) => Boolean(g.isLockedFirstHit));
+    const isBreaker = grp.some((g) => Boolean(g.isBreaker));
+    const isPostChochFresh = grp.some((g) => Boolean(g.isPostChochFresh));
+    const origins = grp.map((g) => g.originTsMs).filter((t): t is number => typeof t === "number" && t > 0);
+    const originTsMs = origins.length > 0 ? Math.min(...origins) : anchor.originTsMs ?? null;
+
+    if (grp.length === 1) {
+      out.push({
+        ...anchor,
+        sources: Array.from(srcSet).sort(),
+        score,
+        isLockedFirstHit: isLocked,
+        isBreaker,
+        isPostChochFresh,
+        originTsMs,
+      });
+      continue;
+    }
+
+    const lows = grp.map((g) => g.low);
+    const highs = grp.map((g) => g.high);
+    let tLow: number;
+    let tHigh: number;
+
+    if (anchor.direction === "BULLISH") {
+      tLow = Math.min(...lows);
+      tHigh = Math.min(...highs);
+      if (tHigh <= tLow) {
+        const sortedHi = [...highs].sort((a, b) => a - b);
+        tHigh = sortedHi.find((h) => h > tLow) ?? Math.max(...highs);
+      }
+    } else {
+      tHigh = Math.max(...highs);
+      tLow = Math.max(...lows);
+      if (tLow >= tHigh) {
+        const sortedLo = [...lows].sort((a, b) => b - a);
+        tLow = sortedLo.find((lo) => lo < tHigh) ?? Math.min(...lows);
+      }
+    }
+
+    const existingNote = grp.map((g) => g.overlapNote).find((n) => Boolean(n && n.length > 0));
+    const overlapNote = existingNote || (tags.length > 1 ? `Overlap: ${tags.join(" + ")}` : "");
+
+    out.push({
+      obId: anchor.obId,
+      low: tLow,
+      high: tHigh,
+      direction: anchor.direction,
+      sources: Array.from(srcSet).sort(),
+      sourceTag: tags.join(" + "),
+      originTsMs,
+      isBreaker,
+      isLockedFirstHit: isLocked,
+      isPostChochFresh,
+      overlapNote,
+      overlapsWith: ovIds,
+      score,
+    });
+  }
+
+  return out;
 }
 
 function payloadToRaw(b: ObRadarBoxPayload, fallbackSources: string[] = ["OB"]): RawObBox {
@@ -166,6 +250,7 @@ function payloadToRaw(b: ObRadarBoxPayload, fallbackSources: string[] = ["OB"]):
     originTsMs: b.origin_ts_ms ?? null,
     isBreaker: Boolean(b.is_breaker),
     isLockedFirstHit: Boolean(b.is_locked_first_hit),
+    isPostChochFresh: Boolean(b.is_post_choch_fresh),
     overlapNote: b.overlap_note ?? "",
     overlapsWith: b.overlaps_with ?? [],
     score: b.ob_score,
@@ -201,11 +286,10 @@ export function detectFallbackLtfOb(
 
 /**
  * Builds strictly NON-CALL visual state for `/chart/[symbol]` from `ob_radar_items`:
- * - Strictly NO HTF mega-merge: renders individual HTF OBs with `★ LOCK` on First-Hit OB
- *   and explicit `Overlap: ...` annotations whenever boxes overlap.
- * - Keeps non-hit context OBs separate (also non-merged).
- * - Renders all non-merged LTF OBs formed during CHoCH with overlap annotations.
- * - Renders active LTF CHoCH marker + archived/first CHoCH markers after BOS-in-range.
+ * - Edge-trimmed HTF OBs (1, 2, or 3/3 clipped cleanly by direction; NO mega-box) with `★ LOCK` retained.
+ * - Edge-trimmed non-hit Context OBs kept separate.
+ * - All Post-CHoCH Fresh LTF OBs + LTF refinement OBs rendered with distinct Blue/Orange colors.
+ * - Active LTF CHoCH marker + archived/first CHoCH markers after BOS-in-range.
  */
 export function buildRadarChartState(
   primary: ObRadarRow,
@@ -216,7 +300,7 @@ export function buildRadarChartState(
     ...peerRows.filter((r) => r.tf_group === primary.tf_group && r.radar_key !== primary.radar_key),
   ];
 
-  // 1. Active / First-Hit Locked HTF OB boxes (NON-MERGED!)
+  // 1. Active / First-Hit Locked HTF OB boxes (Edge-Trimmed, LOCK preserved!)
   const rawHitHtf: RawObBox[] = [];
   for (const r of rowsInGroup) {
     const payloadBoxes =
@@ -247,10 +331,11 @@ export function buildRadarChartState(
     }
   }
 
-  const annotatedHtf = annotateNonMergedObBoxes(rawHitHtf);
-  const htfBoxes: ObZoneOverlay[] = annotatedHtf.map((m) => {
+  const trimmedHtf = trimOverlappingObBoxes(rawHitHtf);
+  const htfBoxes: ObZoneOverlay[] = trimmedHtf.map((m) => {
     const srcTag = shortSourceLabel(m);
     const lockTag = m.isLockedFirstHit ? "★ LOCK • " : "";
+    const scoreTag = m.score ? ` ${m.score}/3` : "";
     const brkTag = m.isBreaker ? " • BREAKER" : "";
     const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
     const dirShort = m.direction === "BULLISH" ? "Bull" : "Bear";
@@ -259,7 +344,7 @@ export function buildRadarChartState(
       low: m.low,
       high: m.high,
       direction: m.direction,
-      label: `${lockTag}HTF OB (${dirShort} • ${srcTag})${brkTag}${ovTag}`,
+      label: `${lockTag}HTF OB${scoreTag} (${dirShort} • ${srcTag})${brkTag}${ovTag}`,
       kind: "htf",
       startTsMs: m.originTsMs,
       score: m.score ?? primary.ob_score,
@@ -271,7 +356,7 @@ export function buildRadarChartState(
     };
   });
 
-  // 2. Non-Hit Context OB boxes (NON-MERGED — prevents oversized bearish boxes at top!)
+  // 2. Non-Hit Context OB boxes (Edge-Trimmed, separate from active HTF OBs)
   const rawContext: RawObBox[] = [];
   const ctxPayload = primary.checklist_json?.context_ob_boxes;
   if (Array.isArray(ctxPayload)) {
@@ -279,8 +364,8 @@ export function buildRadarChartState(
       rawContext.push(payloadToRaw(b));
     }
   }
-  const annotatedCtx = annotateNonMergedObBoxes(rawContext);
-  const contextBoxes: ObZoneOverlay[] = annotatedCtx.map((m) => {
+  const trimmedCtx = trimOverlappingObBoxes(rawContext);
+  const contextBoxes: ObZoneOverlay[] = trimmedCtx.map((m) => {
     const srcTag = shortSourceLabel(m);
     const dirShort = m.direction === "BULLISH" ? "Bull" : "Bear";
     const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
@@ -300,7 +385,7 @@ export function buildRadarChartState(
     };
   });
 
-  // 3. Non-merged LTF OB overlays formed during CHoCH (distinct dashed styling)
+  // 3. Edge-Trimmed LTF OB overlays (includes ALL Post-CHoCH Fresh LTF OBs)
   const rawLtf: RawObBox[] = [];
   const ltfBoxesPayload = primary.checklist_json?.ltf_ob_boxes;
   if (Array.isArray(ltfBoxesPayload) && ltfBoxesPayload.length > 0) {
@@ -310,16 +395,17 @@ export function buildRadarChartState(
   } else if (primary.checklist_json?.ltf_ob) {
     rawLtf.push(payloadToRaw(primary.checklist_json.ltf_ob));
   }
-  const annotatedLtf = annotateNonMergedObBoxes(rawLtf);
-  const ltfBoxes: ObZoneOverlay[] = annotatedLtf.map((m) => {
+  const trimmedLtf = trimOverlappingObBoxes(rawLtf);
+  const ltfBoxes: ObZoneOverlay[] = trimmedLtf.map((m) => {
     const srcTag = shortSourceLabel(m);
+    const freshTag = m.isPostChochFresh ? " • Fresh Post-CHoCH" : "";
     const ovTag = m.overlapNote ? ` • ${m.overlapNote}` : "";
     return {
       obId: m.obId,
       low: m.low,
       high: m.high,
       direction: m.direction,
-      label: `LTF OB ${primary.ltf.toUpperCase()} (${srcTag})${ovTag}`,
+      label: `LTF OB ${primary.ltf.toUpperCase()} (${srcTag})${freshTag}${ovTag}`,
       kind: "ltf",
       startTsMs: m.originTsMs ?? primary.origin_ts_ms ?? null,
       score: m.score ?? 1,

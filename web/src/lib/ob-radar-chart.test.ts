@@ -5,6 +5,7 @@ import {
   computeWheelZoomScale,
   getDynamicPricePrecision,
   getObSemanticColor,
+  trimOverlappingObBoxes,
 } from "./ob-radar-chart.ts";
 
 test("semantic OB color separation: HTF (Green/Red) vs LTF (Blue/Orange) are strictly distinct", () => {
@@ -51,4 +52,30 @@ test("getDynamicPricePrecision prevents flat-line charts for 0.000xxx micro-cap 
   assert.equal(getDynamicPricePrecision(0.000512, "crypto"), 7);
   assert.equal(getDynamicPricePrecision(0.0000182, "crypto"), 8);
   assert.equal(getDynamicPricePrecision(0.00000095, "crypto"), 10);
+});
+
+test("ALGO/USDT 2H edge-trimmed OB overlap: 3/3 Bullish clipped [min(low), min(high)], 2/3 Bearish [max(low), max(high)], LOCK preserved", () => {
+  // Foto 5 -> Foto 6 (Bullish 3/3): [0.1050, 0.1070] + [0.1057, 0.1071] + [0.1057, 0.1078] -> [0.1050, 0.1070]
+  const bullTrimmed = trimOverlappingObBoxes([
+    { low: 0.1050, high: 0.1070, direction: "BULLISH", sources: ["OB_BREAKER"], originTsMs: 1000, isLockedFirstHit: true },
+    { low: 0.1057, high: 0.1071, direction: "BULLISH", sources: ["OB_DETECTOR"], originTsMs: 1010 },
+    { low: 0.1057, high: 0.1078, direction: "BULLISH", sources: ["SMC_LUXALGO"], originTsMs: 1020 },
+  ]);
+  assert.equal(bullTrimmed.length, 1);
+  assert.equal(bullTrimmed[0].low, 0.1050);
+  assert.equal(bullTrimmed[0].high, 0.1070);
+  assert.equal(bullTrimmed[0].score, 3);
+  assert.equal(bullTrimmed[0].isLockedFirstHit, true);
+  assert.ok(bullTrimmed[0].overlapNote?.startsWith("Overlap:"));
+
+  // Foto 3 (Bearish 2/3): [0.11435, 0.1173] + [0.1123, 0.1163] -> [0.11435, 0.1173]
+  const bearTrimmed = trimOverlappingObBoxes([
+    { low: 0.11435, high: 0.1173, direction: "BEARISH", sources: ["OB_DETECTOR"], originTsMs: 2000 },
+    { low: 0.1123, high: 0.1163, direction: "BEARISH", sources: ["SMC_LUXALGO"], originTsMs: 2010, isLockedFirstHit: true },
+  ]);
+  assert.equal(bearTrimmed.length, 1);
+  assert.equal(bearTrimmed[0].low, 0.11435);
+  assert.equal(bearTrimmed[0].high, 0.1173);
+  assert.equal(bearTrimmed[0].score, 2);
+  assert.equal(bearTrimmed[0].isLockedFirstHit, true);
 });

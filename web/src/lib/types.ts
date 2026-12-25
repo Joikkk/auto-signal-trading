@@ -317,6 +317,11 @@ export interface ObRadarBoxPayload {
   subtypes?: string[];
   is_breaker?: boolean;
   is_locked_first_hit?: boolean;
+  trimmed?: boolean;
+  raw_low?: number;
+  raw_high?: number;
+  is_post_choch_fresh?: boolean;
+  is_fresh?: boolean;
   overlaps_with?: string[];
   overlap_tags?: string[];
   overlap_note?: string;

@@ -40,6 +40,7 @@ from engine.strategies.ob_radar import (
     should_emit_radar_alert,
     sort_radar_items_for_group,
     split_active_hit_and_context_obs,
+    trim_overlapping_ob,
 )
 
 
@@ -715,6 +716,70 @@ def test_telegram_alert_restricted_to_top_150_liquid_only() -> None:
         symbol="COIN_180USDT",
         allowed_symbols=allowed,
     ) is False
+
+
+def test_algo_usdt_2h_edge_trimmed_ob_1_2_3_indicators_and_keep_lock() -> None:
+    """
+    Regression test for ALGO/USDT 2H (Foto 1, 3, 5, 6):
+    - Case 1 (1 indicator, no overlap): exact original coordinates preserved.
+    - Case 2 (2 overlapping Bearish/Resistance OBs): trimmed from max(low) to max(high).
+    - Case 3 (3 overlapping Bullish/Support OBs, 3/3): trimmed from min(low) to min(high)
+      (Foto 5 -> Foto 6: [0.1050, 0.1070] + [0.1057, 0.1071] + [0.1057, 0.1078] -> [0.1050, 0.1070]).
+    - Distant OB stays separate (no full-union mega-box), and `is_locked_first_hit` is retained.
+    """
+    # Case 1: Single non-overlapping OB
+    single_ob = DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=0.1093, high=0.1112, origin_ts_ms=500, origin_idx=5)
+    res_1 = trim_overlapping_ob([single_ob], symbol="ALGOUSDT", tf_group="2H", prefix="HTF")
+    assert len(res_1) == 1
+    assert res_1[0]["low"] == pytest.approx(0.1093)
+    assert res_1[0]["high"] == pytest.approx(0.1112)
+    assert res_1[0]["ob_score"] == 1
+    assert res_1[0]["trimmed"] is False
+
+    # Case 2: 2 overlapping Bearish/Resistance OBs (ALGO/USDT 2H Foto 3)
+    bear_a = DetectedOB(source=OB_SOURCE_DETECTOR, direction="BEARISH", low=0.11435, high=0.11730, origin_ts_ms=1000, origin_idx=10)
+    bear_b = DetectedOB(source=OB_SOURCE_LUXALGO, direction="BEARISH", low=0.11230, high=0.11630, origin_ts_ms=1010, origin_idx=11, subtype="internal")
+    bear_lock_id = make_detected_ob_id(bear_b, "ALGOUSDT", "2H")
+    res_2 = trim_overlapping_ob([bear_a, bear_b], symbol="ALGOUSDT", tf_group="2H", locked_ob_id=bear_lock_id, prefix="HTF")
+    assert len(res_2) == 1
+    assert res_2[0]["low"] == pytest.approx(0.11435)   # max(low): batas overlap terakhir
+    assert res_2[0]["high"] == pytest.approx(0.11730)  # max(high): batas paling atas
+    assert res_2[0]["ob_score"] == 2
+    assert res_2[0]["is_locked_first_hit"] is True
+    assert res_2[0]["trimmed"] is True
+    assert "Overlap:" in res_2[0]["overlap_note"]
+
+    # Case 3: 3 overlapping Bullish/Support OBs (3/3, Foto 5 -> Foto 6) + distant OB (anti-mega-box)
+    bull_1 = DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=0.1050, high=0.1070, origin_ts_ms=2000, origin_idx=20)
+    bull_2 = DetectedOB(source=OB_SOURCE_DETECTOR, direction="BULLISH", low=0.1057, high=0.1071, origin_ts_ms=2010, origin_idx=21)
+    bull_3 = DetectedOB(source=OB_SOURCE_LUXALGO, direction="BULLISH", low=0.1057, high=0.1078, origin_ts_ms=2020, origin_idx=22, subtype="internal")
+    bull_far = DetectedOB(source=OB_SOURCE_BREAKER, direction="BULLISH", low=0.1200, high=0.1220, origin_ts_ms=2030, origin_idx=25)
+    bull_lock_id = make_detected_ob_id(bull_1, "ALGOUSDT", "2H")
+
+    res_3 = trim_overlapping_ob(
+        [bull_1, bull_2, bull_3, bull_far],
+        symbol="ALGOUSDT",
+        tf_group="2H",
+        locked_ob_id=bull_lock_id,
+        prefix="HTF",
+    )
+    assert len(res_3) == 2
+    by_low = sorted(res_3, key=lambda b: b["low"])
+    trimmed_3of3 = by_low[0]
+    distant = by_low[1]
+
+    assert trimmed_3of3["low"] == pytest.approx(0.1050)   # min(low): batas paling bawah
+    assert trimmed_3of3["high"] == pytest.approx(0.1070)  # min(high): batas overlap terakhir (tail 0.1070-0.1078 trimmed!)
+    assert trimmed_3of3["ob_score"] == 3
+    assert trimmed_3of3["is_locked_first_hit"] is True
+    assert trimmed_3of3["trimmed"] is True
+    assert "Overlap:" in trimmed_3of3["overlap_note"]
+
+    assert distant["low"] == pytest.approx(0.1200)
+    assert distant["high"] == pytest.approx(0.1220)
+    assert distant["ob_score"] == 1
+    assert distant["trimmed"] is False
+
 
 
 

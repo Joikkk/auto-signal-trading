@@ -556,6 +556,145 @@ def select_first_hit_ob_lock(
     return chosen_ob, chosen_id, chosen_touch_idx, sources_hit, hit_obs
 
 
+def trim_overlapping_ob(
+    obs: list[DetectedOB],
+    *,
+    symbol: str,
+    tf_group: str,
+    locked_ob_id: str | None = None,
+    prefix: str = "HTF",
+) -> list[dict[str, Any]]:
+    """
+    Edge-Trimmed OB Overlap & 3/3 Clipping (Strictly NO full-union mega-box):
+      - Groups ONLY same-direction OBs that directly overlap an anchor OB (no transitive chain-merge).
+      - Case 1 (1 indicator / no overlap): keeps exact original `[ob.low, ob.high]`.
+      - Case 2 & 3 (2 or 3 indicators overlapping in the same zone):
+          * Bullish / Support   : `[min(low), min(high)]` — outer bottom to last overlap boundary.
+          * Bearish / Resistance: `[max(low), max(high)]` — last overlap boundary to outer top.
+      - Preserves `is_locked_first_hit` (`LOCK` label) if any OB in the group matches `locked_ob_id`,
+        plus explicit `overlap_note` and `ob_score` (`1..3`).
+    """
+    if not obs:
+        return []
+
+    dedup: list[DetectedOB] = []
+    seen: set[tuple[str, str, int, float, float]] = set()
+    for ob in sorted(obs, key=lambda o: o.origin_ts_ms, reverse=True):
+        if not (np.isfinite(ob.low) and np.isfinite(ob.high) and ob.high > ob.low):
+            continue
+        key = (ob.source, ob.direction, int(ob.origin_ts_ms), round(float(ob.low), 6), round(float(ob.high), 6))
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup.append(ob)
+
+    # Anchor locked OB first so it always leads its direct-overlap group
+    if locked_ob_id:
+        dedup.sort(key=lambda o: (0 if make_detected_ob_id(o, symbol, tf_group) == locked_ob_id else 1, -int(o.origin_ts_ms)))
+
+    used = [False] * len(dedup)
+    result: list[dict[str, Any]] = []
+
+    for i, anchor in enumerate(dedup):
+        if used[i]:
+            continue
+        used[i] = True
+        grp = [anchor]
+        for j in range(i + 1, len(dedup)):
+            if used[j]:
+                continue
+            cand = dedup[j]
+            if cand.direction != anchor.direction:
+                continue
+            # Direct overlap with anchor ONLY (prevents transitive chain-merging across distant zones)
+            if cand.low <= anchor.high and cand.high >= anchor.low:
+                used[j] = True
+                grp.append(cand)
+
+        grp_ids = [make_detected_ob_id(o, symbol, tf_group) for o in grp]
+        grp_tags: list[str] = []
+        for o in grp:
+            t = _format_ob_short_tag(o)
+            if t not in grp_tags:
+                grp_tags.append(t)
+
+        distinct_sources = sorted({o.source for o in grp})
+        ob_score = min(3, max(1, len(distinct_sources)))
+        is_locked = bool(locked_ob_id and locked_ob_id in grp_ids)
+        is_breaker = any(o.breaker for o in grp)
+        origin_ts_ms = min(int(o.origin_ts_ms) for o in grp)
+        primary_ob_id = locked_ob_id if is_locked and locked_ob_id else grp_ids[0]
+
+        if len(grp) == 1:
+            t_low = float(anchor.low)
+            t_high = float(anchor.high)
+            trimmed = False
+            overlap_note = ""
+        else:
+            lows = [float(o.low) for o in grp]
+            highs = [float(o.high) for o in grp]
+            if anchor.direction == "BULLISH":
+                # Support: outer bottom min(low) up to last overlap boundary min(high)
+                t_low = min(lows)
+                t_high = min(highs)
+                if t_high <= t_low:
+                    sorted_hi = sorted(highs)
+                    t_high = next((h for h in sorted_hi if h > t_low), max(highs))
+            else:
+                # Resistance: last overlap boundary max(low) up to outer top max(high)
+                t_high = max(highs)
+                t_low = max(lows)
+                if t_low >= t_high:
+                    sorted_lo = sorted(lows, reverse=True)
+                    t_low = next((lo for lo in sorted_lo if lo < t_high), min(lows))
+            trimmed = True
+            overlap_note = f"Overlap: {' + '.join(grp_tags)}"
+
+        result.append(
+            {
+                "ob_id": primary_ob_id,
+                "low": round(t_low, 8),
+                "high": round(t_high, 8),
+                "raw_low": round(min(float(o.low) for o in grp), 8),
+                "raw_high": round(max(float(o.high) for o in grp), 8),
+                "direction": anchor.direction,
+                "origin_ts_ms": origin_ts_ms,
+                "source": anchor.source,
+                "subtype": anchor.subtype,
+                "source_tag": " + ".join(grp_tags),
+                "sources_hit": distinct_sources,
+                "ob_score": ob_score,
+                "is_breaker": is_breaker,
+                "is_locked_first_hit": is_locked,
+                "trimmed": trimmed,
+                "overlaps_with": grp_ids[1:] if len(grp_ids) > 1 else [],
+                "overlap_tags": grp_tags if len(grp_tags) > 1 else [],
+                "overlap_note": overlap_note,
+                "box_scope": prefix,
+            }
+        )
+
+    return result
+
+
+def _is_ltf_ob_fresh(ob: DetectedOB, ltf_df: pd.DataFrame) -> bool:
+    """
+    Returns True when an LTF OB has NOT been hit/retested by any LTF candle strictly after
+    its formation impulse bar (`origin_idx + 2` onward).
+    """
+    if ltf_df is None or ltf_df.empty:
+        return True
+    ts_col = ltf_df["ts_ms"].to_numpy(dtype=np.int64)
+    start_pos = int(np.searchsorted(ts_col, int(ob.origin_ts_ms), side="right")) + 1
+    if start_pos >= len(ltf_df):
+        return True
+    if ob.direction == "BULLISH":
+        sub_lows = ltf_df["low"].iloc[start_pos:].to_numpy(dtype=float)
+        return bool(np.all(sub_lows > ob.high))
+    sub_highs = ltf_df["high"].iloc[start_pos:].to_numpy(dtype=float)
+    return bool(np.all(sub_highs < ob.low))
+
+
 def detect_ltf_choch_obs(
     ltf_df: pd.DataFrame,
     *,
@@ -565,24 +704,62 @@ def detect_ltf_choch_obs(
     symbol: str,
     tf_group: str,
     first_touch_ts_ms: int | None = None,
-    max_boxes: int = 6,
+    choch_ts_ms: int | None = None,
+    max_boxes: int | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Detects non-merged LTF Order Blocks formed during the CHoCH process on the paired LTF
-    (M15 for 2H/H4, H1 for D1), annotating any overlapping LTF OBs without merging them.
+    Detects LTF Order Blocks on the paired LTF (M15 for 2H/H4, H1 for D1):
+      - When `choch_ts_ms` is confirmed: returns ALL fresh (unhit) post-CHoCH LTF OBs in the
+        CHoCH direction (unlimited count, edge-trimmed when overlapping) + refinement LTF OBs.
+      - Before CHoCH: returns edge-trimmed LTF refinement OBs near/overlapping the locked HTF OB.
     """
     if ltf_df is None or len(ltf_df) < 25:
         return []
     l_obs = (
-        detect_ob_breaker_blocks(ltf_df, length=10, show_bull=4, show_bear=4)
-        + detect_ob_volume_detector(ltf_df, length=5, bull_ext_last=4, bear_ext_last=4, mitigation="Wick")
-        + detect_ob_smc_luxalgo(ltf_df, swing_size=30, internal_size=5, atr_len=100, max_per_kind=4, mitigation="Close")
+        detect_ob_breaker_blocks(ltf_df, length=10, show_bull=12, show_bear=12)
+        + detect_ob_volume_detector(ltf_df, length=5, bull_ext_last=12, bear_ext_last=12, mitigation="Wick")
+        + detect_ob_smc_luxalgo(ltf_df, swing_size=30, internal_size=5, atr_len=100, max_per_kind=12, mitigation="Close")
     )
     same_dir = [o for o in l_obs if o.direction == direction and not o.breaker]
     if not same_dir:
         return []
 
-    # Prioritize LTF OBs formed at/after first touch or overlapping the locked HTF OB
+    if choch_ts_ms is not None and choch_ts_ms > 0:
+        # Post-CHoCH mode: keep ALL fresh (unhit) LTF OBs formed during/after CHoCH (no count cap!)
+        min_ts = int(first_touch_ts_ms) if (first_touch_ts_ms is not None and first_touch_ts_ms > 0) else int(choch_ts_ms)
+        fresh_post = [
+            o for o in same_dir
+            if int(o.origin_ts_ms) >= min_ts and _is_ltf_ob_fresh(o, ltf_df)
+        ]
+        # Also retain refinement LTF OBs inside the locked HTF OB if still fresh
+        htf_refinement = [
+            o for o in same_dir
+            if (o.low <= htf_high and o.high >= htf_low) and _is_ltf_ob_fresh(o, ltf_df)
+        ]
+        selected = fresh_post + [o for o in htf_refinement if o not in fresh_post]
+        if not selected:
+            # Fallback if all were recently wicked: keep those formed at/after first touch
+            selected = [o for o in same_dir if int(o.origin_ts_ms) >= min_ts] or same_dir[:3]
+
+        trimmed_boxes = trim_overlapping_ob(
+            selected,
+            symbol=symbol,
+            tf_group=tf_group,
+            prefix="LTF",
+        )
+        for box in trimmed_boxes:
+            box["is_post_choch_fresh"] = int(box["origin_ts_ms"]) >= int(choch_ts_ms) or bool(
+                any(
+                    int(o.origin_ts_ms) >= int(choch_ts_ms)
+                    and o.low <= box["high"]
+                    and o.high >= box["low"]
+                    for o in fresh_post
+                )
+            )
+            box["is_fresh"] = True
+        return trimmed_boxes if max_boxes is None else trimmed_boxes[: max(1, int(max_boxes))]
+
+    # Pre-CHoCH mode: prioritize LTF OBs at/after first touch or overlapping locked HTF OB
     if first_touch_ts_ms is not None and first_touch_ts_ms > 0:
         near_process = [
             o for o in same_dir
@@ -591,13 +768,14 @@ def detect_ltf_choch_obs(
         if near_process:
             same_dir = near_process
 
-    annotated = annotate_non_merged_ob_boxes(
+    trimmed_boxes = trim_overlapping_ob(
         same_dir,
         symbol=symbol,
         tf_group=tf_group,
         prefix="LTF",
     )
-    return annotated[: max(1, int(max_boxes))]
+    cap = 6 if max_boxes is None else max(1, int(max_boxes))
+    return trimmed_boxes[:cap]
 
 
 def evaluate_ltf_choch_state_machine(
@@ -1250,7 +1428,7 @@ def evaluate_ob_radar_group(
 
         ob_score = min(3, max(1, len(sources_hit)))
         hit_ids = {make_detected_ob_id(o, symbol, tf_group) for o in hit_obs}
-        non_merged_hit_boxes = annotate_non_merged_ob_boxes(
+        trimmed_hit_boxes = trim_overlapping_ob(
             hit_obs,
             symbol=symbol,
             tf_group=tf_group,
@@ -1258,7 +1436,7 @@ def evaluate_ob_radar_group(
             prefix="HTF",
         )
         context_obs = [o for o in all_detected if make_detected_ob_id(o, symbol, tf_group) not in hit_ids]
-        non_merged_ctx_boxes = annotate_non_merged_ob_boxes(
+        trimmed_ctx_boxes = trim_overlapping_ob(
             context_obs,
             symbol=symbol,
             tf_group=tf_group,
@@ -1278,7 +1456,8 @@ def evaluate_ob_radar_group(
             symbol=symbol,
             tf_group=tf_group,
             first_touch_ts_ms=first_touch_ts_ms,
-            max_boxes=6,
+            choch_ts_ms=choch.choch_ts_ms if choch.confirmed else None,
+            max_boxes=None,
         )
         primary_ltf_ob = ltf_ob_boxes[0] if ltf_ob_boxes else None
 
@@ -1336,9 +1515,9 @@ def evaluate_ob_radar_group(
                 ltf_ob=primary_ltf_ob,
                 ltf_ob_boxes=ltf_ob_boxes,
                 first_hit_ob_id=locked_id,
-                htf_ob_boxes=non_merged_hit_boxes,
-                htf_merged_obs=non_merged_hit_boxes,
-                context_ob_boxes=non_merged_ctx_boxes,
+                htf_ob_boxes=trimmed_hit_boxes,
+                htf_merged_obs=trimmed_hit_boxes,
+                context_ob_boxes=trimmed_ctx_boxes,
                 choch_state=choch.choch_state,
                 first_choch=choch.first_choch,
                 archived_chochs=choch.archived_chochs,
