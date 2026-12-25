@@ -64,6 +64,7 @@ from engine.strategies.ob_radar import (
     build_radar_alert_dedup_key,
     evaluate_ob_radar_group,
     group_radar_items_by_tf,
+    select_top_n_liquid_symbols,
     should_emit_radar_alert,
 )
 from engine.strategies.scorer import score_crypto_sentiment, score_idx_fundamental
@@ -392,10 +393,14 @@ async def run_ob_radar_cycle(
     repo.upsert_ob_radar_items(db_rows)
     repo.prune_stale_ob_radar_items(active_keys)
 
-    # Transition-based Telegram alerts with per-(symbol, tf_group, ob_id, stage) cooldown/dedup
+    # Transition-based Telegram alerts ONLY for Top-N most liquid coins (default 150);
+    # all coins are still scanned & persisted to Supabase so they remain visible in the web UI.
     # + First-Hit OB Lock state persistence (cleared only when BROKEN)
     now_ts = datetime.now(timezone.utc).timestamp()
     cd_min = int(radar_cfg.get("telegram_cooldown_minutes", 240))
+    tg_top_n_raw = radar_cfg.get("telegram_top_n_liquid", 150)
+    tg_top_n = int(tg_top_n_raw) if tg_top_n_raw is not None else 150
+    tg_allowed_symbols = select_top_n_liquid_symbols(candidates, tg_top_n)
     alerts_sent = 0
     for it in all_items:
         lock_key = f"ob_radar_lock:{it.symbol}:{it.tf_group}:{it.direction}"
@@ -415,6 +420,8 @@ async def run_ob_radar_cycle(
             last_sent_ts=float(last_sent_ts) if last_sent_ts is not None else None,
             now_ts=now_ts,
             cooldown_minutes=cd_min,
+            symbol=it.symbol,
+            allowed_symbols=tg_allowed_symbols,
         ):
             sent = await dispatch_ob_radar_transition_alert(repo=repo, item=it)
             if sent > 0:
@@ -432,10 +439,11 @@ async def run_ob_radar_cycle(
         for g in tf_groups
     )
     logger.info(
-        "OB Radar cycle selesai: %d koin dipindai, %d zona aktif, %d alert Telegram | %s",
+        "OB Radar cycle selesai: %d koin dipindai, %d zona aktif, %d alert Telegram (top-%d liquid) | %s",
         len(candidates),
         len(all_items),
         alerts_sent,
+        tg_top_n,
         summary,
     )
     return len(all_items)

@@ -1426,6 +1426,24 @@ def build_radar_alert_dedup_key(symbol: str, tf_group: str, ob_id: str, stage: s
     return f"ob_radar_alert:{symbol}:{tf_group}:{ob_id}:{stage}"
 
 
+def select_top_n_liquid_symbols(
+    candidates: list[Any],
+    top_n: int | None,
+) -> set[str] | None:
+    """
+    Returns the set of top-N most liquid symbols ranked by 24h quote volume (`avg_daily_value` desc).
+    Returns `None` when `top_n` is None or <= 0 (meaning no Telegram liquidity cap).
+    """
+    if top_n is None or int(top_n) <= 0:
+        return None
+    ranked = sorted(
+        candidates,
+        key=lambda a: (float(getattr(a, "avg_daily_value", 0.0) or 0.0), str(getattr(a, "symbol", ""))),
+        reverse=True,
+    )
+    return {str(getattr(a, "symbol", "")) for a in ranked[: int(top_n)] if getattr(a, "symbol", None)}
+
+
 def should_emit_radar_alert(
     *,
     prev_state: str | None,
@@ -1433,11 +1451,16 @@ def should_emit_radar_alert(
     last_sent_ts: float | None,
     now_ts: float,
     cooldown_minutes: int = 240,
+    symbol: str | None = None,
+    allowed_symbols: set[str] | None = None,
 ) -> bool:
     """
     Allows Telegram alerts ONLY on transitions into `BOUNCE` or `BOUNCE_WITH_CHOCH`,
-    enforcing per-(symbol, tf_group, ob_id, stage) cooldown/dedup.
+    enforcing per-(symbol, tf_group, ob_id, stage) cooldown/dedup and optional
+    top-N liquidity allowlist (`allowed_symbols`).
     """
+    if allowed_symbols is not None and (symbol is None or symbol not in allowed_symbols):
+        return False
     if new_state not in ALERTABLE_STATES:
         return False
     if prev_state == new_state:

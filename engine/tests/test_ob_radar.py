@@ -36,6 +36,7 @@ from engine.strategies.ob_radar import (
     group_radar_items_by_tf,
     make_detected_ob_id,
     select_first_hit_ob_lock,
+    select_top_n_liquid_symbols,
     should_emit_radar_alert,
     sort_radar_items_for_group,
     split_active_hit_and_context_obs,
@@ -660,6 +661,61 @@ def test_zro_usdt_2h_choch_retention_and_bos_in_range_rearm() -> None:
     assert full_res.first_choch is not None
     assert len(full_res.archived_chochs) >= 1
     assert full_res.choch_ts_ms is not None and full_res.choch_ts_ms > full_res.first_choch["ts_ms"]
+
+
+def test_telegram_alert_restricted_to_top_150_liquid_only() -> None:
+    class _Asset:
+        def __init__(self, symbol: str, vol: float) -> None:
+            self.symbol = symbol
+            self.avg_daily_value = vol
+
+    # 180 coins: COIN_001 (highest volume) down to COIN_180 (lowest volume)
+    universe = [_Asset(f"COIN_{i:03d}USDT", float(1_000_000 - i * 1000)) for i in range(1, 181)]
+    allowed = select_top_n_liquid_symbols(universe, 150)
+    assert allowed is not None
+    assert len(allowed) == 150
+    assert "COIN_001USDT" in allowed
+    assert "COIN_150USDT" in allowed
+    assert "COIN_151USDT" not in allowed
+    assert "COIN_180USDT" not in allowed
+
+    now = 1_700_000_000.0
+    # Rank #1 & #150 pass Telegram alert eligibility
+    assert should_emit_radar_alert(
+        prev_state="IN_RANGE",
+        new_state="BOUNCE",
+        last_sent_ts=None,
+        now_ts=now,
+        symbol="COIN_001USDT",
+        allowed_symbols=allowed,
+    ) is True
+    assert should_emit_radar_alert(
+        prev_state="BOUNCE",
+        new_state="BOUNCE_WITH_CHOCH",
+        last_sent_ts=None,
+        now_ts=now,
+        symbol="COIN_150USDT",
+        allowed_symbols=allowed,
+    ) is True
+
+    # Rank #151 & #180 are blocked from Telegram (even on BOUNCE_WITH_CHOCH)
+    assert should_emit_radar_alert(
+        prev_state="IN_RANGE",
+        new_state="BOUNCE_WITH_CHOCH",
+        last_sent_ts=None,
+        now_ts=now,
+        symbol="COIN_151USDT",
+        allowed_symbols=allowed,
+    ) is False
+    assert should_emit_radar_alert(
+        prev_state="IN_RANGE",
+        new_state="BOUNCE",
+        last_sent_ts=None,
+        now_ts=now,
+        symbol="COIN_180USDT",
+        allowed_symbols=allowed,
+    ) is False
+
 
 
 

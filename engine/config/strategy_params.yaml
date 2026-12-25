@@ -1,6 +1,6 @@
 # Auto-Signal Trading — Deterministic OB Radar & Screener (No Auto-Trade / No Calls)
 # Bump `strategy_version` whenever any parameter changes.
-strategy_version: "v2.0.0-ob-radar"
+strategy_version: "v2.0.1-ob-radar"
 
 ob_radar:
   enabled: true
@@ -24,6 +24,7 @@ ob_radar:
   choch_min_atr: 0.20                   # LTF CHoCH close body must clear pivot by >= 0.20x LTF ATR
   break_atr_mult: 0.0                   # HTF body close breaking OB edge = BROKEN
   telegram_cooldown_minutes: 240        # Dedup per symbol + tf_group + ob_id + stage
+  telegram_top_n_liquid: 150            # Telegram alerts ONLY for top 150 most liquid coins (all coins still shown in web UI)
 
 engine:
   pipeline: "v1_1"
