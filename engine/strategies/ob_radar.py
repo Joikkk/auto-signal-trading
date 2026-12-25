@@ -825,13 +825,16 @@ def detect_htf_internal_choch(
     ob_low: float,
     ob_high: float,
     htf_atr: float,
+    origin_ts_ms: int | None = None,
     internal_size: int = 5,
-    lookback_bars: int = 12,
+    lookback_bars: int = 48,
 ) -> dict[str, Any] | None:
     """
     Belt A — HTF SMC Internal Structure CHoCH:
     Uses LuxAlgo internal structure (`size = internal_size`, close-body crossover/crossunder)
-    on HTF strictly AFTER the HTF OB `[ob_low, ob_high]` was touched within `lookback_bars`.
+    on HTF. Scans inclusively from the locked OB's `origin_ts_ms` (capturing both the HTF
+    CHoCH that created the OB before retest, as on BIO/USDT 2H, and any subsequent HTF CHoCH
+    on or after the OB touch), falling back to the first OB touch within `lookback_bars`.
     """
     n = len(htf_df)
     if n < internal_size + 3:
@@ -843,13 +846,23 @@ def detect_htf_internal_choch(
     ts_ms = htf_df["ts_ms"].to_numpy(dtype=np.int64)
     eff_atr = max(float(htf_atr), 1e-12)
 
-    start_idx = max(0, n - max(1, int(lookback_bars)))
-    htf_touch_idx = -1
-    for i in range(start_idx, n):
-        if lows[i] <= ob_high and highs[i] >= ob_low:
-            htf_touch_idx = i
-            break
-    if htf_touch_idx < 0 or htf_touch_idx >= n - 1:
+    scan_start = -1
+    if origin_ts_ms is not None and int(origin_ts_ms) > 0:
+        origin_matches = np.where(ts_ms >= int(origin_ts_ms))[0]
+        if len(origin_matches) > 0:
+            origin_idx = int(origin_matches[0])
+            # Only anchor to origin if it's reasonably recent (within 2x lookback_bars)
+            if (n - 1 - origin_idx) <= max(96, int(lookback_bars) * 2):
+                scan_start = origin_idx
+
+    if scan_start < 0:
+        start_idx = max(0, n - max(1, int(lookback_bars)))
+        for i in range(start_idx, n):
+            if lows[i] <= ob_high and highs[i] >= ob_low:
+                scan_start = i
+                break
+
+    if scan_start < 0 or scan_start >= n:
         return None
 
     lux = run_luxalgo_structure(
@@ -861,19 +874,20 @@ def detect_htf_internal_choch(
         internal_size=internal_size,
         atr_len=min(200, max(14, n - 1)),
     )
-    for idx in range(htf_touch_idx + 1, n):
+    latest_hit: dict[str, Any] | None = None
+    for idx in range(scan_start, n):
         for ob_ev in lux.obs_by_created_idx.get(idx, []):
             if ob_ev.kind == "internal" and ob_ev.tag == "CHOCH" and ob_ev.direction == direction:
                 lvl = float(ob_ev.pivot_level)
                 dist = (closes[idx] - lvl) if direction == "BULLISH" else (lvl - closes[idx])
                 if dist > 0.0:
-                    return {
+                    latest_hit = {
                         "level": round(lvl, 8),
                         "ts_ms": int(ts_ms[idx]),
                         "atr_dist": round(dist / eff_atr, 4),
                         "method": "htf_smc_internal",
                     }
-    return None
+    return latest_hit
 
 
 def evaluate_ltf_choch_state_machine(
@@ -1350,6 +1364,7 @@ def classify_ob_reaction(
             ob_low=cluster.low,
             ob_high=cluster.high,
             htf_atr=eff_htf_atr,
+            origin_ts_ms=cluster.origin_ts_ms,
         )
 
         sources: list[str] = []

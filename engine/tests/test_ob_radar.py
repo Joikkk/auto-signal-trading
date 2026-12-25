@@ -901,6 +901,71 @@ def test_two_belt_choch_1of2_and_2of2_and_plain_bounce() -> None:
     assert "CHoCH <code>2/2</code> HTF+LTF ✅" in msg_both
 
 
+def test_htf_internal_choch_catches_ob_forming_choch_after_retest() -> None:
+    """
+    Regression for BIO/USDT 2H:
+    - Uptrend forms internal bullish bias, then a bearish internal CHoCH breaks below
+      the internal low and creates the Bearish HTF OB (`origin_ts_ms`).
+    - Price then spends 12+ bars retesting the OB before dropping again.
+    - `detect_htf_internal_choch(..., origin_ts_ms=...)` MUST still detect that HTF CHoCH
+      (previously missed due to `lookback_bars=12` and `range(htf_touch_idx + 1, n)`).
+    """
+    from engine.strategies.ob_radar import detect_htf_internal_choch
+    from engine.strategies.smc_ob_luxalgo import run_luxalgo_structure
+
+    # Construct 2H series matching BIO/USDT 2H (image_2):
+    # up -> swing low -> internal high -> bullish internal break (bias=BULLISH)
+    # -> rally to 0.01325 -> internal low at ~0.01280 -> bounce to 0.01322 -> bearish internal CHoCH!
+    # -> 13-bar retest & drop back to 0.01276
+    closes = [
+        0.0120, 0.0121, 0.0122, 0.0124, 0.0126, 0.0128, 0.0129, 0.0127, 0.0125, 0.0123,
+        0.0121, 0.0119, 0.0118, 0.0120, 0.0122, 0.0124, 0.0125, 0.0126, 0.0124, 0.0122,
+        0.0121, 0.0120, 0.0121, 0.0123, 0.0128, 0.0130, 0.0132, 0.01325, 0.0131, 0.0129,
+        0.0128, 0.01295, 0.01305, 0.01315, 0.01320, 0.01322, 0.01315,
+        0.01260,  # bearish internal CHoCH!
+        0.01280, 0.01295, 0.01305, 0.01310, 0.01302, 0.01300, 0.01304, 0.01308,
+        0.01312, 0.01305, 0.01298, 0.01290, 0.01276,  # 13 bars after CHoCH
+    ]
+    htf_df = _make_df(closes, spread=0.00002, step_ms=7_200_000)
+    # Make candle opens independent at pivot bars so leg(5) strict < / > triggers cleanly
+    htf_df.loc[12, "low"] = 0.01170
+    htf_df.loc[17, "high"] = 0.01270
+    htf_df.loc[27, "high"] = 0.01335
+    htf_df.loc[30, "low"] = 0.01272
+
+    # Confirm LuxAlgo actually produced an internal BEARISH CHOCH on this series
+    lux = run_luxalgo_structure(
+        htf_df["high"].to_numpy(dtype=float),
+        htf_df["low"].to_numpy(dtype=float),
+        htf_df["close"].to_numpy(dtype=float),
+        htf_df["ts_ms"].to_numpy(dtype=np.int64),
+        swing_size=12,
+        internal_size=5,
+        atr_len=14,
+    )
+    bear_chochs = [
+        ev
+        for evs in lux.obs_by_created_idx.values()
+        for ev in evs
+        if ev.kind == "internal" and ev.tag == "CHOCH" and ev.direction == "BEARISH"
+    ]
+    assert len(bear_chochs) >= 1
+    ob_ev = bear_chochs[-1]
+
+    res = detect_htf_internal_choch(
+        htf_df,
+        direction="BEARISH",
+        ob_low=ob_ev.low,
+        ob_high=ob_ev.high,
+        htf_atr=0.00025,
+        origin_ts_ms=ob_ev.ob_ts_ms,
+    )
+    assert res is not None
+    assert res["method"] == "htf_smc_internal"
+    assert res["level"] == pytest.approx(ob_ev.pivot_level, rel=1e-4)
+
+
+
 
 
 
