@@ -3,6 +3,7 @@ import type { ObRadarRow, ObRadarTfGroup } from "@/lib/types";
 export type ObScoreValue = 1 | 2 | 3;
 export type ObDirectionFilter = "ALL" | "BULLISH" | "BEARISH";
 export type TrendDirectionFilter = "ALL" | "UP" | "DOWN";
+export type ChochFilter = "ALL" | "WAIT" | "1/2" | "2/2";
 
 export interface ObRadarFilterState {
   tfGroup: ObRadarTfGroup;
@@ -11,6 +12,8 @@ export interface ObRadarFilterState {
   obDirection: ObDirectionFilter;
   /** Strict exclusion: "UP" excludes both "DOWN" and "SIDEWAYS"; "DOWN" excludes both "UP" and "SIDEWAYS". */
   trendDirection: TrendDirectionFilter;
+  /** CHoCH belt confirmation filter: ALL | WAIT (0/2) | 1/2 | 2/2. */
+  chochFilter?: ChochFilter;
   search: string;
 }
 
@@ -26,6 +29,35 @@ export interface RadarFacetCounts {
   score: Record<ObScoreValue, number>;
   obDirection: { ALL: number; BULLISH: number; BEARISH: number };
   trendDirection: { ALL: number; UP: number; DOWN: number; SIDEWAYS: number };
+  choch: { ALL: number; WAIT: number; "1/2": number; "2/2": number };
+}
+
+/**
+ * Resolves a radar row's CHoCH checklist bucket strictly from existing payload fields
+ * (zero heavy UI recomputation), with safe fallback for legacy rows lacking `choch_score`/`choch_badge`:
+ *  - `BOUNCE_WITH_CHOCH` with badge "2/2" or score >= 2 or >= 2 sources -> "2/2"
+ *  - `BOUNCE_WITH_CHOCH` (1 belt or legacy without breakdown)           -> "1/2"
+ *  - `BOUNCE` / `IN_RANGE` / `BROKEN` (no confirmed CHoCH)              -> "WAIT" (0/2)
+ */
+export function resolveRowChochBucket(row: ObRadarRow): "WAIT" | "1/2" | "2/2" {
+  if (row.reaction_state !== "BOUNCE_WITH_CHOCH") {
+    return "WAIT";
+  }
+  const badge = row.checklist_json?.choch_badge;
+  if (badge === "2/2") return "2/2";
+  if (badge === "1/2") return "1/2";
+
+  const score = row.checklist_json?.choch_score;
+  if (typeof score === "number" && Number.isFinite(score)) {
+    return score >= 2 ? "2/2" : "1/2";
+  }
+
+  const sources = row.checklist_json?.choch_sources;
+  if (Array.isArray(sources) && sources.length >= 2) {
+    return "2/2";
+  }
+  // Safe fallback for legacy BOUNCE_WITH_CHOCH rows without 1/2 vs 2/2 metadata
+  return "1/2";
 }
 
 function sortByScoreDesc(rows: ObRadarRow[]): ObRadarRow[] {
@@ -58,10 +90,15 @@ function matchesTrendDirection(row: ObRadarRow, trendDirection: TrendDirectionFi
   return false;
 }
 
+function matchesChoch(row: ObRadarRow, chochFilter: ChochFilter | undefined): boolean {
+  if (!chochFilter || chochFilter === "ALL") return true;
+  return resolveRowChochBucket(row) === chochFilter;
+}
+
 /**
  * Strict multi-faceted OB Radar filter:
  * - Scoped to `filter.tfGroup` (`2H`, `H4`, or `D1`)
- * - AND across dimensions: (OB Score) AND (OB Direction) AND (Trend Direction) AND (Search)
+ * - AND across dimensions: (OB Score) AND (OB Direction) AND (Trend Direction) AND (CHoCH) AND (Search)
  * - OR within multi-selected `selectedScores` (`[1]` = strictly 1/3; `[1, 2]` = 1/3 OR 2/3)
  * - Strict exclusion of `SIDEWAYS` when `trendDirection` is `"UP"` or `"DOWN"`
  */
@@ -76,6 +113,7 @@ export function filterObRadarRows(
       matchesScore(r, filter.selectedScores) &&
       matchesObDirection(r, filter.obDirection) &&
       matchesTrendDirection(r, filter.trendDirection) &&
+      matchesChoch(r, filter.chochFilter) &&
       matchesSearch(r, q)
   );
 }
@@ -128,17 +166,26 @@ export function computeFacetCounts(
   const forScore = inGroup.filter(
     (r) =>
       matchesObDirection(r, filter.obDirection) &&
-      matchesTrendDirection(r, filter.trendDirection)
+      matchesTrendDirection(r, filter.trendDirection) &&
+      matchesChoch(r, filter.chochFilter)
   );
   const forDir = inGroup.filter(
     (r) =>
       matchesScore(r, filter.selectedScores) &&
-      matchesTrendDirection(r, filter.trendDirection)
+      matchesTrendDirection(r, filter.trendDirection) &&
+      matchesChoch(r, filter.chochFilter)
   );
   const forTrend = inGroup.filter(
     (r) =>
       matchesScore(r, filter.selectedScores) &&
-      matchesObDirection(r, filter.obDirection)
+      matchesObDirection(r, filter.obDirection) &&
+      matchesChoch(r, filter.chochFilter)
+  );
+  const forChoch = inGroup.filter(
+    (r) =>
+      matchesScore(r, filter.selectedScores) &&
+      matchesObDirection(r, filter.obDirection) &&
+      matchesTrendDirection(r, filter.trendDirection)
   );
 
   return {
@@ -158,6 +205,12 @@ export function computeFacetCounts(
       DOWN: forTrend.filter((r) => r.trend_label === "DOWN").length,
       SIDEWAYS: forTrend.filter((r) => r.trend_label === "SIDEWAYS").length,
     },
+    choch: {
+      ALL: forChoch.length,
+      WAIT: forChoch.filter((r) => resolveRowChochBucket(r) === "WAIT").length,
+      "1/2": forChoch.filter((r) => resolveRowChochBucket(r) === "1/2").length,
+      "2/2": forChoch.filter((r) => resolveRowChochBucket(r) === "2/2").length,
+    },
   };
 }
 
@@ -166,6 +219,7 @@ export function hasActiveRadarFilters(filter: ObRadarFilterState): boolean {
     filter.selectedScores.length > 0 ||
     filter.obDirection !== "ALL" ||
     filter.trendDirection !== "ALL" ||
+    (filter.chochFilter ?? "ALL") !== "ALL" ||
     filter.search.trim().length > 0
   );
 }
@@ -177,6 +231,7 @@ export const RADAR_FILTERS_STORAGE_KEY = "radar_filters_v1";
 export const RADAR_SCROLL_STORAGE_KEY = "radar_scroll_v1";
 
 export interface PersistedRadarFilters extends ObRadarFilterState {
+  chochFilter: ChochFilter;
   showBroken: boolean;
 }
 
@@ -185,6 +240,7 @@ export const DEFAULT_RADAR_FILTERS: PersistedRadarFilters = {
   selectedScores: [],
   obDirection: "ALL",
   trendDirection: "ALL",
+  chochFilter: "ALL",
   search: "",
   showBroken: false,
 };
@@ -213,6 +269,15 @@ function normalizeTrend(v: unknown): TrendDirectionFilter | null {
   return null;
 }
 
+function normalizeChoch(v: unknown): ChochFilter | null {
+  const s = typeof v === "string" ? v.trim().toUpperCase() : "";
+  if (s === "ALL") return "ALL";
+  if (s === "WAIT" || s === "0" || s === "0/2") return "WAIT";
+  if (s === "1/2" || s === "1") return "1/2";
+  if (s === "2/2" || s === "2") return "2/2";
+  return null;
+}
+
 function normalizeScores(raw: unknown): ObScoreValue[] {
   const arr = Array.isArray(raw)
     ? raw
@@ -231,15 +296,17 @@ function normalizeScores(raw: unknown): ObScoreValue[] {
 
 /**
  * Serializes active OB Radar filter state into clean URL query parameters:
- * e.g. `group=H4&ratio=2,3&obDir=bullish&trend=uptrend&q=BTC&broken=1`
+ * e.g. `group=H4&ratio=2,3&obDir=bullish&trend=uptrend&choch=1&q=BTC&broken=1`
  */
 export function serializeRadarFiltersToQuery(filters: PersistedRadarFilters): string {
   const qs = new URLSearchParams();
+  const choch = filters.chochFilter ?? "ALL";
   const anyNonDefault =
     filters.tfGroup !== DEFAULT_RADAR_FILTERS.tfGroup ||
     filters.selectedScores.length > 0 ||
     filters.obDirection !== "ALL" ||
     filters.trendDirection !== "ALL" ||
+    choch !== "ALL" ||
     filters.search.trim().length > 0 ||
     filters.showBroken;
 
@@ -254,6 +321,9 @@ export function serializeRadarFiltersToQuery(filters: PersistedRadarFilters): st
   }
   if (filters.trendDirection !== "ALL") {
     qs.set("trend", filters.trendDirection === "UP" ? "uptrend" : "downtrend");
+  }
+  if (choch !== "ALL") {
+    qs.set("choch", choch === "WAIT" ? "0" : choch === "1/2" ? "1" : "2");
   }
   const q = filters.search.trim();
   if (q) {
@@ -275,7 +345,7 @@ export function parseRadarFiltersFromQuery(
     return { filters: { ...DEFAULT_RADAR_FILTERS }, hasAnyParam: false };
   }
   const qs = typeof input === "string" ? new URLSearchParams(input.replace(/^\?/, "")) : input;
-  const keys = ["group", "ratio", "obDir", "trend", "q", "broken"] as const;
+  const keys = ["group", "ratio", "obDir", "trend", "choch", "q", "broken"] as const;
   const hasAnyParam = keys.some((k) => qs.has(k));
   if (!hasAnyParam) {
     return { filters: { ...DEFAULT_RADAR_FILTERS }, hasAnyParam: false };
@@ -288,6 +358,7 @@ export function parseRadarFiltersFromQuery(
       selectedScores: normalizeScores(qs.get("ratio")),
       obDirection: normalizeDirection(qs.get("obDir")) ?? "ALL",
       trendDirection: normalizeTrend(qs.get("trend")) ?? "ALL",
+      chochFilter: normalizeChoch(qs.get("choch")) ?? "ALL",
       search: qs.get("q") ?? "",
       showBroken: qs.get("broken") === "1" || qs.get("broken") === "true",
     },
@@ -340,6 +411,7 @@ export function loadPersistedRadarFilters(
       selectedScores: normalizeScores(data.selectedScores),
       obDirection: normalizeDirection(data.obDirection) ?? "ALL",
       trendDirection: normalizeTrend(data.trendDirection) ?? "ALL",
+      chochFilter: normalizeChoch(data.chochFilter) ?? "ALL",
       search: typeof data.search === "string" ? data.search : "",
       showBroken: Boolean(data.showBroken),
     };
@@ -363,6 +435,7 @@ export function savePersistedRadarFilters(
         selectedScores: filters.selectedScores,
         obDirection: filters.obDirection,
         trendDirection: filters.trendDirection,
+        chochFilter: filters.chochFilter ?? "ALL",
         search: filters.search,
         showBroken: filters.showBroken,
       })

@@ -14,6 +14,7 @@ import {
   savePersistedRadarFilters,
   saveRadarScrollY,
   serializeRadarFiltersToQuery,
+  type ChochFilter,
   type ObDirectionFilter,
   type ObRadarFilterState,
   type ObScoreValue,
@@ -239,6 +240,7 @@ export function ObRadarBoard({
   const [search, setSearch] = useState("");
   const [dirFilter, setDirFilter] = useState<ObDirectionFilter>("ALL");
   const [trendFilter, setTrendFilter] = useState<TrendDirectionFilter>("ALL");
+  const [chochFilter, setChochFilter] = useState<ChochFilter>("ALL");
   const [selectedScores, setSelectedScores] = useState<ObScoreValue[]>([]);
   const [showBroken, setShowBroken] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
@@ -253,6 +255,7 @@ export function ObRadarBoard({
       setSelectedScores(restored.selectedScores);
       setDirFilter(restored.obDirection);
       setTrendFilter(restored.trendDirection);
+      setChochFilter(restored.chochFilter ?? "ALL");
       setSearch(restored.search);
       setShowBroken(restored.showBroken);
     };
@@ -272,6 +275,7 @@ export function ObRadarBoard({
       selectedScores,
       obDirection: dirFilter,
       trendDirection: trendFilter,
+      chochFilter,
       search,
       showBroken,
     };
@@ -284,7 +288,7 @@ export function ObRadarBoard({
     if (nextUrl !== currentRelative) {
       window.history.replaceState(window.history.state, "", nextUrl);
     }
-  }, [activeGroup, selectedScores, dirFilter, trendFilter, search, showBroken]);
+  }, [activeGroup, selectedScores, dirFilter, trendFilter, chochFilter, search, showBroken]);
 
   // Restore scroll position after returning from chart view once data finishes loading
   useEffect(() => {
@@ -308,6 +312,7 @@ export function ObRadarBoard({
     setSearch("");
     setDirFilter("ALL");
     setTrendFilter("ALL");
+    setChochFilter("ALL");
     setSelectedScores([]);
     setShowBroken(false);
     clearPersistedRadarFilters();
@@ -319,9 +324,10 @@ export function ObRadarBoard({
       selectedScores,
       obDirection: dirFilter,
       trendDirection: trendFilter,
+      chochFilter,
       search,
     }),
-    [activeGroup, selectedScores, dirFilter, trendFilter, search]
+    [activeGroup, selectedScores, dirFilter, trendFilter, chochFilter, search]
   );
 
   const filtersActive = hasActiveRadarFilters(filterState) || showBroken;
@@ -685,6 +691,47 @@ export function ObRadarBoard({
               ))}
             </div>
           </div>
+
+          {/* 4. Change of Character (CHoCH) Checklist Filter */}
+          <div className="max-w-full space-y-1">
+            <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              CHoCH
+            </div>
+            <div
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px] tabular-nums"
+              role="group"
+              aria-label="CHoCH Filter"
+            >
+              {(
+                [
+                  { id: "ALL", label: "Semua", count: facetCounts.choch.ALL },
+                  { id: "WAIT", label: "Menunggu (0/2)", count: facetCounts.choch.WAIT },
+                  { id: "1/2", label: "CHoCH 1/2", count: facetCounts.choch["1/2"] },
+                  { id: "2/2", label: "CHoCH 2/2", count: facetCounts.choch["2/2"] },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={chochFilter === opt.id}
+                  onClick={() => setChochFilter(opt.id)}
+                  className={`shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition ${
+                    chochFilter === opt.id
+                      ? opt.id === "2/2"
+                        ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/40"
+                        : opt.id === "1/2"
+                        ? "bg-cyan-500/20 text-cyan-200 ring-1 ring-cyan-500/40"
+                        : opt.id === "WAIT"
+                        ? "bg-amber-500/20 text-amber-200"
+                        : "bg-slate-700 text-slate-100"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label} <span className="font-mono text-[10px] opacity-80">({opt.count})</span>
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -704,7 +751,8 @@ export function ObRadarBoard({
               <div className="font-semibold">0 koin cocok dengan kombinasi filter aktif di grup {activeGroup}</div>
               <p className="mt-1 text-[11px] text-slate-400">
                 OB Ratio: {selectedScores.length > 0 ? selectedScores.map((s) => `${s}/3`).join(", ") : "All"} •
-                Arah OB: {dirFilter} • Tren: {trendFilter === "UP" ? "Uptrend (Sideways & Downtrend disembunyikan)" : trendFilter === "DOWN" ? "Downtrend (Sideways & Uptrend disembunyikan)" : "All"}
+                Arah OB: {dirFilter} • Tren: {trendFilter === "UP" ? "Uptrend (Sideways & Downtrend disembunyikan)" : trendFilter === "DOWN" ? "Downtrend (Sideways & Uptrend disembunyikan)" : "All"} •
+                CHoCH: {chochFilter === "WAIT" ? "Menunggu (0/2)" : chochFilter === "ALL" ? "Semua" : chochFilter}
               </p>
               <button
                 type="button"

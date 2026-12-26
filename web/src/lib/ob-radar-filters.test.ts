@@ -96,6 +96,7 @@ test("persists filter across chart navigation -> browser Back & UI Back (2/3 + B
     selectedScores: [2],
     obDirection: "BULLISH",
     trendDirection: "UP",
+    chochFilter: "ALL",
     search: "BTC",
     showBroken: false,
   };
@@ -145,6 +146,7 @@ test("empty match after Back keeps active filters intact (never silently resets)
     selectedScores: [2, 3],
     obDirection: "BEARISH",
     trendDirection: "DOWN",
+    chochFilter: "2/2",
     search: "DOGE",
     showBroken: true,
   };
@@ -169,6 +171,7 @@ test("explicit Reset clears sessionStorage and returns default query, corrupt st
       selectedScores: [1],
       obDirection: "BULLISH",
       trendDirection: "UP",
+      chochFilter: "1/2",
       search: "ETH",
       showBroken: true,
     },
@@ -182,14 +185,102 @@ test("explicit Reset clears sessionStorage and returns default query, corrupt st
   storage.setItem(RADAR_FILTERS_STORAGE_KEY, JSON.stringify({ version: 99, tfGroup: "2H" }));
   assert.deepEqual(loadPersistedRadarFilters("", storage), DEFAULT_RADAR_FILTERS);
 
-  const parsed = parseRadarFiltersFromQuery("?group=2H&ratio=1,3&obDir=bearish&trend=downtrend&broken=1");
+  const parsed = parseRadarFiltersFromQuery("?group=2H&ratio=1,3&obDir=bearish&trend=downtrend&choch=1&broken=1");
   assert.equal(parsed.hasAnyParam, true);
   assert.deepEqual(parsed.filters, {
     tfGroup: "2H",
     selectedScores: [1, 3],
     obDirection: "BEARISH",
     trendDirection: "DOWN",
+    chochFilter: "1/2",
     search: "",
     showBroken: true,
   });
+});
+
+test("CHoCH filter (Menunggu 0/2, 1/2, 2/2) with legacy fallback, AND intersect, and Back persistence", () => {
+  const storage = makeMemoryStorage();
+
+  const rowWaitBounce = mkRow("AAAUSDT", "2H", "BOUNCE", 2, "BULLISH", "UP");
+  const rowWaitInRange = mkRow("BBBUSDT", "2H", "IN_RANGE", 2, "BULLISH", "UP");
+  const rowOneBelt: ObRadarRow = {
+    ...mkRow("CCCUSDT", "2H", "BOUNCE_WITH_CHOCH", 2, "BULLISH", "UP"),
+    checklist_json: { choch_score: 1, choch_badge: "1/2", choch_sources: ["HTF_SMC"] },
+  };
+  const rowLegacyChoch: ObRadarRow = {
+    // Legacy row without choch_score / choch_badge -> must safely fall back to 1/2
+    ...mkRow("DDDUSDT", "2H", "BOUNCE_WITH_CHOCH", 2, "BULLISH", "UP"),
+    checklist_json: null,
+  };
+  const rowTwoBelts: ObRadarRow = {
+    ...mkRow("EEEUSDT", "2H", "BOUNCE_WITH_CHOCH", 3, "BULLISH", "UP"),
+    checklist_json: { choch_score: 2, choch_badge: "2/2", choch_sources: ["HTF_SMC", "LTF_ATR"] },
+  };
+  const rowTwoBeltsBear: ObRadarRow = {
+    ...mkRow("FFFUSDT", "2H", "BOUNCE_WITH_CHOCH", 3, "BEARISH", "DOWN"),
+    checklist_json: { choch_score: 2, choch_badge: "2/2", choch_sources: ["HTF_SMC", "LTF_ATR"] },
+  };
+
+  const rows = [rowWaitBounce, rowWaitInRange, rowOneBelt, rowLegacyChoch, rowTwoBelts, rowTwoBeltsBear];
+
+  // WAIT (0/2)
+  const waitRes = filterObRadarRows(rows, {
+    tfGroup: "2H",
+    selectedScores: [],
+    obDirection: "ALL",
+    trendDirection: "ALL",
+    chochFilter: "WAIT",
+    search: "",
+  });
+  assert.deepEqual(waitRes.map((r) => r.symbol), ["AAAUSDT", "BBBUSDT"]);
+
+  // 1/2 (includes legacy BOUNCE_WITH_CHOCH row safely)
+  const oneRes = filterObRadarRows(rows, {
+    tfGroup: "2H",
+    selectedScores: [],
+    obDirection: "ALL",
+    trendDirection: "ALL",
+    chochFilter: "1/2",
+    search: "",
+  });
+  assert.deepEqual(oneRes.map((r) => r.symbol), ["CCCUSDT", "DDDUSDT"]);
+
+  // 2/2 + AND intersect with Bullish + Uptrend + 3/3
+  const twoBullRes = filterObRadarRows(rows, {
+    tfGroup: "2H",
+    selectedScores: [3],
+    obDirection: "BULLISH",
+    trendDirection: "UP",
+    chochFilter: "2/2",
+    search: "",
+  });
+  assert.deepEqual(twoBullRes.map((r) => r.symbol), ["EEEUSDT"]);
+
+  // Facet counts for CHoCH
+  const counts = computeFacetCounts(rows, {
+    tfGroup: "2H",
+    selectedScores: [],
+    obDirection: "ALL",
+    trendDirection: "ALL",
+    chochFilter: "ALL",
+    search: "",
+  });
+  assert.deepEqual(counts.choch, { ALL: 6, WAIT: 2, "1/2": 2, "2/2": 2 });
+
+  // Persistence round-trip across chart navigation -> Back
+  const persisted: PersistedRadarFilters = {
+    tfGroup: "2H",
+    selectedScores: [3],
+    obDirection: "BULLISH",
+    trendDirection: "UP",
+    chochFilter: "2/2",
+    search: "",
+    showBroken: false,
+  };
+  const qs = serializeRadarFiltersToQuery(persisted);
+  assert.equal(qs, "group=2H&ratio=3&obDir=bullish&trend=uptrend&choch=2");
+  savePersistedRadarFilters(persisted, storage);
+  assert.deepEqual(loadPersistedRadarFilters(`?${qs}`, storage), persisted);
+  assert.deepEqual(loadPersistedRadarFilters("", storage), persisted);
+  assert.equal(buildRadarReturnHref(storage), "/?group=2H&ratio=3&obDir=bullish&trend=uptrend&choch=2");
 });
