@@ -129,22 +129,34 @@ export default function HomePage() {
       }
 
       // Deterministic OB Radar & Screener (2H, H4, D1 — No Auto-Trade / No Calls)
+      // Split query per TF group (limit 1000 each = up to 3000 zones total) so 1/3 liquid pairs aren't truncated.
       let radarData: ObRadarRow[] = [];
       let radarErr: string | null = null;
       if (market === "crypto") {
         try {
-          const radarResp = await supabase
-            .from("ob_radar_items")
-            .select("*")
-            .in("tf_group", ["2H", "H4", "D1"])
-            .order("ob_score", { ascending: false })
-            .order("updated_at", { ascending: false })
-            .limit(600);
-          if (radarResp.error) {
-            radarErr = radarResp.error.message || "Query ob_radar_items gagal.";
-          } else if (Array.isArray(radarResp.data)) {
-            radarData = radarResp.data as ObRadarRow[];
+          const tfGroups = ["2H", "H4", "D1"] as const;
+          const groupResps = await Promise.all(
+            tfGroups.map((group) =>
+              supabase
+                .from("ob_radar_items")
+                .select("*")
+                .eq("tf_group", group)
+                .order("ob_score", { ascending: false })
+                .order("updated_at", { ascending: false })
+                .limit(1000)
+            )
+          );
+          const firstErr = groupResps.find((r) => r.error)?.error;
+          if (firstErr) {
+            radarErr = firstErr.message || "Query ob_radar_items gagal.";
           }
+          const merged: ObRadarRow[] = [];
+          for (const resp of groupResps) {
+            if (!resp.error && Array.isArray(resp.data)) {
+              merged.push(...(resp.data as ObRadarRow[]));
+            }
+          }
+          radarData = merged;
         } catch (err) {
           radarErr = err instanceof Error ? err.message : "Gagal memuat data OB Radar.";
         }
