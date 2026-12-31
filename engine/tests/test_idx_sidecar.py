@@ -510,4 +510,120 @@ def test_brokers_leaderboard_and_broker_502_cached_fallback(tmp_path: Path) -> N
     assert ak_stocks["stale"] is True
 
 
+def test_broksum_period_presets_pass_real_date_range_and_isolate_cache(tmp_path: Path) -> None:
+    fixtures = _load_fixtures()
+    calls: list[list[str]] = []
+    store = IdxSnapshotStore(tmp_path / "periods.sqlite", enable_supabase=False)
+    adapter = IdxSidecarAdapter(store=store, runner=_make_fixture_runner(fixtures, call_counter=calls))
+
+    r_1d = adapter.get_broksum(ticker="BBCA", period="1d", include_bandar=False)
+    r_1w = adapter.get_broksum(ticker="BBCA", period="1w", include_bandar=False)
+    r_1m = adapter.get_broksum(ticker="BBCA", period="1m", include_bandar=False)
+    r_3m = adapter.get_broksum(ticker="BBCA", period="3m", include_bandar=False)
+
+    # Every period preset must trigger a distinct CLI call with real `--from` and `--to`
+    assert len(calls) == 4
+    from_dates = [c[c.index("--from") + 1] for c in calls]
+    assert len(set(from_dates)) == 4
+    assert r_1d["broksum"]["period"] == "1d"
+    assert r_1w["broksum"]["period"] == "1w"
+    assert r_1m["broksum"]["period"] == "1m"
+    assert r_3m["broksum"]["period"] == "3m"
+
+    # Flow filter filters brokers_net strictly
+    r_acc = adapter.get_broksum(ticker="BBCA", period="1w", flow="accumulation", include_bandar=False)
+    assert all(b["status"] == "AKUMULASI" for b in r_acc["broksum"]["brokers_net"])
+    r_dist = adapter.get_broksum(ticker="BBCA", period="1w", flow="distribution", include_bandar=False)
+    assert all(b["status"] == "DISTRIBUSI" for b in r_dist["broksum"]["brokers_net"])
+
+    # Leaderboard investor=foreign & flow=accumulation filter works cleanly
+    lb_f = adapter.get_brokers_leaderboard(period="1w", investor="foreign", flow="accumulation", limit=30)
+    assert lb_f["meta"]["investor"] == "foreign"
+    assert lb_f["meta"]["flow"] == "accumulation"
+    assert all(b["status"] == "AKUMULASI" for b in lb_f["brokers"])
+
+
+def test_idx_foreign_ob_email_digest_ak_bk_and_inline_ob_choch() -> None:
+    import numpy as np
+    import pandas as pd
+
+    from engine.notifications.email_digest import (
+        build_idx_foreign_ob_digest_html,
+        collect_idx_foreign_accumulation_from_snapshots,
+        enrich_idx_ticker_with_ob_choch,
+    )
+
+    snapshots = [
+        {
+            "mode": "ticker",
+            "ticker": "BBCA",
+            "as_of": "2026-12-31T09:15:00Z",
+            "source_provider": "stockbit",
+            "quote": {"name": "Bank Central Asia Tbk", "price": 9150},
+            "broksum": {
+                "from": "2026-12-31",
+                "to": "2026-12-31",
+                "foreign_net_value": 180_000_000_000,
+                "brokers_net": [
+                    {"code": "AK", "buy_value": 140_000_000_000, "sell_value": 20_000_000_000, "net_value": 120_000_000_000, "net_lots": 131_000},
+                    {"code": "BK", "buy_value": 80_000_000_000, "sell_value": 30_000_000_000, "net_value": 50_000_000_000, "net_lots": 54_000},
+                ],
+            },
+        },
+        {
+            "mode": "ticker",
+            "ticker": "BMRI",
+            "as_of": "2026-12-31T09:15:00Z",
+            "source_provider": "stockbit",
+            "quote": {"name": "Bank Mandiri Tbk", "price": 6200},
+            "broksum": {
+                "from": "2026-12-31",
+                "to": "2026-12-31",
+                "foreign_net_value": 60_000_000_000,
+                "brokers_net": [
+                    {"code": "KZ", "buy_value": 70_000_000_000, "sell_value": 15_000_000_000, "net_value": 55_000_000_000, "net_lots": 88_000},
+                ],
+            },
+        },
+    ]
+
+    items = collect_idx_foreign_accumulation_from_snapshots(snapshots, target_brokers=("AK", "BK", "KZ", "RX"))
+    assert [it["ticker"] for it in items] == ["BBCA", "BMRI"]
+    assert items[0]["has_primary"] is True
+    assert items[1]["has_primary"] is False
+
+    # Synthetic D1/1H OHLCV for deterministic read-only OB/CHoCH enrichment
+    idx_1d = pd.date_range("2026-06-01", periods=120, freq="D", tz="UTC")
+    base = np.linspace(8500, 9200, 120) + np.sin(np.linspace(0, 12, 120)) * 120
+    df_1d = pd.DataFrame(
+        {"open": base - 30, "high": base + 75, "low": base - 80, "close": base + 20, "volume": np.full(120, 1e7)},
+        index=idx_1d,
+    )
+    idx_1h = pd.date_range("2026-12-10", periods=120, freq="h", tz="UTC")
+    base_h = np.linspace(9050, 9180, 120) + np.sin(np.linspace(0, 15, 120)) * 45
+    df_1h = pd.DataFrame(
+        {"open": base_h - 10, "high": base_h + 25, "low": base_h - 25, "close": base_h + 5, "volume": np.full(120, 2e6)},
+        index=idx_1h,
+    )
+
+    for it in items:
+        it["ta"] = enrich_idx_ticker_with_ob_choch(it["ticker"], htf_df=df_1d, ltf_df=df_1h)
+        assert "ob_status_label" in it["ta"]
+        assert "choch_label" in it["ta"]
+
+    subj, html = build_idx_foreign_ob_digest_html(
+        items=items,
+        next_trading_date="Jumat, 01 Jan 2027",
+        app_base_url="https://joautotradealgo.vercel.app",
+        target_brokers=("AK", "BK", "KZ", "RX"),
+    )
+    assert "AK/BK" in subj
+    assert "BBCA" in html and "BMRI" in html
+    assert "AK" in html and "BK" in html and "KZ" in html
+    assert "Status &amp; Zona OB (D1)" in html
+    assert "Status CHoCH (D1↔1H)" in html
+    assert "Alat bantu analisa pribadi, bukan rekomendasi investasi." in html
+
+
+
 

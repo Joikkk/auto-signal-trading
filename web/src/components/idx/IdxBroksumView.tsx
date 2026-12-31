@@ -362,17 +362,28 @@ export function IdxBroksumView() {
       setErrorKind(null);
       try {
         const qs = new URLSearchParams();
+        const flowParam =
+          flowFilter === "AKUMULASI"
+            ? "accumulation"
+            : flowFilter === "DISTRIBUSI"
+            ? "distribution"
+            : "all";
         if (mode === "ticker") {
           qs.set("mode", "ticker");
           qs.set("ticker", activeTicker);
           qs.set("investor", investor);
+          qs.set("flow", flowParam);
           qs.set("bandar", "1");
         } else if (selectedBroker) {
           qs.set("mode", "broker");
           qs.set("broker", selectedBroker);
+          qs.set("investor", investor);
+          qs.set("flow", flowParam);
           qs.set("limit", "50");
         } else {
           qs.set("mode", "brokers");
+          qs.set("investor", investor);
+          qs.set("flow", flowParam);
           qs.set("limit", "60");
         }
         if (fromDate || toDate) {
@@ -442,7 +453,7 @@ export function IdxBroksumView() {
         }
       }
     },
-    [mode, activeTicker, selectedBroker, investor, period, fromDate, toDate]
+    [mode, activeTicker, selectedBroker, investor, flowFilter, period, fromDate, toDate]
   );
 
   useEffect(() => {
@@ -855,34 +866,32 @@ export function IdxBroksumView() {
               </div>
             </div>
 
-            {/* Investor Filter (Mode Per Saham only) */}
-            {mode === "ticker" && (
-              <div className="space-y-1">
-                <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">Investor</div>
-                <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5">
-                  {(
-                    [
-                      { id: "all", label: "Semua" },
-                      { id: "foreign", label: "Asing" },
-                      { id: "domestic", label: "Domestik" },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setInvestor(opt.id)}
-                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
-                        investor === opt.id
-                          ? "bg-sky-500/20 text-sky-200"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+            {/* Investor Filter (Semua / Asing / Domestik — aktif di Per Saham & Broker) */}
+            <div className="space-y-1">
+              <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">Investor</div>
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+                {(
+                  [
+                    { id: "all", label: "Semua" },
+                    { id: "foreign", label: "Asing" },
+                    { id: "domestic", label: "Domestik" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setInvestor(opt.id)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                      investor === opt.id
+                        ? "bg-sky-500/20 text-sky-200"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
-            )}
+            </div>
 
             {/* Flow Filter */}
             <div className="space-y-1">

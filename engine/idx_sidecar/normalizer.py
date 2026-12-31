@@ -812,10 +812,50 @@ def normalize_history_envelope(ticker: str, tf: str, envelope: dict[str, Any]) -
     }
 
 
+CONFIRMED_FOREIGN_BROKER_CODES: frozenset[str] = frozenset(
+    {"AK", "BK", "KZ", "RX", "ZP", "YU", "DP", "FS", "AI", "YP", "KK", "AG", "LS"}
+)
+
+
+def _normalize_flow_filter(flow: str | None) -> str:
+    f = (flow or "all").strip().lower()
+    if f in ("accumulation", "akumulasi", "acc", "buy"):
+        return "accumulation"
+    if f in ("distribution", "distribusi", "dist", "sell"):
+        return "distribution"
+    return "all"
+
+
+def _matches_investor_kind(kind: str | None, code: str, investor: str) -> bool:
+    inv = (investor or "all").strip().lower()
+    if inv == "all":
+        return True
+    k = (kind or "").strip().lower()
+    is_foreign = k == "foreign" or (not k and code.upper() in CONFIRMED_FOREIGN_BROKER_CODES)
+    if inv == "foreign":
+        return is_foreign
+    if inv == "domestic":
+        return not is_foreign
+    return True
+
+
+def _matches_flow_status(status: str, flow: str) -> bool:
+    nf = _normalize_flow_filter(flow)
+    if nf == "all":
+        return True
+    if nf == "accumulation":
+        return status == "AKUMULASI"
+    if nf == "distribution":
+        return status == "DISTRIBUSI"
+    return True
+
+
 def aggregate_brokers_leaderboard_from_records(
     records: list[dict[str, Any]],
     *,
     period: str = "1w",
+    investor: str = "all",
+    flow: str = "all",
     limit: int = 50,
     stale: bool = False,
     warnings: list[str] | None = None,
@@ -824,6 +864,8 @@ def aggregate_brokers_leaderboard_from_records(
     Aggregates an all-broker activity leaderboard (`mode="brokers"`) deterministically
     from cached per-ticker `broksum` records (avoids synchronous 100-stock fan-out).
     """
+    v_investor = (investor or "all").strip().lower()
+    v_flow = _normalize_flow_filter(flow)
     by_code: dict[str, dict[str, Any]] = {}
     providers: list[str] = []
     latest_as_of = ""
@@ -896,6 +938,8 @@ def aggregate_brokers_leaderboard_from_records(
 
     brokers: list[dict[str, Any]] = []
     for entry in by_code.values():
+        if not _matches_investor_kind(entry["kind"], entry["code"], v_investor):
+            continue
         b_val = entry["buy_value"]
         s_val = entry["sell_value"]
         total_val = b_val + s_val
@@ -906,6 +950,8 @@ def aggregate_brokers_leaderboard_from_records(
         net_lots = b_lots - s_lots
         ratio = (net_val / total_val) if total_val > 0 else 0.0
         status = "AKUMULASI" if ratio >= 0.05 else "DISTRIBUSI" if ratio <= -0.05 else "NETRAL"
+        if not _matches_flow_status(status, v_flow):
+            continue
         moves = sorted(entry["top_moves"], key=lambda x: abs(x[1]), reverse=True)
         top_buy = [t for t, nv in moves if nv > 0][:3]
         top_sell = [t for t, nv in moves if nv < 0][:3]
@@ -943,6 +989,8 @@ def aggregate_brokers_leaderboard_from_records(
         "warnings": list(warnings or []),
         "meta": {
             "period": period,
+            "investor": v_investor,
+            "flow": v_flow,
             "from": min(from_dates) if from_dates else None,
             "to": max(to_dates) if to_dates else None,
             "scanned_stocks": len(scanned_tickers),
@@ -957,12 +1005,16 @@ def extract_broker_stocks_from_records(
     records: list[dict[str, Any]],
     *,
     period: str = "1w",
+    investor: str = "all",
+    flow: str = "all",
     limit: int = 50,
     stale: bool = False,
     warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Extracts a single broker's accumulated/distributed stocks from cached `broksum` records."""
     code = broker_code.strip().upper()
+    v_investor = (investor or "all").strip().lower()
+    v_flow = _normalize_flow_filter(flow)
     stocks: list[dict[str, Any]] = []
     providers: list[str] = []
     latest_as_of = ""
@@ -1017,6 +1069,8 @@ def extract_broker_stocks_from_records(
         share_pct = round((gross / (2.0 * stock_total)) * 100.0, 2) if stock_total > 0 else None
         ratio = (net_val / gross) if gross > 0 else 0.0
         status = "AKUMULASI" if ratio >= 0.05 else "DISTRIBUSI" if ratio <= -0.05 else "NETRAL"
+        if not _matches_flow_status(status, v_flow):
+            continue
 
         total_bought += b_val
         total_sold += s_val
@@ -1053,6 +1107,8 @@ def extract_broker_stocks_from_records(
             "code": code,
             "name": broker_name,
             "period": period,
+            "investor": v_investor,
+            "flow": v_flow,
             "from": min(from_dates) if from_dates else None,
             "to": max(to_dates) if to_dates else None,
             "scanned": len(seen_tickers),

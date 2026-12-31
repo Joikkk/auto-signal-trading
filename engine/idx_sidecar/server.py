@@ -141,11 +141,15 @@ def create_sidecar_server(
                     )
                 elif path == "/internal/idx/broksum":
                     mode = (_first(qs, "mode") or "ticker").strip().lower()
+                    investor_arg = _first(qs, "investor") or _first(qs, "investor_type") or "all"
+                    flow_arg = _first(qs, "flow") or _first(qs, "flow_type") or "all"
                     if mode == "brokers":
                         data = svc.get_brokers_leaderboard(
                             period=_first(qs, "period") or "1w",
                             from_date=_first(qs, "from"),
                             to_date=_first(qs, "to"),
+                            investor=investor_arg,
+                            flow=flow_arg,
                             limit=_first(qs, "limit") or "50",
                             source=_first(qs, "source") or "auto",
                             force_refresh=force,
@@ -156,6 +160,8 @@ def create_sidecar_server(
                             period=_first(qs, "period") or "1w",
                             from_date=_first(qs, "from"),
                             to_date=_first(qs, "to"),
+                            investor=investor_arg,
+                            flow=flow_arg,
                             limit=_first(qs, "limit") or "25",
                             scan=_first(qs, "scan") or "25",
                             source=_first(qs, "source") or "auto",
@@ -169,7 +175,8 @@ def create_sidecar_server(
                             date_str=_first(qs, "date"),
                             from_date=_first(qs, "from"),
                             to_date=_first(qs, "to"),
-                            investor=_first(qs, "investor") or "all",
+                            investor=investor_arg,
+                            flow=flow_arg,
                             board=_first(qs, "board") or "all",
                             source=_first(qs, "source") or "auto",
                             include_bandar=_parse_bool(_first(qs, "bandar"), default=True),

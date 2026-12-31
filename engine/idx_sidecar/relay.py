@@ -41,11 +41,15 @@ def dispatch_sidecar_request(
 
     if ep == "broksum":
         mode = str(params.get("mode") or "ticker").strip().lower()
+        investor_arg = str(params.get("investor") or params.get("investor_type") or "all")
+        flow_arg = str(params.get("flow") or params.get("flow_type") or "all")
         if mode == "brokers":
             return adapter.get_brokers_leaderboard(
                 period=str(params.get("period") or "1w"),
                 from_date=params.get("from"),
                 to_date=params.get("to"),
+                investor=investor_arg,
+                flow=flow_arg,
                 limit=params.get("limit") or 50,
                 source=str(params.get("source") or "auto"),
                 force_refresh=force,
@@ -56,6 +60,8 @@ def dispatch_sidecar_request(
                 period=str(params.get("period") or "1w"),
                 from_date=params.get("from"),
                 to_date=params.get("to"),
+                investor=investor_arg,
+                flow=flow_arg,
                 limit=params.get("limit") or 25,
                 scan=params.get("scan") or 25,
                 source=str(params.get("source") or "auto"),
@@ -67,7 +73,8 @@ def dispatch_sidecar_request(
             date_str=params.get("date"),
             from_date=params.get("from"),
             to_date=params.get("to"),
-            investor=str(params.get("investor") or "all"),
+            investor=investor_arg,
+            flow=flow_arg,
             board=str(params.get("board") or "all"),
             source=str(params.get("source") or "auto"),
             include_bandar=_parse_bool(params.get("bandar"), default=True),

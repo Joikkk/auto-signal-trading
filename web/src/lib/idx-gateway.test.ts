@@ -641,6 +641,19 @@ test("IDX gateway serves mode=brokers leaderboard and ZP drill-down from Supabas
       zpStocks.map((s) => s.ticker),
       ["BBCA", "BBRI"]
     );
+
+    // 3) Investor=foreign + Flow=accumulation strictly filters leaderboard rows
+    const foreignAccRes = await executeIdxGatewayRequest({
+      endpoint: "broksum",
+      queryParams: { mode: "brokers", period: "1w", investor: "foreign", flow: "accumulation", limit: "50" },
+      runtime,
+      fetchFn: mockFetch,
+    });
+    assert.equal(foreignAccRes.status, 200);
+    const fBrokers = foreignAccRes.body.brokers as Array<Record<string, unknown>>;
+    assert.equal(fBrokers.length, 1);
+    assert.equal(fBrokers[0].code, "ZP");
+    assert.equal(fBrokers[0].status, "AKUMULASI");
   } finally {
     if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;

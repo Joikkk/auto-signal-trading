@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { executeDirectIdxFallback } from "@/lib/idx-direct-providers";
 import {
   ALLOWED_BOARDS,
+  ALLOWED_FLOWS,
   ALLOWED_INVESTORS,
   ALLOWED_PERIODS,
   ALLOWED_SOURCES,
@@ -24,6 +25,18 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const sp = req.nextUrl.searchParams;
     const mode = (sp.get("mode") ?? "ticker").trim().toLowerCase();
     const source = validateChoice(sp.get("source"), ALLOWED_SOURCES, "source", "auto");
+    const investor = validateChoice(
+      sp.get("investor") ?? sp.get("investor_type"),
+      ALLOWED_INVESTORS,
+      "investor",
+      "all"
+    );
+    const flow = validateChoice(
+      sp.get("flow") ?? sp.get("flow_type"),
+      ALLOWED_FLOWS,
+      "flow",
+      "all"
+    );
     const refresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
 
     if (mode === "brokers") {
@@ -33,9 +46,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 
       const queryParams = {
         mode: "brokers",
-        period,
+        period: from || to ? null : period,
         from,
         to,
+        investor,
+        flow,
         limit: String(limit),
         source,
         refresh: refresh ? "1" : undefined,
@@ -70,9 +85,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       const queryParams = {
         mode: "broker",
         broker,
-        period,
+        period: from || to ? null : period,
         from,
         to,
+        investor,
+        flow,
         limit: String(limit),
         scan: String(scan),
         source,
@@ -108,18 +125,18 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       : null;
     const date = validateIsoDate(sp.get("date"), "date");
     const { from, to } = validateDateRange(sp.get("from"), sp.get("to"));
-    const investor = validateChoice(sp.get("investor"), ALLOWED_INVESTORS, "investor", "all");
     const board = validateChoice(sp.get("board"), ALLOWED_BOARDS, "board", "all");
     const bandar = sp.get("bandar") === "0" || sp.get("bandar") === "false" ? "0" : "1";
 
     const queryParams = {
       mode: "ticker",
       ticker,
-      period,
+      period: from || to || date ? null : period,
       date,
       from,
       to,
       investor,
+      flow,
       board,
       source,
       bandar,

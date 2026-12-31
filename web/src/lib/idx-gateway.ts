@@ -61,6 +61,7 @@ const FILTER_DSL_RE = /^[A-Za-z0-9_.,<>=!:\-\s]+$/;
 export const ALLOWED_PERIODS = new Set(["1d", "1w", "1m", "3m"]);
 export const ALLOWED_TOPS = new Set(["1", "3", "5", "10"]);
 export const ALLOWED_INVESTORS = new Set(["all", "foreign", "domestic"]);
+export const ALLOWED_FLOWS = new Set(["all", "accumulation", "distribution"]);
 export const ALLOWED_BOARDS = new Set(["all", "regular", "cash", "negotiated"]);
 export const ALLOWED_SOURCES = new Set(["auto", "ipot", "stockbit"]);
 export const ALLOWED_PROVIDERS = new Set(["auto", "yahoo", "msn", "stockbit"]);
@@ -535,14 +536,99 @@ function extractBrokersNetFromBroksum(brok: Record<string, unknown>): SnapshotBr
   return Array.from(byCode.values());
 }
 
+const CONFIRMED_FOREIGN_BROKERS = new Set([
+  "AK",
+  "BK",
+  "KZ",
+  "RX",
+  "ZP",
+  "YU",
+  "DP",
+  "FS",
+  "AI",
+  "YP",
+  "KK",
+  "AG",
+  "LS",
+]);
+
+function normalizeFlowFilter(raw: string | null | undefined): "all" | "accumulation" | "distribution" {
+  const f = (raw ?? "all").trim().toLowerCase();
+  if (f === "accumulation" || f === "akumulasi" || f === "acc" || f === "buy") return "accumulation";
+  if (f === "distribution" || f === "distribusi" || f === "dist" || f === "sell") return "distribution";
+  return "all";
+}
+
+function matchesBrokerInvestor(kind: string | null | undefined, code: string, investor: string): boolean {
+  const inv = (investor || "all").trim().toLowerCase();
+  if (inv === "all") return true;
+  const k = (kind ?? "").trim().toLowerCase();
+  const isForeign = k === "foreign" || (!k && CONFIRMED_FOREIGN_BROKERS.has(code.toUpperCase()));
+  if (inv === "foreign") return isForeign;
+  if (inv === "domestic") return !isForeign;
+  return true;
+}
+
+function matchesFlowStatus(status: string, flow: string): boolean {
+  const nf = normalizeFlowFilter(flow);
+  if (nf === "all") return true;
+  if (nf === "accumulation") return status === "AKUMULASI";
+  if (nf === "distribution") return status === "DISTRIBUSI";
+  return true;
+}
+
+function payloadMatchesPeriodAndInvestor(
+  p: Record<string, unknown> | undefined,
+  period: string | null,
+  investor: string
+): boolean {
+  if (!p || typeof p !== "object") return false;
+  const brok = p.broksum && typeof p.broksum === "object" ? (p.broksum as Record<string, unknown>) : null;
+  const acc =
+    p.accumulation_score && typeof p.accumulation_score === "object"
+      ? (p.accumulation_score as Record<string, unknown>)
+      : null;
+
+  const recInv = String(brok?.investor ?? "all").trim().toLowerCase();
+  if (recInv !== investor) return false;
+
+  if (period) {
+    const want = period.trim().toLowerCase();
+    const recPeriod = String(brok?.period ?? acc?.period ?? "").trim().toLowerCase();
+    if (recPeriod) {
+      return recPeriod === want;
+    }
+    const rFrom = typeof brok?.from === "string" ? brok.from : "";
+    const rTo = typeof brok?.to === "string" ? brok.to : "";
+    if (rFrom && rTo) {
+      const days = Math.round((Date.parse(`${rTo}T00:00:00Z`) - Date.parse(`${rFrom}T00:00:00Z`)) / 86_400_000);
+      if (want === "1d") return days <= 2;
+      if (want === "1w") return days >= 3 && days <= 10;
+      if (want === "1m") return days >= 20 && days <= 40;
+      if (want === "3m") return days >= 75 && days <= 105;
+    }
+    return false;
+  }
+  return true;
+}
+
 /**
  * Pure deterministic aggregator turning cached per-ticker `broksum` snapshots into the
  * all-broker activity leaderboard (`mode="brokers"`) without any upstream fan-out.
  */
 export function aggregateBrokersLeaderboardFromSnapshots(
   records: Array<Record<string, unknown>>,
-  opts: { period?: string; limit?: number; stale?: boolean; warnings?: string[] } = {}
+  opts: {
+    period?: string;
+    investor?: string;
+    flow?: string;
+    limit?: number;
+    stale?: boolean;
+    warnings?: string[];
+  } = {}
 ): Record<string, unknown> | null {
+  const vInvestor = (opts.investor ?? "all").trim().toLowerCase();
+  const vFlow = normalizeFlowFilter(opts.flow);
   const byCode = new Map<
     string,
     {
@@ -609,35 +695,38 @@ export function aggregateBrokersLeaderboardFromSnapshots(
 
   if (scannedTickers.size === 0 || byCode.size === 0) return null;
 
-  const brokers = Array.from(byCode.values()).map((entry) => {
-    const totalVal = entry.buy_value + entry.sell_value;
-    const netVal = entry.buy_value - entry.sell_value;
-    const totalLots = entry.buy_lots + entry.sell_lots;
-    const netLots = entry.buy_lots - entry.sell_lots;
-    const ratio = totalVal > 0 ? netVal / totalVal : 0;
-    const status = ratio >= 0.05 ? "AKUMULASI" : ratio <= -0.05 ? "DISTRIBUSI" : "NETRAL";
-    const sortedMoves = [...entry.moves].sort((a, b) => Math.abs(b.net_value) - Math.abs(a.net_value));
-    const topBuy = sortedMoves.filter((m) => m.net_value > 0).slice(0, 3).map((m) => m.ticker);
-    const topSell = sortedMoves.filter((m) => m.net_value < 0).slice(0, 3).map((m) => m.ticker);
-    return {
-      rank: 0,
-      code: entry.code,
-      name: entry.name,
-      kind: entry.kind,
-      buy_value: Math.round(entry.buy_value * 100) / 100,
-      sell_value: Math.round(entry.sell_value * 100) / 100,
-      total_value: Math.round(totalVal * 100) / 100,
-      net_value: Math.round(netVal * 100) / 100,
-      buy_lots: Math.round(entry.buy_lots * 100) / 100,
-      sell_lots: Math.round(entry.sell_lots * 100) / 100,
-      total_lots: Math.round(totalLots * 100) / 100,
-      net_lots: Math.round(netLots * 100) / 100,
-      active_stocks: entry.tickers.size,
-      top_buy_tickers: topBuy,
-      top_sell_tickers: topSell,
-      status,
-    };
-  });
+  const brokers = Array.from(byCode.values())
+    .filter((entry) => matchesBrokerInvestor(entry.kind, entry.code, vInvestor))
+    .map((entry) => {
+      const totalVal = entry.buy_value + entry.sell_value;
+      const netVal = entry.buy_value - entry.sell_value;
+      const totalLots = entry.buy_lots + entry.sell_lots;
+      const netLots = entry.buy_lots - entry.sell_lots;
+      const ratio = totalVal > 0 ? netVal / totalVal : 0;
+      const status = ratio >= 0.05 ? "AKUMULASI" : ratio <= -0.05 ? "DISTRIBUSI" : "NETRAL";
+      const sortedMoves = [...entry.moves].sort((a, b) => Math.abs(b.net_value) - Math.abs(a.net_value));
+      const topBuy = sortedMoves.filter((m) => m.net_value > 0).slice(0, 3).map((m) => m.ticker);
+      const topSell = sortedMoves.filter((m) => m.net_value < 0).slice(0, 3).map((m) => m.ticker);
+      return {
+        rank: 0,
+        code: entry.code,
+        name: entry.name,
+        kind: entry.kind,
+        buy_value: Math.round(entry.buy_value * 100) / 100,
+        sell_value: Math.round(entry.sell_value * 100) / 100,
+        total_value: Math.round(totalVal * 100) / 100,
+        net_value: Math.round(netVal * 100) / 100,
+        buy_lots: Math.round(entry.buy_lots * 100) / 100,
+        sell_lots: Math.round(entry.sell_lots * 100) / 100,
+        total_lots: Math.round(totalLots * 100) / 100,
+        net_lots: Math.round(netLots * 100) / 100,
+        active_stocks: entry.tickers.size,
+        top_buy_tickers: topBuy,
+        top_sell_tickers: topSell,
+        status,
+      };
+    })
+    .filter((b) => matchesFlowStatus(b.status, vFlow));
 
   brokers.sort((a, b) => b.total_value - a.total_value);
   brokers.forEach((b, idx) => {
@@ -661,6 +750,8 @@ export function aggregateBrokersLeaderboardFromSnapshots(
     ],
     meta: {
       period: opts.period ?? "1w",
+      investor: vInvestor,
+      flow: vFlow,
       from: fromDates[0] ?? null,
       to: toDates[toDates.length - 1] ?? null,
       scanned_stocks: scannedTickers.size,
@@ -677,9 +768,18 @@ export function aggregateBrokersLeaderboardFromSnapshots(
 export function extractBrokerStocksFromSnapshots(
   brokerCode: string,
   records: Array<Record<string, unknown>>,
-  opts: { period?: string; limit?: number; stale?: boolean; warnings?: string[] } = {}
+  opts: {
+    period?: string;
+    investor?: string;
+    flow?: string;
+    limit?: number;
+    stale?: boolean;
+    warnings?: string[];
+  } = {}
 ): Record<string, unknown> | null {
   const code = brokerCode.trim().toUpperCase();
+  const vInvestor = (opts.investor ?? "all").trim().toLowerCase();
+  const vFlow = normalizeFlowFilter(opts.flow);
   const seenTickers = new Set<string>();
   const providers = new Set<string>();
   const fromDates: string[] = [];
@@ -720,6 +820,8 @@ export function extractBrokerStocksFromSnapshots(
     const sharePct = stockTotal > 0 ? Math.round((gross / (2 * stockTotal)) * 10_000) / 100 : null;
     const ratio = gross > 0 ? netVal / gross : 0;
     const status = ratio >= 0.05 ? "AKUMULASI" : ratio <= -0.05 ? "DISTRIBUSI" : "NETRAL";
+    if (!matchesFlowStatus(status, vFlow)) continue;
+
     const quoteObj =
       rec.quote && typeof rec.quote === "object" ? (rec.quote as Record<string, unknown>) : null;
 
@@ -766,6 +868,8 @@ export function extractBrokerStocksFromSnapshots(
       code,
       name: brokerName,
       period: opts.period ?? "1w",
+      investor: vInvestor,
+      flow: vFlow,
       from: fromDates[0] ?? null,
       to: toDates[toDates.length - 1] ?? null,
       scanned: seenTickers.size,
@@ -784,7 +888,10 @@ async function fetchSupabaseSnapshot(
   brokerMode: "ticker" | "broker" | "brokers",
   brokerCode: string | null,
   period: string | null,
+  investor: string,
+  flow: string,
   limit: number,
+  allowStaleFallback: boolean,
   userAuthHeader: string | null,
   fetchFn: typeof fetch
 ): Promise<{ payload: Record<string, unknown>; fresh: boolean } | null> {
@@ -826,16 +933,25 @@ async function fetchSupabaseSnapshot(
     return Array.isArray(data) ? data : [];
   };
 
+  const vInvestor = (investor || "all").trim().toLowerCase();
+  const vFlow = normalizeFlowFilter(flow);
+
   try {
     // Special fast path for `broksum` `mode=brokers` (leaderboard) and `mode=broker` (single broker)
     if (endpoint === "broksum" && (brokerMode === "brokers" || (brokerMode === "broker" && brokerCode))) {
-      const nullTickerRows = await queryRows({ ticker: "is.null", limit: "20" });
+      const nullTickerRows = await queryRows({ ticker: "is.null", limit: "25" });
       if (brokerMode === "brokers") {
         const directMatch = nullTickerRows.find((r) => {
           const p = r.payload_json;
           if (!p || p.mode !== "brokers" || !Array.isArray(p.brokers)) return false;
           const meta = p.meta && typeof p.meta === "object" ? (p.meta as Record<string, unknown>) : null;
-          if (period && meta?.period && String(meta.period).toLowerCase() !== period.toLowerCase()) {
+          if (period && String(meta?.period ?? "").toLowerCase() !== period.toLowerCase()) {
+            return false;
+          }
+          if (String(meta?.investor ?? "all").toLowerCase() !== vInvestor) {
+            return false;
+          }
+          if (String(meta?.flow ?? "all").toLowerCase() !== vFlow) {
             return false;
           }
           return true;
@@ -862,7 +978,13 @@ async function fetchSupabaseSnapshot(
               ? (p.broker as Record<string, unknown>)
               : null;
           if (String(b?.code ?? "").toUpperCase() !== target) return false;
-          if (period && b?.period && String(b.period).toLowerCase() !== period.toLowerCase()) {
+          if (period && String(b?.period ?? "").toLowerCase() !== period.toLowerCase()) {
+            return false;
+          }
+          if (String(b?.investor ?? "all").toLowerCase() !== vInvestor) {
+            return false;
+          }
+          if (String(b?.flow ?? "all").toLowerCase() !== vFlow) {
             return false;
           }
           return true;
@@ -882,28 +1004,38 @@ async function fetchSupabaseSnapshot(
         }
       }
 
-      // Aggregate directly from cached per-ticker broksum snapshots in Supabase (Stockbit/IPOT)
-      const tickerRows = await queryRows({ ticker: "not.is.null", limit: "60" });
+      // Aggregate directly from cached per-ticker broksum snapshots matching period & investor
+      const tickerRows = await queryRows({ ticker: "not.is.null", limit: "80" });
       if (tickerRows.length === 0) return null;
-      const payloads = tickerRows
+      const matchedRows = tickerRows.filter((r) =>
+        payloadMatchesPeriodAndInvestor(r.payload_json, period, vInvestor)
+      );
+      const useRows = matchedRows.length > 0 ? matchedRows : allowStaleFallback ? tickerRows : [];
+      if (useRows.length === 0) return null;
+
+      const payloads = useRows
         .map((r) => r.payload_json)
         .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"));
-      const newestUpdatedMs = tickerRows.reduce((maxMs, r) => {
+      const newestUpdatedMs = useRows.reduce((maxMs, r) => {
         const t = r.updated_at ? Date.parse(r.updated_at) : 0;
         return t > maxMs ? t : maxMs;
       }, 0);
-      const refTtlMs = Math.max(900, Number(tickerRows[0]?.ttl_seconds ?? 1800)) * 1000;
-      const fresh = newestUpdatedMs > 0 && Date.now() - newestUpdatedMs < refTtlMs;
+      const refTtlMs = Math.max(900, Number(useRows[0]?.ttl_seconds ?? 1800)) * 1000;
+      const fresh = matchedRows.length > 0 && newestUpdatedMs > 0 && Date.now() - newestUpdatedMs < refTtlMs;
 
       const aggregated =
         brokerMode === "brokers"
           ? aggregateBrokersLeaderboardFromSnapshots(payloads, {
               period: period ?? "1w",
+              investor: vInvestor,
+              flow: vFlow,
               limit,
               stale: !fresh,
             })
           : extractBrokerStocksFromSnapshots(brokerCode!, payloads, {
               period: period ?? "1w",
+              investor: vInvestor,
+              flow: vFlow,
               limit,
               stale: !fresh,
             });
@@ -916,28 +1048,36 @@ async function fetchSupabaseSnapshot(
     }
 
     const rows = await queryRows(
-      ticker ? { ticker: `eq.${ticker}`, limit: "15" } : { limit: "15" }
+      ticker ? { ticker: `eq.${ticker}`, limit: "25" } : { limit: "15" }
     );
     if (rows.length === 0) return null;
 
-    let match = rows[0];
-    if (ticker && period) {
-      const periodRow = rows.find((r) => {
-        const p = r.payload_json;
-        const acc =
-          p && typeof p.accumulation_score === "object" && p.accumulation_score !== null
-            ? (p.accumulation_score as Record<string, unknown>)
-            : null;
-        return acc?.period && String(acc.period).toLowerCase() === period.toLowerCase();
-      });
-      if (periodRow) match = periodRow;
+    let match: SnapshotRow | undefined;
+    if (endpoint === "broksum" && ticker) {
+      match = rows.find((r) => payloadMatchesPeriodAndInvestor(r.payload_json, period, vInvestor));
+      if (!match && allowStaleFallback) {
+        match = rows[0];
+      }
+    } else {
+      match = rows[0];
     }
 
     if (!match?.payload_json) return null;
     const updatedMs = match.updated_at ? Date.parse(match.updated_at) : 0;
     const ttlMs = Math.max(60, Number(match.ttl_seconds ?? 900)) * 1000;
-    const fresh = updatedMs > 0 && Date.now() - updatedMs < ttlMs;
+    const exactScopeMatch =
+      endpoint !== "broksum" || !ticker || payloadMatchesPeriodAndInvestor(match.payload_json, period, vInvestor);
+    const fresh = exactScopeMatch && updatedMs > 0 && Date.now() - updatedMs < ttlMs;
     const payload = structuredClone(match.payload_json);
+    if (endpoint === "broksum" && vFlow !== "all" && payload.broksum && typeof payload.broksum === "object") {
+      const brokObj = payload.broksum as Record<string, unknown>;
+      if (Array.isArray(brokObj.brokers_net)) {
+        brokObj.brokers_net = brokObj.brokers_net.filter(
+          (r) => r && typeof r === "object" && matchesFlowStatus(String((r as Record<string, unknown>).status ?? ""), vFlow)
+        );
+      }
+      brokObj.flow = vFlow;
+    }
     payload.cached = true;
     payload.stale = !fresh;
     if (!fresh) {
@@ -1160,6 +1300,8 @@ export async function executeIdxGatewayRequest(
       ? opts.queryParams.broker ?? null
       : null;
   const periodParam = opts.queryParams.period ?? null;
+  const investorParam = (opts.queryParams.investor ?? opts.queryParams.investor_type ?? "all").toLowerCase();
+  const flowParam = (opts.queryParams.flow ?? opts.queryParams.flow_type ?? "all").toLowerCase();
   const limitParam = Math.max(1, Math.min(100, Number(opts.queryParams.limit ?? 50) || 50));
   let cacheSourceTag = "MISS";
 
@@ -1217,16 +1359,19 @@ export async function executeIdxGatewayRequest(
       }
 
       // Tier 1b: Fresh Supabase snapshot mirrored by local `idx-sidecar` (Stockbit/IPOT/KSEI)
+      // Strictly requires exact (period, investor) match — never serves mismatched period/investor!
       const hasCustomDateFilter = Boolean(opts.queryParams.from || opts.queryParams.to || opts.queryParams.date);
-      const hasCustomInvestorFilter = Boolean(opts.queryParams.investor && opts.queryParams.investor !== "all");
-      if (!configuredSidecar && !opts.forceRefresh && !hasCustomDateFilter && !hasCustomInvestorFilter) {
+      if (!configuredSidecar && !opts.forceRefresh && !hasCustomDateFilter) {
         const supaHit = await fetchSupabaseSnapshot(
           opts.endpoint,
           opts.ticker ?? null,
           brokerMode,
           brokerCode,
           periodParam,
+          investorParam,
+          flowParam,
           limitParam,
+          false,
           userAuthHeader,
           fetchFn
         );
@@ -1343,7 +1488,10 @@ export async function executeIdxGatewayRequest(
       brokerMode,
       brokerCode,
       periodParam,
+      investorParam,
+      flowParam,
       limitParam,
+      true,
       userAuthHeader,
       fetchFn
     );

@@ -21,9 +21,10 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from engine.idx_sidecar.metrics import SidecarMetricsRegistry
 from engine.idx_sidecar.normalizer import (
@@ -476,6 +477,78 @@ class IdxSidecarAdapter:
             force_refresh=force_refresh,
         )
 
+    @staticmethod
+    def _resolve_period_dates(
+        period: str | None,
+        from_date: str | None,
+        to_date: str | None,
+        *,
+        now_wib: datetime | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Converts `1d`/`1w`/`1m`/`3m` presets into effective `(from_iso, to_iso)` in WIB."""
+        if from_date or to_date:
+            return from_date, to_date
+        if not period:
+            return None, None
+        p = period.strip().lower()
+        cur = (now_wib or datetime.now(ZoneInfo("Asia/Jakarta"))).date()
+        while cur.weekday() >= 5:
+            cur -= timedelta(days=1)
+        if p == "1d":
+            start = cur
+        elif p == "1w":
+            start = cur - timedelta(days=6)
+        elif p == "1m":
+            start = cur - timedelta(days=30)
+        elif p == "3m":
+            start = cur - timedelta(days=90)
+        else:
+            start = cur
+        while start < cur and start.weekday() >= 5:
+            start += timedelta(days=1)
+        return start.isoformat(), cur.isoformat()
+
+    @staticmethod
+    def _normalize_flow(flow: str | None) -> str:
+        f = (flow or "all").strip().lower()
+        if f in ("accumulation", "akumulasi", "acc", "buy"):
+            return "accumulation"
+        if f in ("distribution", "distribusi", "dist", "sell"):
+            return "distribution"
+        return "all"
+
+    @staticmethod
+    def _record_matches_broksum_scope(
+        rec: dict[str, Any],
+        *,
+        period: str | None,
+        eff_from: str | None,
+        eff_to: str | None,
+        investor: str,
+    ) -> bool:
+        if not isinstance(rec, dict) or rec.get("mode") in ("broker", "brokers"):
+            return False
+        brok = rec.get("broksum")
+        if not isinstance(brok, dict):
+            return False
+        rec_inv = str(brok.get("investor") or "all").strip().lower()
+        if rec_inv != investor:
+            return False
+        rec_period = str(brok.get("period") or "").strip().lower()
+        if period and rec_period:
+            return rec_period == period.strip().lower()
+        if eff_from and eff_to:
+            r_from = str(brok.get("from") or "")
+            r_to = str(brok.get("to") or "")
+            if r_from and r_to:
+                try:
+                    d_req = (date.fromisoformat(eff_to) - date.fromisoformat(eff_from)).days
+                    d_rec = (date.fromisoformat(r_to) - date.fromisoformat(r_from)).days
+                    return abs(d_req - d_rec) <= 4
+                except ValueError:
+                    pass
+        return True
+
     def get_broksum(
         self,
         *,
@@ -485,6 +558,7 @@ class IdxSidecarAdapter:
         from_date: str | None = None,
         to_date: str | None = None,
         investor: str | None = "all",
+        flow: str | None = "all",
         board: str | None = "all",
         source: str | None = "auto",
         include_bandar: bool = True,
@@ -499,16 +573,25 @@ class IdxSidecarAdapter:
         v_date = validate_iso_date(date_str, field="date")
         v_from, v_to = validate_date_range(from_date, to_date)
         v_investor = validate_choice(investor, ALLOWED_INVESTORS, field="investor", default="all")
+        v_flow = self._normalize_flow(flow)
         v_board = validate_choice(board, ALLOWED_BOARDS, field="board", default="all")
         v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+
+        # Compute effective date range for period presets (1D / 1W / 1M / 3M) so `idx broker`
+        # actually fetches the requested multi-day window instead of defaulting to 1D!
+        eff_from, eff_to = (
+            (None, None)
+            if v_date
+            else self._resolve_period_dates(v_period, v_from, v_to)
+        )
 
         params = {
             "mode": "ticker",
             "ticker": v_ticker,
-            "period": v_period,
+            "period": v_period if not (v_from or v_to or v_date) else None,
             "date": v_date,
-            "from": v_from,
-            "to": v_to,
+            "from": eff_from,
+            "to": eff_to,
             "investor": v_investor,
             "board": v_board,
             "source": v_source,
@@ -529,10 +612,10 @@ class IdxSidecarAdapter:
             if v_date:
                 args.extend(["--date", v_date])
             else:
-                if v_from:
-                    args.extend(["--from", v_from])
-                if v_to:
-                    args.extend(["--to", v_to])
+                if eff_from:
+                    args.extend(["--from", eff_from])
+                if eff_to:
+                    args.extend(["--to", eff_to])
             prov_hint = "ipot" if v_source != "stockbit" else "stockbit"
             env = self.run_cli_json(args, provider_hint=prov_hint)
 
@@ -565,15 +648,31 @@ class IdxSidecarAdapter:
                 except IdxUpstreamError:
                     bandar_env = None
 
-            return normalize_broksum_envelope(v_ticker, env, bandar_env=bandar_env)
+            rec = normalize_broksum_envelope(v_ticker, env, bandar_env=bandar_env)
+            if isinstance(rec.get("broksum"), dict):
+                rec["broksum"]["period"] = v_period or ("custom" if (v_from or v_to or v_date) else "1d")
+                rec["broksum"]["investor"] = v_investor
+                if eff_from and not rec["broksum"].get("from"):
+                    rec["broksum"]["from"] = eff_from
+                if eff_to and not rec["broksum"].get("to"):
+                    rec["broksum"]["to"] = eff_to
+            return rec
 
-        return self._fetch_with_cache_and_fallback(
+        res = self._fetch_with_cache_and_fallback(
             endpoint="broksum",
             ticker=v_ticker,
             params=params,
             fetcher=_fetch,
             force_refresh=force_refresh,
         )
+        if v_flow != "all" and isinstance(res.get("broksum"), dict):
+            want = "AKUMULASI" if v_flow == "accumulation" else "DISTRIBUSI"
+            out = copy.deepcopy(res)
+            b_net = out["broksum"].get("brokers_net") or []
+            out["broksum"]["brokers_net"] = [r for r in b_net if r.get("status") == want]
+            out["broksum"]["flow"] = v_flow
+            return out
+        return res
 
     def get_broker_stocks(
         self,
@@ -582,33 +681,57 @@ class IdxSidecarAdapter:
         period: str | None = "1w",
         from_date: str | None = None,
         to_date: str | None = None,
+        investor: str | None = "all",
+        flow: str | None = "all",
         limit: int | str | None = 25,
-        scan: int | str | None = 100,
+        scan: int | str | None = 25,
         source: str | None = "auto",
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Mode Broker Drill-down (Broker -> Saham): uses fast cached snapshot aggregation + capped scan (default 25)."""
+        """Mode Broker Drill-down (Broker -> Saham): uses period-matched cached snapshot aggregation + capped scan (default 25)."""
         v_code = validate_broker_code(broker_code)
         v_period = validate_choice(period, ALLOWED_PERIODS, field="period", default="1w")
         v_from, v_to = validate_date_range(from_date, to_date)
+        v_investor = validate_choice(investor, ALLOWED_INVESTORS, field="investor", default="all")
+        v_flow = self._normalize_flow(flow)
         v_limit = validate_limit(limit, default=25, min_val=1, max_val=100)
         v_scan = validate_limit(scan, default=25, min_val=10, max_val=60)
         v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+        eff_from, eff_to = self._resolve_period_dates(v_period, v_from, v_to)
+        scope_period = None if (v_from or v_to) else v_period
 
         params = {
             "mode": "broker",
             "broker": v_code,
-            "period": v_period,
-            "from": v_from,
-            "to": v_to,
+            "period": scope_period,
+            "from": eff_from,
+            "to": eff_to,
+            "investor": v_investor,
+            "flow": v_flow,
             "limit": v_limit,
             "scan": v_scan,
             "source": v_source,
         }
 
         def _aggregate_from_cached_tickers(*, stale_flag: bool = False, note: str | None = None) -> dict[str, Any] | None:
-            entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=80)
-            recs = [e.payload for e in entries if isinstance(e.payload, dict)]
+            entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=120)
+            recs = [
+                e.payload
+                for e in entries
+                if self._record_matches_broksum_scope(
+                    e.payload,
+                    period=scope_period,
+                    eff_from=eff_from,
+                    eff_to=eff_to,
+                    investor=v_investor,
+                )
+            ]
+            if not recs and stale_flag:
+                recs = [
+                    e.payload
+                    for e in entries
+                    if isinstance(e.payload, dict) and e.payload.get("mode") not in ("broker", "brokers")
+                ]
             if not recs:
                 return None
             warns = [note] if note else []
@@ -616,24 +739,39 @@ class IdxSidecarAdapter:
                 v_code,
                 recs,
                 period=v_period,
+                investor=v_investor,
+                flow=v_flow,
                 limit=v_limit,
                 stale=stale_flag,
                 warnings=warns,
             )
 
-        # Fast path: aggregate immediately if >= 8 cached broksum snapshots exist locally
+        # Fast path: aggregate immediately if >= 8 fresh matching broksum snapshots exist locally
         if not force_refresh and not v_from and not v_to:
-            cached_entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=80)
-            fresh_recs = [e.payload for e in cached_entries if e.is_fresh() and isinstance(e.payload, dict)]
+            cached_entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=120)
+            fresh_recs = [
+                e.payload
+                for e in cached_entries
+                if e.is_fresh()
+                and self._record_matches_broksum_scope(
+                    e.payload,
+                    period=scope_period,
+                    eff_from=eff_from,
+                    eff_to=eff_to,
+                    investor=v_investor,
+                )
+            ]
             if len(fresh_recs) >= 8:
                 return extract_broker_stocks_from_records(
                     v_code,
                     fresh_recs,
                     period=v_period,
+                    investor=v_investor,
+                    flow=v_flow,
                     limit=v_limit,
                     stale=False,
                     warnings=[
-                        f"Diagregasi instan dari {len(fresh_recs)} snapshot broksum ter-cache (tanpa fan-out 100 request)."
+                        f"Diagregasi instan dari {len(fresh_recs)} snapshot broksum ter-cache ({v_period.upper()}, {v_investor})."
                     ],
                 )
 
@@ -663,7 +801,14 @@ class IdxSidecarAdapter:
                     provider_hint=prov_hint,
                     timeout_override=max(35.0, self.timeout_secs),
                 )
-                return normalize_broker_stocks_envelope(v_code, env)
+                out = normalize_broker_stocks_envelope(v_code, env)
+                if isinstance(out.get("broker"), dict):
+                    out["broker"]["investor"] = v_investor
+                    out["broker"]["flow"] = v_flow
+                if v_flow != "all":
+                    want = "AKUMULASI" if v_flow == "accumulation" else "DISTRIBUSI"
+                    out["stocks"] = [s for s in (out.get("stocks") or []) if s.get("status") == want]
+                return out
             except IdxUpstreamError as exc:
                 fb = _aggregate_from_cached_tickers(
                     stale_flag=True,
@@ -687,21 +832,29 @@ class IdxSidecarAdapter:
         period: str | None = "1w",
         from_date: str | None = None,
         to_date: str | None = None,
+        investor: str | None = "all",
+        flow: str | None = "all",
         limit: int | str | None = 50,
         source: str | None = "auto",
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Mode Broker Leaderboard (Semua Broker Aktif): aggregates cached broksum snapshots + compact 12-ticker warmup."""
+        """Mode Broker Leaderboard (Semua Broker Aktif): aggregates period/investor-matched broksum snapshots + compact 12-ticker warmup."""
         v_period = validate_choice(period, ALLOWED_PERIODS, field="period", default="1w")
         v_from, v_to = validate_date_range(from_date, to_date)
+        v_investor = validate_choice(investor, ALLOWED_INVESTORS, field="investor", default="all")
+        v_flow = self._normalize_flow(flow)
         v_limit = validate_limit(limit, default=50, min_val=1, max_val=100)
         v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+        eff_from, eff_to = self._resolve_period_dates(v_period, v_from, v_to)
+        scope_period = None if (v_from or v_to) else v_period
 
         params = {
             "mode": "brokers",
-            "period": v_period,
-            "from": v_from,
-            "to": v_to,
+            "period": scope_period,
+            "from": eff_from,
+            "to": eff_to,
+            "investor": v_investor,
+            "flow": v_flow,
             "limit": v_limit,
             "source": v_source,
         }
@@ -712,12 +865,22 @@ class IdxSidecarAdapter:
         ]
 
         def _fetch() -> dict[str, Any]:
-            entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=80)
-            recs = [e.payload for e in entries if isinstance(e.payload, dict)]
+            entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=120)
+            recs = [
+                e.payload
+                for e in entries
+                if self._record_matches_broksum_scope(
+                    e.payload,
+                    period=scope_period,
+                    eff_from=eff_from,
+                    eff_to=eff_to,
+                    investor=v_investor,
+                )
+            ]
             have_tickers = {str(r.get("ticker") or "").upper() for r in recs if r.get("ticker")}
             warnings: list[str] = []
 
-            # Warm up a compact 12-ticker batch ONLY if fewer than 6 cached snapshots exist (or force_refresh)
+            # Warm up a compact 12-ticker batch if fewer than 6 matching cached snapshots exist (or force_refresh/custom date)
             if force_refresh or len(have_tickers) < 6 or v_from or v_to:
                 fetched_now: list[dict[str, Any]] = []
                 consecutive_5xx = 0
@@ -730,6 +893,7 @@ class IdxSidecarAdapter:
                             period=None if (v_from or v_to) else v_period,
                             from_date=v_from,
                             to_date=v_to,
+                            investor=v_investor,
                             source=v_source,
                             include_bandar=False,
                             force_refresh=force_refresh,
@@ -745,6 +909,16 @@ class IdxSidecarAdapter:
                 if fetched_now:
                     recs = fetched_now + recs
 
+            used_stale_fallback = False
+            if not recs and entries:
+                recs = [
+                    e.payload
+                    for e in entries
+                    if isinstance(e.payload, dict) and e.payload.get("mode") not in ("broker", "brokers")
+                ]
+                if recs:
+                    used_stale_fallback = True
+
             if not recs:
                 raise IdxUpstreamError(
                     "; ".join(warnings[:2]) or "Belum ada snapshot broksum untuk menyusun leaderboard broker.",
@@ -755,8 +929,10 @@ class IdxSidecarAdapter:
             return aggregate_brokers_leaderboard_from_records(
                 recs,
                 period=v_period,
+                investor=v_investor,
+                flow=v_flow,
                 limit=v_limit,
-                stale=bool(warnings and len(have_tickers) > 0),
+                stale=bool(used_stale_fallback or (warnings and len(have_tickers) > 0)),
                 warnings=warnings[:3],
             )
 

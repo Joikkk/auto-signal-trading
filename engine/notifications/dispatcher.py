@@ -8,7 +8,10 @@ from zoneinfo import ZoneInfo
 
 from engine.notifications.cooldown import can_send_telegram_notification
 from engine.notifications.email_digest import (
-    build_idx_next_day_email_html,
+    build_idx_foreign_ob_digest_html,
+    collect_idx_foreign_accumulation_from_snapshots,
+    enrich_idx_ticker_with_ob_choch,
+    get_configured_digest_foreign_brokers,
     get_next_idx_trading_date_label,
     send_email_html,
 )
@@ -291,12 +294,48 @@ async def dispatch_signal_outcome_notifications(
                 )
 
 
+def _load_idx_broksum_snapshots_for_digest(repo: SupabaseRepo) -> list[dict[str, Any]]:
+    """Loads recent per-ticker IDX broksum snapshots from Supabase (or local sidecar SQLite fallback)."""
+    snapshots: list[dict[str, Any]] = []
+    try:
+        resp = (
+            repo.client.table("idx_sidecar_snapshots")
+            .select("payload_json,updated_at")
+            .eq("endpoint", "broksum")
+            .not_.is_("ticker", "null")
+            .order("updated_at", desc=True)
+            .limit(120)
+            .execute()
+        )
+        for row in resp.data or []:
+            p = row.get("payload_json")
+            if isinstance(p, dict):
+                snapshots.append(p)
+    except Exception as exc:
+        logger.warning("Failed reading Supabase idx_sidecar_snapshots for email digest: %r", exc)
+
+    if not snapshots:
+        try:
+            from engine.idx_sidecar.store import IdxSnapshotStore
+
+            store = IdxSnapshotStore(enable_supabase=False)
+            for entry in store.list_by_endpoint("broksum", ticker_only=True, limit=120):
+                if isinstance(entry.payload, dict):
+                    snapshots.append(entry.payload)
+        except Exception as exc:
+            logger.debug("Local SQLite idx_sidecar fallback unavailable: %r", exc)
+    return snapshots
+
+
 def run_idx_next_day_email_digest(
     repo: SupabaseRepo,
     holiday_dates: set[str] | None = None,
     force: bool = False,
 ) -> int:
-    """Sends Daily IDX Next-Day Buy Plan email to opted-in users (once per trading day at >= 18:00 WIB)."""
+    """
+    Sends redesigned Daily IDX Email Digest (Foreign Accumulation AK/BK + inline OB/CHoCH)
+    to opted-in users (once per trading day at >= 18:00 WIB). Email-only; Telegram untouched.
+    """
     now_wib = datetime.now(WIB)
     today_str = now_wib.strftime("%Y-%m-%d")
     if not force:
@@ -310,33 +349,56 @@ def run_idx_next_day_email_digest(
     next_date_label = get_next_idx_trading_date_label(now_wib, holiday_dates)
     sent_count = 0
 
-    for pref in repo.fetch_all_user_preferences():
+    prefs = repo.fetch_all_user_preferences()
+    eligible = [
+        p
+        for p in prefs
+        if p.get("email_idx_digest_enabled")
+        and (p.get("email_address") or "").strip()
+        and (force or not repo.has_sent_digest_today(str(p["user_id"]), today_start_iso))
+    ]
+    if not eligible:
+        return 0
+
+    # Collect & enrich once per digest run (read-only OB/CHoCH via D1<->1H)
+    target_brokers = get_configured_digest_foreign_brokers()
+    raw_snapshots = _load_idx_broksum_snapshots_for_digest(repo)
+    digest_items = collect_idx_foreign_accumulation_from_snapshots(
+        raw_snapshots,
+        target_brokers=target_brokers,
+        max_items=20,
+    )
+    for item in digest_items:
+        item["ta"] = enrich_idx_ticker_with_ob_choch(item["ticker"])
+
+    subject, html = build_idx_foreign_ob_digest_html(
+        items=digest_items,
+        next_trading_date=next_date_label,
+        app_base_url=app_url,
+        target_brokers=target_brokers,
+    )
+
+    for pref in eligible:
         uid = str(pref["user_id"])
         to_email = (pref.get("email_address") or "").strip()
-        if not pref.get("email_idx_digest_enabled") or not to_email:
-            continue
-        if not force and repo.has_sent_digest_today(uid, today_start_iso):
-            continue
-
-        signals = repo.fetch_idx_next_day_signals(
-            syariah_only=bool(pref.get("idx_syariah_only_default", False))
-        )
-        subject, html = build_idx_next_day_email_html(
-            signals=signals,
-            next_trading_date=next_date_label,
-            app_base_url=app_url,
-        )
         if send_email_html(to_email, subject, html):
             repo.log_notification(user_id=uid, channel="email", category="DAILY_DIGEST")
             repo.insert_inbox_notification(
                 user_id=uid,
                 category="DAILY_DIGEST",
                 market="idx",
-                title=f"IDX Next-Day Buy Plan ({next_date_label})",
-                body=f"Email digest berisi {len(signals)} saham IDX telah dikirim ke {to_email}.",
+                title=f"IDX Digest Asing + OB/CHoCH ({next_date_label})",
+                body=(
+                    f"Email digest berisi {len(digest_items)} saham akumulasi asing "
+                    f"({', '.join(target_brokers)}) + status OB/CHoCH telah dikirim ke {to_email}."
+                ),
             )
             sent_count += 1
-            logger.info("Sent IDX Next-Day Buy Plan email (%d stocks) to %s", len(signals), to_email)
+            logger.info(
+                "Sent IDX Foreign Accumulation + OB/CHoCH email digest (%d stocks) to %s",
+                len(digest_items),
+                to_email,
+            )
 
     return sent_count
 

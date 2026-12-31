@@ -835,15 +835,32 @@ export function parseIpotTopBrokersHtml(html: string): {
  */
 export async function fetchDirectBrokersLeaderboard(opts: {
   period?: string | null;
+  investor?: string | null;
+  flow?: string | null;
   limit?: number;
   fetchFn?: typeof fetch;
 }): Promise<Record<string, unknown>> {
   const fetchFn = opts.fetchFn ?? fetch;
   const period = (opts.period ?? "1w").toLowerCase();
+  const investor = (opts.investor ?? "all").toLowerCase();
+  const flow = (opts.flow ?? "all").toLowerCase();
   const limit = Math.max(1, Math.min(100, opts.limit ?? 50));
 
   const html = await fetchIpotPage(IPOT_TOP_BROKER_ENDPOINT, fetchFn, 7000);
   const parsed = parseIpotTopBrokersHtml(html);
+  const filtered = parsed.brokers
+    .filter((b) => {
+      if (investor === "foreign") return b.kind === "foreign";
+      if (investor === "domestic") return b.kind !== "foreign";
+      return true;
+    })
+    .filter((b) => {
+      if (flow === "accumulation") return b.status === "AKUMULASI";
+      if (flow === "distribution") return b.status === "DISTRIBUSI";
+      return true;
+    })
+    .map((b, idx) => ({ ...b, rank: idx + 1 }));
+
   const sessionDate = latestWeekdayWibIso();
   const warnings = [
     "Leaderboard broker diambil langsung dari 1 halaman publik IPOT (ma-topbroker, sesi bursa terakhir).",
@@ -862,12 +879,14 @@ export async function fetchDirectBrokersLeaderboard(opts: {
     warnings,
     meta: {
       period,
+      investor,
+      flow,
       from: sessionDate,
       to: sessionDate,
       scanned_stocks: null,
-      total_brokers: parsed.brokers.length,
+      total_brokers: filtered.length,
     },
-    brokers: parsed.brokers.slice(0, limit),
+    brokers: filtered.slice(0, limit),
   };
 }
 
@@ -1802,6 +1821,8 @@ export async function executeDirectIdxFallback(opts: {
     if (reqMode === "brokers") {
       return fetchDirectBrokersLeaderboard({
         period: qp.period ?? "1w",
+        investor: qp.investor ?? "all",
+        flow: qp.flow ?? "all",
         limit: qp.limit ? Number(qp.limit) : 50,
         fetchFn,
       });
