@@ -248,6 +248,41 @@ class IdxSnapshotStore:
 
         return entry
 
+    def list_by_endpoint(
+        self,
+        endpoint: str,
+        *,
+        ticker_only: bool = False,
+        limit: int = 80,
+    ) -> list[SnapshotEntry]:
+        sql = "SELECT * FROM idx_snapshots WHERE endpoint = ?"
+        params: list[Any] = [endpoint]
+        if ticker_only:
+            sql += " AND ticker IS NOT NULL"
+        sql += " ORDER BY stored_at DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        out: list[SnapshotEntry] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except Exception:
+                continue
+            out.append(
+                SnapshotEntry(
+                    cache_key=row["cache_key"],
+                    endpoint=row["endpoint"],
+                    ticker=row["ticker"],
+                    source_provider=row["source_provider"],
+                    as_of=row["as_of"],
+                    payload=payload,
+                    stored_at=float(row["stored_at"]),
+                    ttl_seconds=int(row["ttl_seconds"]),
+                )
+            )
+        return out
+
     def stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             total = conn.execute("SELECT COUNT(*) FROM idx_snapshots").fetchone()[0]

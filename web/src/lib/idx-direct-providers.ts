@@ -135,6 +135,8 @@ export const LIQUID_IDX_UNIVERSE = [
 
 const IPOT_BROKSUM_ENDPOINT =
   "https://www.indopremier.com/module/saham/include/data-brokersummary.php";
+const IPOT_TOP_BROKER_ENDPOINT =
+  "https://www.indopremier.com/module/saham/include/ma-topbroker.php";
 const IPOT_ACTIONS_ENDPOINT =
   "https://www.indopremier.com/module/saham/include/corporateaction.php";
 const BROWSER_UA =
@@ -730,12 +732,152 @@ export async function fetchDirectTickerBroksum(opts: {
   };
 }
 
+export interface DirectTopBrokerRow {
+  rank: number;
+  code: string;
+  name: string | null;
+  kind: string | null;
+  total_value: number;
+  net_value: number;
+  buy_value: number;
+  sell_value: number;
+  total_lots: number;
+  buy_lots: number;
+  sell_lots: number;
+  net_lots: number;
+  frequency: number | null;
+  active_stocks: number | null;
+  top_buy_tickers: string[];
+  top_sell_tickers: string[];
+  status: "AKUMULASI" | "DISTRIBUSI" | "NETRAL";
+}
+
+/**
+ * Parses IPOT's single-page `ma-topbroker.php` HTML fragment (matching `fzn0x/idx/src/providers/ipot/topbroker.rs`).
+ * Strips HTML comments first because IPOT appends commented-out placeholder ("Lorem Ipsum") rows.
+ */
+export function parseIpotTopBrokersHtml(html: string): {
+  brokers: DirectTopBrokerRow[];
+  rounded: boolean;
+} {
+  const clean = String(html ?? "").replace(/<!--[\s\S]*?-->/g, "");
+  const startIdx = clean.indexOf("<tbody>");
+  const endIdx = clean.indexOf("</tbody>");
+  if (startIdx < 0 || endIdx < 0) {
+    throw new Error("Format halaman IPOT top broker tidak dikenali (tabel tidak ditemukan).");
+  }
+
+  let rounded = false;
+  const parseNum = (text: string): number | null => {
+    const n = parseIpotNumber(text);
+    if (!n) return null;
+    if (n.rounded) rounded = true;
+    return n.v;
+  };
+
+  const brokers: DirectTopBrokerRow[] = [];
+  clean
+    .slice(startIdx, endIdx)
+    .split("</tr>")
+    .forEach((row) => {
+      const cells = Array.from(row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)).map((m) => ({
+        cls: (m[1].match(/class="([^"]*)"/) || [])[1] || null,
+        text: stripHtml(m[1]),
+      }));
+      if (cells.length < 9) return;
+      const code = cells[1].text.toUpperCase();
+      if (!code || !/^[A-Z0-9]{2,4}$/.test(code)) return;
+      const rank = Number.parseInt(cells[0].text, 10) || brokers.length + 1;
+      const kindKey = (cells[1].cls || "").replace(/^text-/, "");
+      const totalVal = parseNum(cells[3].text) ?? 0;
+      const netVal = parseNum(cells[4].text) ?? 0;
+      const buyVal = parseNum(cells[5].text) ?? 0;
+      const sellVal = parseNum(cells[6].text) ?? 0;
+      const volumeShares = parseNum(cells[7].text) ?? 0;
+      const freq = parseNum(cells[8].text);
+
+      // Skip zero-activity rows
+      if (totalVal <= 0 && volumeShares <= 0 && (freq ?? 0) <= 0) return;
+
+      const totalLots = Math.round(volumeShares / 100);
+      const gross = buyVal + sellVal || totalVal;
+      const ratio = gross > 0 ? netVal / gross : 0;
+      const status: DirectTopBrokerRow["status"] =
+        ratio >= 0.05 ? "AKUMULASI" : ratio <= -0.05 ? "DISTRIBUSI" : "NETRAL";
+
+      brokers.push({
+        rank,
+        code,
+        name: cells[2].text || IDX_BROKER_NAMES[code] || null,
+        kind: KIND_MAP[kindKey] ?? null,
+        total_value: totalVal,
+        net_value: netVal,
+        buy_value: buyVal,
+        sell_value: sellVal,
+        total_lots: totalLots,
+        buy_lots: 0,
+        sell_lots: 0,
+        net_lots: 0,
+        frequency: freq,
+        active_stocks: null,
+        top_buy_tickers: [],
+        top_sell_tickers: [],
+        status,
+      });
+    });
+
+  return { brokers, rounded };
+}
+
+/**
+ * Single-request market-wide broker activity leaderboard (`ma-topbroker.php`).
+ * Zero multi-stock fan-out — only 1 HTTP GET to IPOT.
+ */
+export async function fetchDirectBrokersLeaderboard(opts: {
+  period?: string | null;
+  limit?: number;
+  fetchFn?: typeof fetch;
+}): Promise<Record<string, unknown>> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const period = (opts.period ?? "1w").toLowerCase();
+  const limit = Math.max(1, Math.min(100, opts.limit ?? 50));
+
+  const html = await fetchIpotPage(IPOT_TOP_BROKER_ENDPOINT, fetchFn, 7000);
+  const parsed = parseIpotTopBrokersHtml(html);
+  const sessionDate = latestWeekdayWibIso();
+  const warnings = [
+    "Leaderboard broker diambil langsung dari 1 halaman publik IPOT (ma-topbroker, sesi bursa terakhir).",
+  ];
+  if (parsed.rounded) {
+    warnings.push("Angka bernilai jutaan ke atas dibulatkan oleh IPOT.");
+  }
+
+  return {
+    endpoint: "broksum",
+    mode: "brokers",
+    as_of: new Date().toISOString(),
+    source_provider: "ipot:topbroker",
+    cached: false,
+    stale: false,
+    warnings,
+    meta: {
+      period,
+      from: sessionDate,
+      to: sessionDate,
+      scanned_stocks: null,
+      total_brokers: parsed.brokers.length,
+    },
+    brokers: parsed.brokers.slice(0, limit),
+  };
+}
+
 export async function fetchDirectBrokerStocks(opts: {
   broker: string;
   period?: string | null;
   from?: string | null;
   to?: string | null;
   limit?: number;
+  scan?: number;
   fetchFn?: typeof fetch;
 }): Promise<Record<string, unknown>> {
   const fetchFn = opts.fetchFn ?? fetch;
@@ -744,15 +886,17 @@ export async function fetchDirectBrokerStocks(opts: {
   const toDate = opts.to ?? latestWeekdayWibIso();
   const fromDate = opts.from ?? periodStartIso(period, toDate);
   const limit = Math.max(1, Math.min(100, opts.limit ?? 30));
+  const scanCap = Math.max(10, Math.min(LIQUID_IDX_UNIVERSE.length, opts.scan ?? 18));
 
-  const universe = Array.from(LIQUID_IDX_UNIVERSE);
+  const universe = Array.from(LIQUID_IDX_UNIVERSE).slice(0, scanCap);
   const stocks: Array<Record<string, unknown>> = [];
   let checked = 0;
   let totalBought = 0;
   let totalSold = 0;
+  let lastHttpStatus: number | undefined;
 
-  // Scan in bounded chunks of 7 so Vercel stays fast & polite to IPOT
-  const chunkSize = 7;
+  // Probe in bounded chunks of 6 with early abort if the entire first chunk returns 502/503
+  const chunkSize = 6;
   for (let i = 0; i < universe.length; i += chunkSize) {
     const chunk = universe.slice(i, i + chunkSize);
     const results = await Promise.all(
@@ -763,19 +907,23 @@ export async function fetchDirectBrokerStocks(opts: {
           toMdy(toDate)
         )}&fd=all&board=all`;
         try {
-          const html = await fetchIpotPage(url, fetchFn, 5500);
+          const html = await fetchIpotPage(url, fetchFn, 5000);
           const parsed = parseIpotBrokerSummaryHtml(html);
           if (parsed.invalid) return null;
           return { ticker, parsed };
-        } catch {
+        } catch (err) {
+          const st = (err as Error & { httpStatus?: number })?.httpStatus;
+          if (st) lastHttpStatus = st;
           return null;
         }
       })
     );
 
+    let chunkSuccess = 0;
     for (const item of results) {
       if (!item) continue;
       checked += 1;
+      chunkSuccess += 1;
       const buyRow = item.parsed.buyers.find((r) => r.code === broker);
       const sellRow = item.parsed.sellers.find((r) => r.code === broker);
       if (!buyRow && !sellRow) continue;
@@ -808,15 +956,28 @@ export async function fetchDirectBrokerStocks(opts: {
         sell_rank: sellRow?.rank ?? null,
         net_lots: netLots,
         net_value: netVal,
-        average_price: netVal >= 0 ? buyRow?.average_price ?? sellRow?.average_price ?? null : sellRow?.average_price ?? buyRow?.average_price ?? null,
+        average_price:
+          netVal >= 0
+            ? buyRow?.average_price ?? sellRow?.average_price ?? null
+            : sellRow?.average_price ?? buyRow?.average_price ?? null,
         share_pct: sharePct,
         status,
       });
     }
+
+    // Fail fast if the entire first batch failed with upstream 502/503 (avoid cascading timeouts)
+    if (i === 0 && chunkSuccess === 0 && (lastHttpStatus === 502 || lastHttpStatus === 503)) {
+      break;
+    }
   }
 
   if (checked === 0) {
-    throw new Error("IPOT tidak merespons saat memindai aktivitas broker.");
+    const statusSuffix = lastHttpStatus ? ` (IPOT HTTP ${lastHttpStatus})` : "";
+    const err = new Error(
+      `IPOT tidak merespons saat memindai aktivitas broker${statusSuffix}.`
+    ) as Error & { httpStatus?: number };
+    if (lastHttpStatus) err.httpStatus = lastHttpStatus;
+    throw err;
   }
 
   stocks.sort((a, b) => Math.abs(Number(b.net_value ?? 0)) - Math.abs(Number(a.net_value ?? 0)));
@@ -1637,7 +1798,15 @@ export async function executeDirectIdxFallback(opts: {
   const qp = opts.queryParams;
 
   if (opts.endpoint === "broksum") {
-    if ((qp.mode ?? "ticker").toLowerCase() === "broker") {
+    const reqMode = (qp.mode ?? "ticker").toLowerCase();
+    if (reqMode === "brokers") {
+      return fetchDirectBrokersLeaderboard({
+        period: qp.period ?? "1w",
+        limit: qp.limit ? Number(qp.limit) : 50,
+        fetchFn,
+      });
+    }
+    if (reqMode === "broker") {
       if (!qp.broker) return null;
       return fetchDirectBrokerStocks({
         broker: qp.broker,
@@ -1645,6 +1814,7 @@ export async function executeDirectIdxFallback(opts: {
         from: qp.from ?? null,
         to: qp.to ?? null,
         limit: qp.limit ? Number(qp.limit) : 50,
+        scan: qp.scan ? Number(qp.scan) : 18,
         fetchFn,
       });
     }

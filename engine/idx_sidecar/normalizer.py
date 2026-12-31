@@ -811,3 +811,257 @@ def normalize_history_envelope(ticker: str, tf: str, envelope: dict[str, Any]) -
         "candles": candles,
     }
 
+
+def aggregate_brokers_leaderboard_from_records(
+    records: list[dict[str, Any]],
+    *,
+    period: str = "1w",
+    limit: int = 50,
+    stale: bool = False,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Aggregates an all-broker activity leaderboard (`mode="brokers"`) deterministically
+    from cached per-ticker `broksum` records (avoids synchronous 100-stock fan-out).
+    """
+    by_code: dict[str, dict[str, Any]] = {}
+    providers: list[str] = []
+    latest_as_of = ""
+    from_dates: list[str] = []
+    to_dates: list[str] = []
+    scanned_tickers: set[str] = set()
+
+    for rec in records:
+        if not isinstance(rec, dict) or rec.get("mode") in ("broker", "brokers"):
+            continue
+        ticker = str(rec.get("ticker") or "").upper()
+        brok = rec.get("broksum")
+        if not ticker or not isinstance(brok, dict):
+            continue
+        if ticker in scanned_tickers:
+            continue
+        scanned_tickers.add(ticker)
+
+        if rec.get("source_provider"):
+            providers.append(str(rec["source_provider"]))
+        as_of = str(rec.get("as_of") or "")
+        if as_of > latest_as_of:
+            latest_as_of = as_of
+        if brok.get("from"):
+            from_dates.append(str(brok["from"]))
+        if brok.get("to"):
+            to_dates.append(str(brok["to"]))
+
+        brokers_net = brok.get("brokers_net") or []
+        if not brokers_net:
+            _, brokers_net = _compute_broksum_breakdown(
+                brok.get("buyers") or [],
+                brok.get("sellers") or [],
+                brok.get("total_value"),
+            )
+
+        for row in brokers_net:
+            code = str(row.get("code") or "").upper()
+            if not code:
+                continue
+            b_val = float(row.get("buy_value") or 0.0)
+            s_val = float(row.get("sell_value") or 0.0)
+            b_lots = float(row.get("buy_lots") or 0.0)
+            s_lots = float(row.get("sell_lots") or 0.0)
+            net_val = b_val - s_val
+            entry = by_code.setdefault(
+                code,
+                {
+                    "code": code,
+                    "name": row.get("name"),
+                    "kind": row.get("kind"),
+                    "buy_value": 0.0,
+                    "sell_value": 0.0,
+                    "buy_lots": 0.0,
+                    "sell_lots": 0.0,
+                    "tickers": set(),
+                    "top_moves": [],
+                },
+            )
+            if not entry["name"] and row.get("name"):
+                entry["name"] = row.get("name")
+            if not entry["kind"] and row.get("kind"):
+                entry["kind"] = row.get("kind")
+            entry["buy_value"] += b_val
+            entry["sell_value"] += s_val
+            entry["buy_lots"] += b_lots
+            entry["sell_lots"] += s_lots
+            entry["tickers"].add(ticker)
+            entry["top_moves"].append((ticker, net_val))
+
+    brokers: list[dict[str, Any]] = []
+    for entry in by_code.values():
+        b_val = entry["buy_value"]
+        s_val = entry["sell_value"]
+        total_val = b_val + s_val
+        net_val = b_val - s_val
+        b_lots = entry["buy_lots"]
+        s_lots = entry["sell_lots"]
+        total_lots = b_lots + s_lots
+        net_lots = b_lots - s_lots
+        ratio = (net_val / total_val) if total_val > 0 else 0.0
+        status = "AKUMULASI" if ratio >= 0.05 else "DISTRIBUSI" if ratio <= -0.05 else "NETRAL"
+        moves = sorted(entry["top_moves"], key=lambda x: abs(x[1]), reverse=True)
+        top_buy = [t for t, nv in moves if nv > 0][:3]
+        top_sell = [t for t, nv in moves if nv < 0][:3]
+        brokers.append(
+            {
+                "code": entry["code"],
+                "name": entry["name"],
+                "kind": entry["kind"],
+                "buy_value": round(b_val, 2),
+                "sell_value": round(s_val, 2),
+                "total_value": round(total_val, 2),
+                "net_value": round(net_val, 2),
+                "buy_lots": round(b_lots, 2),
+                "sell_lots": round(s_lots, 2),
+                "total_lots": round(total_lots, 2),
+                "net_lots": round(net_lots, 2),
+                "active_stocks": len(entry["tickers"]),
+                "top_buy_tickers": top_buy,
+                "top_sell_tickers": top_sell,
+                "status": status,
+            }
+        )
+
+    brokers.sort(key=lambda x: float(x["total_value"]), reverse=True)
+    for idx, b in enumerate(brokers, start=1):
+        b["rank"] = idx
+
+    return {
+        "endpoint": "broksum",
+        "mode": "brokers",
+        "as_of": latest_as_of or _now_iso(),
+        "source_provider": _merge_providers(*providers) if providers else "snapshot",
+        "cached": True,
+        "stale": bool(stale),
+        "warnings": list(warnings or []),
+        "meta": {
+            "period": period,
+            "from": min(from_dates) if from_dates else None,
+            "to": max(to_dates) if to_dates else None,
+            "scanned_stocks": len(scanned_tickers),
+            "total_brokers": len(brokers),
+        },
+        "brokers": brokers[: max(1, int(limit))],
+    }
+
+
+def extract_broker_stocks_from_records(
+    broker_code: str,
+    records: list[dict[str, Any]],
+    *,
+    period: str = "1w",
+    limit: int = 50,
+    stale: bool = False,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Extracts a single broker's accumulated/distributed stocks from cached `broksum` records."""
+    code = broker_code.strip().upper()
+    stocks: list[dict[str, Any]] = []
+    providers: list[str] = []
+    latest_as_of = ""
+    from_dates: list[str] = []
+    to_dates: list[str] = []
+    broker_name: str | None = None
+    seen_tickers: set[str] = set()
+    total_bought = 0.0
+    total_sold = 0.0
+
+    for rec in records:
+        if not isinstance(rec, dict) or rec.get("mode") in ("broker", "brokers"):
+            continue
+        ticker = str(rec.get("ticker") or "").upper()
+        brok = rec.get("broksum")
+        if not ticker or ticker in seen_tickers or not isinstance(brok, dict):
+            continue
+        seen_tickers.add(ticker)
+
+        if rec.get("source_provider"):
+            providers.append(str(rec["source_provider"]))
+        as_of = str(rec.get("as_of") or "")
+        if as_of > latest_as_of:
+            latest_as_of = as_of
+        if brok.get("from"):
+            from_dates.append(str(brok["from"]))
+        if brok.get("to"):
+            to_dates.append(str(brok["to"]))
+
+        brokers_net = brok.get("brokers_net") or []
+        if not brokers_net:
+            _, brokers_net = _compute_broksum_breakdown(
+                brok.get("buyers") or [],
+                brok.get("sellers") or [],
+                brok.get("total_value"),
+            )
+
+        hit = next((r for r in brokers_net if str(r.get("code") or "").upper() == code), None)
+        if not hit:
+            continue
+        if not broker_name and hit.get("name"):
+            broker_name = str(hit["name"])
+
+        b_val = float(hit.get("buy_value") or 0.0)
+        s_val = float(hit.get("sell_value") or 0.0)
+        b_lots = float(hit.get("buy_lots") or 0.0)
+        s_lots = float(hit.get("sell_lots") or 0.0)
+        net_val = b_val - s_val
+        net_lots = b_lots - s_lots
+        gross = b_val + s_val
+        stock_total = float(brok.get("total_value") or 0.0)
+        share_pct = round((gross / (2.0 * stock_total)) * 100.0, 2) if stock_total > 0 else None
+        ratio = (net_val / gross) if gross > 0 else 0.0
+        status = "AKUMULASI" if ratio >= 0.05 else "DISTRIBUSI" if ratio <= -0.05 else "NETRAL"
+
+        total_bought += b_val
+        total_sold += s_val
+        stocks.append(
+            {
+                "ticker": ticker,
+                "name": (rec.get("quote") or {}).get("name") or brok.get("name"),
+                "buy_lots": round(b_lots, 2),
+                "buy_value": round(b_val, 2),
+                "buy_avg": hit.get("buy_avg"),
+                "buy_rank": None,
+                "sell_lots": round(s_lots, 2),
+                "sell_value": round(s_val, 2),
+                "sell_avg": hit.get("sell_avg"),
+                "sell_rank": None,
+                "net_lots": round(net_lots, 2),
+                "net_value": round(net_val, 2),
+                "average_price": hit.get("avg_price") or hit.get("buy_avg") or hit.get("sell_avg"),
+                "share_pct": share_pct,
+                "status": status,
+            }
+        )
+
+    stocks.sort(key=lambda x: abs(float(x["net_value"])), reverse=True)
+    return {
+        "endpoint": "broksum",
+        "mode": "broker",
+        "as_of": latest_as_of or _now_iso(),
+        "source_provider": _merge_providers(*providers) if providers else "snapshot",
+        "cached": True,
+        "stale": bool(stale),
+        "warnings": list(warnings or []),
+        "broker": {
+            "code": code,
+            "name": broker_name,
+            "period": period,
+            "from": min(from_dates) if from_dates else None,
+            "to": max(to_dates) if to_dates else None,
+            "scanned": len(seen_tickers),
+            "checked": len(seen_tickers),
+            "bought_value": round(total_bought, 2),
+            "sold_value": round(total_sold, 2),
+            "net_value": round(total_bought - total_sold, 2),
+        },
+        "stocks": stocks[: max(1, int(limit))],
+    }
+
+

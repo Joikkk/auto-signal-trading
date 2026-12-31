@@ -456,4 +456,198 @@ test("IDX gateway Supabase on-demand relay bridges Vercel to local Stockbit side
   }
 });
 
+const SAMPLE_IPOT_TOPBROKER_HTML = `
+<!--Top Broker-->
+<table>
+  <thead>
+    <tr>
+      <th>#</th><th colspan="2">Company</th><th>T.Val</th><th>N.Val</th><th>B.Val</th><th>S.Val</th><th>T.Vol</th><th>T.Freq</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>1</td>
+      <td><span class="text-foreign">AK</span></td>
+      <td><span class="text-foreign">UBS Sekuritas Indonesia</span></td>
+      <td><span>2.11 T</span></td>
+      <td><span>176.10 B</span></td>
+      <td><span>1.14 T</span></td>
+      <td><span>965.90 B</span></td>
+      <td><span>3.08 B</span></td>
+      <td><span>213,043</span></td>
+    </tr>
+    <tr>
+      <td>2</td>
+      <td><span class="text-foreign">ZP</span></td>
+      <td><span class="text-foreign">Maybank Sekuritas Indonesia</span></td>
+      <td><span>910.00 B</span></td>
+      <td><span>-120.00 B</span></td>
+      <td><span>395.00 B</span></td>
+      <td><span>515.00 B</span></td>
+      <td><span>1.20 B</span></td>
+      <td><span>84,100</span></td>
+    </tr>
+  </tbody>
+</table>
+<!-- <tbody><tr><td>99</td><td>XX</td><td>Lorem Ipsum</td><td>1</td><td>1</td><td>1</td><td>1</td><td>1</td><td>1</td></tr></tbody> -->
+`;
+
+test("parseIpotTopBrokersHtml parses single-page IPOT broker leaderboard and strips HTML comments", async () => {
+  const { parseIpotTopBrokersHtml } = await import("./idx-direct-providers.ts");
+  const parsed = parseIpotTopBrokersHtml(SAMPLE_IPOT_TOPBROKER_HTML);
+  assert.equal(parsed.brokers.length, 2);
+  assert.equal(parsed.brokers[0].code, "AK");
+  assert.equal(parsed.brokers[0].kind, "foreign");
+  assert.equal(parsed.brokers[0].status, "AKUMULASI");
+  assert.equal(parsed.brokers[1].code, "ZP");
+  assert.equal(parsed.brokers[1].status, "DISTRIBUSI");
+  assert.equal(parsed.brokers[1].total_lots, 12_000_000);
+});
+
+test("IDX gateway serves mode=brokers leaderboard and ZP drill-down from Supabase snapshots when IPOT returns 502", async () => {
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  process.env.NEXT_PUBLIC_SUPABASE_URL = "https://mock-project.supabase.co";
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "anon-key-test";
+
+  try {
+    const nowIso = new Date().toISOString();
+    const cachedTickerRows = [
+      {
+        cache_key: "idx:broksum:BBCA:1w",
+        ticker: "BBCA",
+        ttl_seconds: 1800,
+        updated_at: nowIso,
+        payload_json: {
+          mode: "ticker",
+          ticker: "BBCA",
+          as_of: nowIso,
+          source_provider: "stockbit",
+          broksum: {
+            from: "2026-12-24",
+            to: "2026-12-30",
+            total_value: 2_000_000_000_000,
+            brokers_net: [
+              {
+                code: "ZP",
+                name: "MAYBANK SEKURITAS INDONESIA",
+                kind: "foreign",
+                buy_lots: 120000,
+                buy_value: 110_000_000_000,
+                buy_avg: 9166,
+                sell_lots: 30000,
+                sell_value: 27_500_000_000,
+                sell_avg: 9150,
+                avg_price: 9166,
+              },
+              {
+                code: "YP",
+                name: "MIRAE ASSET SEKURITAS INDONESIA",
+                kind: "foreign",
+                buy_lots: 80000,
+                buy_value: 73_000_000_000,
+                buy_avg: 9125,
+                sell_lots: 95000,
+                sell_value: 86_800_000_000,
+                sell_avg: 9136,
+                avg_price: 9136,
+              },
+            ],
+          },
+        },
+      },
+      {
+        cache_key: "idx:broksum:BBRI:1w",
+        ticker: "BBRI",
+        ttl_seconds: 1800,
+        updated_at: nowIso,
+        payload_json: {
+          mode: "ticker",
+          ticker: "BBRI",
+          as_of: nowIso,
+          source_provider: "stockbit",
+          broksum: {
+            from: "2026-12-24",
+            to: "2026-12-30",
+            total_value: 1_500_000_000_000,
+            brokers_net: [
+              {
+                code: "ZP",
+                name: "MAYBANK SEKURITAS INDONESIA",
+                kind: "foreign",
+                buy_lots: 90000,
+                buy_value: 45_000_000_000,
+                buy_avg: 5000,
+                sell_lots: 10000,
+                sell_value: 5_000_000_000,
+                sell_avg: 5010,
+                avg_price: 5000,
+              },
+            ],
+          },
+        },
+      },
+    ];
+
+    const mockFetch = (async (url: string) => {
+      const u = String(url);
+      if (u.includes("/rest/v1/idx_sidecar_snapshots") && u.includes("ticker=is.null")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.includes("/rest/v1/idx_sidecar_snapshots") && u.includes("ticker=not.is.null")) {
+        return new Response(JSON.stringify(cachedTickerRows), { status: 200 });
+      }
+      if (u.includes("indopremier.com")) {
+        return new Response("502 Bad Gateway", { status: 502 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const runtime = new IdxGatewayRuntime({ maxPerMinute: 30, windowMs: 60_000 });
+
+    // 1) mode=brokers returns full leaderboard from cached Stockbit ticker snapshots (<150ms, zero IPOT 502!)
+    const lbRes = await executeIdxGatewayRequest({
+      endpoint: "broksum",
+      queryParams: { mode: "brokers", period: "1w", limit: "50" },
+      runtime,
+      fetchFn: mockFetch,
+    });
+    assert.equal(lbRes.status, 200);
+    assert.equal(lbRes.headers["X-IDX-Cache"], "SUPABASE-FRESH");
+    assert.equal(lbRes.body.mode, "brokers");
+    assert.equal(lbRes.body.source_provider, "stockbit");
+    const brokers = lbRes.body.brokers as Array<Record<string, unknown>>;
+    assert.equal(brokers.length, 2);
+    assert.equal(brokers[0].code, "ZP");
+    assert.equal(brokers[0].active_stocks, 2);
+    assert.equal(brokers[0].status, "AKUMULASI");
+
+    // 2) mode=broker&broker=ZP drill-down aggregates ZP's stocks from cached Stockbit snapshots instead of 502!
+    const zpRes = await executeIdxGatewayRequest({
+      endpoint: "broksum",
+      queryParams: { mode: "broker", broker: "ZP", period: "1w", limit: "50" },
+      runtime,
+      fetchFn: mockFetch,
+    });
+    assert.equal(zpRes.status, 200);
+    assert.equal(zpRes.headers["X-IDX-Cache"], "SUPABASE-FRESH");
+    assert.equal(zpRes.body.mode, "broker");
+    const zpMeta = zpRes.body.broker as Record<string, unknown>;
+    assert.equal(zpMeta.code, "ZP");
+    assert.equal(zpMeta.name, "MAYBANK SEKURITAS INDONESIA");
+    const zpStocks = zpRes.body.stocks as Array<Record<string, unknown>>;
+    assert.equal(zpStocks.length, 2);
+    assert.deepEqual(
+      zpStocks.map((s) => s.ticker),
+      ["BBCA", "BBRI"]
+    );
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = prevKey;
+  }
+});
+
+
 

@@ -41,6 +41,15 @@ def dispatch_sidecar_request(
 
     if ep == "broksum":
         mode = str(params.get("mode") or "ticker").strip().lower()
+        if mode == "brokers":
+            return adapter.get_brokers_leaderboard(
+                period=str(params.get("period") or "1w"),
+                from_date=params.get("from"),
+                to_date=params.get("to"),
+                limit=params.get("limit") or 50,
+                source=str(params.get("source") or "auto"),
+                force_refresh=force,
+            )
         if mode == "broker":
             return adapter.get_broker_stocks(
                 broker_code=str(params.get("broker") or ""),
@@ -48,7 +57,7 @@ def dispatch_sidecar_request(
                 from_date=params.get("from"),
                 to_date=params.get("to"),
                 limit=params.get("limit") or 25,
-                scan=params.get("scan") or 100,
+                scan=params.get("scan") or 25,
                 source=str(params.get("source") or "auto"),
                 force_refresh=force,
             )

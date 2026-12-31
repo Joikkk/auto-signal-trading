@@ -141,14 +141,23 @@ def create_sidecar_server(
                     )
                 elif path == "/internal/idx/broksum":
                     mode = (_first(qs, "mode") or "ticker").strip().lower()
-                    if mode == "broker":
+                    if mode == "brokers":
+                        data = svc.get_brokers_leaderboard(
+                            period=_first(qs, "period") or "1w",
+                            from_date=_first(qs, "from"),
+                            to_date=_first(qs, "to"),
+                            limit=_first(qs, "limit") or "50",
+                            source=_first(qs, "source") or "auto",
+                            force_refresh=force,
+                        )
+                    elif mode == "broker":
                         data = svc.get_broker_stocks(
                             broker_code=_first(qs, "broker") or "",
                             period=_first(qs, "period") or "1w",
                             from_date=_first(qs, "from"),
                             to_date=_first(qs, "to"),
                             limit=_first(qs, "limit") or "25",
-                            scan=_first(qs, "scan") or "100",
+                            scan=_first(qs, "scan") or "25",
                             source=_first(qs, "source") or "auto",
                             force_refresh=force,
                         )

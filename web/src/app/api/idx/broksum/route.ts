@@ -26,12 +26,46 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const source = validateChoice(sp.get("source"), ALLOWED_SOURCES, "source", "auto");
     const refresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
 
+    if (mode === "brokers") {
+      const period = validateChoice(sp.get("period"), ALLOWED_PERIODS, "period", "1w");
+      const { from, to } = validateDateRange(sp.get("from"), sp.get("to"));
+      const limit = validateLimit(sp.get("limit"), 50, 1, 100);
+
+      const queryParams = {
+        mode: "brokers",
+        period,
+        from,
+        to,
+        limit: String(limit),
+        source,
+        refresh: refresh ? "1" : undefined,
+      };
+      const result = await executeIdxGatewayRequest({
+        endpoint: "broksum",
+        queryParams,
+        forceRefresh: refresh,
+        clientKey: getClientKey(req.headers),
+        requestHeaders: req.headers,
+        timeoutMs: 25_000,
+        directFallback: () =>
+          executeDirectIdxFallback({
+            endpoint: "broksum",
+            queryParams,
+          }),
+      });
+
+      return NextResponse.json(result.body, {
+        status: result.status,
+        headers: result.headers,
+      });
+    }
+
     if (mode === "broker") {
       const broker = validateBrokerCode(sp.get("broker") ?? sp.get("code"));
       const period = validateChoice(sp.get("period"), ALLOWED_PERIODS, "period", "1w");
       const { from, to } = validateDateRange(sp.get("from"), sp.get("to"));
       const limit = validateLimit(sp.get("limit"), 25, 1, 100);
-      const scan = validateLimit(sp.get("scan"), 100, 10, 200);
+      const scan = validateLimit(sp.get("scan"), 25, 10, 60);
 
       const queryParams = {
         mode: "broker",
@@ -50,7 +84,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         forceRefresh: refresh,
         clientKey: getClientKey(req.headers),
         requestHeaders: req.headers,
-        timeoutMs: 45_000,
+        timeoutMs: 25_000,
         directFallback: () =>
           executeDirectIdxFallback({
             endpoint: "broksum",
@@ -65,7 +99,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     }
 
     if (mode !== "ticker") {
-      throw new IdxGatewayValidationError("Parameter mode harus 'ticker' atau 'broker'.");
+      throw new IdxGatewayValidationError("Parameter mode harus 'ticker', 'broker', atau 'brokers'.");
     }
 
     const ticker = validateIdxTicker(sp.get("ticker"));

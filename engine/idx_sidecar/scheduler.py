@@ -90,6 +90,10 @@ class IdxSidecarScheduler:
                     self.adapter.get_bandar(ticker=ticker, period="1d")
                 except Exception as exc:
                     logger.warning("Near-RT IDX refresh gagal (%s): %s", ticker, exc)
+            try:
+                self.adapter.get_brokers_leaderboard(period="1w")
+            except Exception as exc:
+                logger.warning("Near-RT leaderboard broker sync gagal: %s", exc)
             executed.append("near_rt")
         elif not active and (now - self._last_runs["off_hours_broksum"]) >= self.off_hours_broksum_interval_secs:
             # Low-frequency off-hours snapshot sync so Supabase cache stays warm after 16:00 WIB
@@ -99,6 +103,10 @@ class IdxSidecarScheduler:
                     self.adapter.get_broksum(ticker=ticker, period="1w")
                 except Exception as exc:
                     logger.warning("Off-hours broksum sync gagal (%s): %s", ticker, exc)
+            try:
+                self.adapter.get_brokers_leaderboard(period="1w")
+            except Exception as exc:
+                logger.warning("Off-hours leaderboard broker sync gagal: %s", exc)
             executed.append("off_hours_broksum")
 
         # Batch screener refresh

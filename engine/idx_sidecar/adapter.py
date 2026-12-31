@@ -27,6 +27,8 @@ from typing import Any, Callable
 
 from engine.idx_sidecar.metrics import SidecarMetricsRegistry
 from engine.idx_sidecar.normalizer import (
+    aggregate_brokers_leaderboard_from_records,
+    extract_broker_stocks_from_records,
     normalize_bandar_envelope,
     normalize_bandar_screen_envelope,
     normalize_broker_stocks_envelope,
@@ -585,12 +587,12 @@ class IdxSidecarAdapter:
         source: str | None = "auto",
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Mode Per Broker (Broker -> Saham): wraps `idx bandar broker <CODE>`."""
+        """Mode Broker Drill-down (Broker -> Saham): uses fast cached snapshot aggregation + capped scan (default 25)."""
         v_code = validate_broker_code(broker_code)
         v_period = validate_choice(period, ALLOWED_PERIODS, field="period", default="1w")
         v_from, v_to = validate_date_range(from_date, to_date)
         v_limit = validate_limit(limit, default=25, min_val=1, max_val=100)
-        v_scan = validate_limit(scan, default=100, min_val=10, max_val=200)
+        v_scan = validate_limit(scan, default=25, min_val=10, max_val=60)
         v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
 
         params = {
@@ -603,6 +605,37 @@ class IdxSidecarAdapter:
             "scan": v_scan,
             "source": v_source,
         }
+
+        def _aggregate_from_cached_tickers(*, stale_flag: bool = False, note: str | None = None) -> dict[str, Any] | None:
+            entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=80)
+            recs = [e.payload for e in entries if isinstance(e.payload, dict)]
+            if not recs:
+                return None
+            warns = [note] if note else []
+            return extract_broker_stocks_from_records(
+                v_code,
+                recs,
+                period=v_period,
+                limit=v_limit,
+                stale=stale_flag,
+                warnings=warns,
+            )
+
+        # Fast path: aggregate immediately if >= 8 cached broksum snapshots exist locally
+        if not force_refresh and not v_from and not v_to:
+            cached_entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=80)
+            fresh_recs = [e.payload for e in cached_entries if e.is_fresh() and isinstance(e.payload, dict)]
+            if len(fresh_recs) >= 8:
+                return extract_broker_stocks_from_records(
+                    v_code,
+                    fresh_recs,
+                    period=v_period,
+                    limit=v_limit,
+                    stale=False,
+                    warnings=[
+                        f"Diagregasi instan dari {len(fresh_recs)} snapshot broksum ter-cache (tanpa fan-out 100 request)."
+                    ],
+                )
 
         def _fetch() -> dict[str, Any]:
             args = [
@@ -624,12 +657,108 @@ class IdxSidecarAdapter:
             else:
                 args.extend(["--period", v_period])
             prov_hint = "ipot" if v_source != "stockbit" else "stockbit"
-            env = self.run_cli_json(
-                args,
-                provider_hint=prov_hint,
-                timeout_override=max(45.0, self.timeout_secs),
+            try:
+                env = self.run_cli_json(
+                    args,
+                    provider_hint=prov_hint,
+                    timeout_override=max(35.0, self.timeout_secs),
+                )
+                return normalize_broker_stocks_envelope(v_code, env)
+            except IdxUpstreamError as exc:
+                fb = _aggregate_from_cached_tickers(
+                    stale_flag=True,
+                    note=f"Fallback ke agregasi snapshot lokal karena scan upstream gagal: {exc}",
+                )
+                if fb is not None:
+                    return fb
+                raise
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="broksum",
+            ticker=None,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_brokers_leaderboard(
+        self,
+        *,
+        period: str | None = "1w",
+        from_date: str | None = None,
+        to_date: str | None = None,
+        limit: int | str | None = 50,
+        source: str | None = "auto",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Mode Broker Leaderboard (Semua Broker Aktif): aggregates cached broksum snapshots + compact 12-ticker warmup."""
+        v_period = validate_choice(period, ALLOWED_PERIODS, field="period", default="1w")
+        v_from, v_to = validate_date_range(from_date, to_date)
+        v_limit = validate_limit(limit, default=50, min_val=1, max_val=100)
+        v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+
+        params = {
+            "mode": "brokers",
+            "period": v_period,
+            "from": v_from,
+            "to": v_to,
+            "limit": v_limit,
+            "source": v_source,
+        }
+
+        warmup_basket = [
+            "BBCA", "BBRI", "BMRI", "BBNI", "TLKM", "ASII",
+            "AMMN", "DSSA", "ADRO", "ANTM", "KETR", "BREN",
+        ]
+
+        def _fetch() -> dict[str, Any]:
+            entries = self.store.list_by_endpoint("broksum", ticker_only=True, limit=80)
+            recs = [e.payload for e in entries if isinstance(e.payload, dict)]
+            have_tickers = {str(r.get("ticker") or "").upper() for r in recs if r.get("ticker")}
+            warnings: list[str] = []
+
+            # Warm up a compact 12-ticker batch ONLY if fewer than 6 cached snapshots exist (or force_refresh)
+            if force_refresh or len(have_tickers) < 6 or v_from or v_to:
+                fetched_now: list[dict[str, Any]] = []
+                consecutive_5xx = 0
+                for sym in warmup_basket:
+                    if not force_refresh and not v_from and not v_to and sym in have_tickers:
+                        continue
+                    try:
+                        rec = self.get_broksum(
+                            ticker=sym,
+                            period=None if (v_from or v_to) else v_period,
+                            from_date=v_from,
+                            to_date=v_to,
+                            source=v_source,
+                            include_bandar=False,
+                            force_refresh=force_refresh,
+                        )
+                        fetched_now.append(rec)
+                        consecutive_5xx = 0
+                    except IdxUpstreamError as exc:
+                        warnings.append(f"{sym}: {exc}")
+                        if exc.http_status in (502, 503, 504):
+                            consecutive_5xx += 1
+                            if consecutive_5xx >= 2:
+                                break
+                if fetched_now:
+                    recs = fetched_now + recs
+
+            if not recs:
+                raise IdxUpstreamError(
+                    "; ".join(warnings[:2]) or "Belum ada snapshot broksum untuk menyusun leaderboard broker.",
+                    provider="ipot" if v_source != "stockbit" else "stockbit",
+                    code="provider",
+                )
+
+            return aggregate_brokers_leaderboard_from_records(
+                recs,
+                period=v_period,
+                limit=v_limit,
+                stale=bool(warnings and len(have_tickers) > 0),
+                warnings=warnings[:3],
             )
-            return normalize_broker_stocks_envelope(v_code, env)
 
         return self._fetch_with_cache_and_fallback(
             endpoint="broksum",

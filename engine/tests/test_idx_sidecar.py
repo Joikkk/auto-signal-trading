@@ -85,7 +85,16 @@ def _make_fixture_runner(
         if "stocks history" in joined:
             return CliResult(0, json.dumps(fixtures["history"]), "", 18.0)
         if "broker" in args:
-            return CliResult(0, json.dumps(fixtures["broker"]), "", 22.0)
+            broker_idx = args.index("broker")
+            req_sym = args[broker_idx + 1] if broker_idx + 1 < len(args) else "BBCA"
+            payload = json.loads(json.dumps(fixtures["broker"]))
+            if req_sym.isalpha() and len(req_sym) == 4:
+                d = payload.get("data")
+                if isinstance(d, dict):
+                    d["symbol"] = req_sym.upper()
+                elif isinstance(d, list) and d and isinstance(d[0], dict):
+                    d[0]["symbol"] = req_sym.upper()
+            return CliResult(0, json.dumps(payload), "", 22.0)
         if "bandar detect" in joined:
             return CliResult(0, json.dumps(fixtures["bandar_detect"]), "", 28.0)
         if "bandar screen" in joined:
@@ -454,5 +463,51 @@ def test_relay_dispatch_handles_broksum_broker_and_compare(tmp_path: Path) -> No
     cmp_res = dispatch_sidecar_request(adapter, "compare", {"tickers": "BBCA,BBRI"})
     assert cmp_res["endpoint"] == "compare"
     assert [it["ticker"] for it in cmp_res["items"]] == ["BBCA", "BBRI"]
+
+    lb_res = dispatch_sidecar_request(adapter, "broksum", {"mode": "brokers", "period": "1w", "limit": "20"})
+    assert lb_res["mode"] == "brokers"
+    assert len(lb_res["brokers"]) >= 1
+    assert lb_res["meta"]["scanned_stocks"] >= 1
+
+
+def test_brokers_leaderboard_and_broker_502_cached_fallback(tmp_path: Path) -> None:
+    fixtures = _load_fixtures()
+    store = IdxSnapshotStore(tmp_path / "lb.sqlite", enable_supabase=False)
+    ok_adapter = IdxSidecarAdapter(store=store, runner=_make_fixture_runner(fixtures))
+
+    # Warm 2 tickers in SQLite cache (BBCA & BBRI using fixture brokers including YP/AK/CC)
+    for sym in ("BBCA", "BBRI"):
+        ok_adapter.get_broksum(ticker=sym, include_bandar=False)
+
+    # Simulate upstream IPOT 502 failure for all live calls
+    err_502 = CliResult(
+        3,
+        "",
+        json.dumps({"error": {"code": "provider", "message": "ipot HTTP 502 bad gateway"}}),
+        5.0,
+    )
+    failing_adapter = IdxSidecarAdapter(
+        store=store,
+        max_retries=0,
+        runner=_make_fixture_runner(fixtures, fail_with=err_502),
+    )
+
+    # 1) All-brokers leaderboard aggregates directly from cached snapshots without crashing on 502
+    lb = failing_adapter.get_brokers_leaderboard(period="1w", limit=30)
+    assert lb["mode"] == "brokers"
+    assert lb["meta"]["scanned_stocks"] == 2
+    assert len(lb["brokers"]) >= 3
+    codes = [b["code"] for b in lb["brokers"]]
+    assert "AK" in codes
+    assert lb["brokers"][0]["rank"] == 1
+    assert lb["brokers"][0]["total_value"] >= lb["brokers"][-1]["total_value"]
+
+    # 2) Single-broker drill-down falls back to cached ticker snapshots when live scan returns 502
+    ak_stocks = failing_adapter.get_broker_stocks(broker_code="AK", period="1w", scan=25)
+    assert ak_stocks["mode"] == "broker"
+    assert ak_stocks["broker"]["code"] == "AK"
+    assert len(ak_stocks["stocks"]) == 2
+    assert ak_stocks["stale"] is True
+
 
 
