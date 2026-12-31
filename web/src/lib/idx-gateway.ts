@@ -407,6 +407,17 @@ export function classifyIdxErrorKind(
     return "rate_limited";
   }
   if (
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    lower.includes("http 502") ||
+    lower.includes("http 503") ||
+    lower.includes("http 504") ||
+    lower.includes("bad gateway")
+  ) {
+    return "upstream_error";
+  }
+  if (
     lower.includes("fetch failed") ||
     lower.includes("econnrefused") ||
     lower.includes("enotfound") ||

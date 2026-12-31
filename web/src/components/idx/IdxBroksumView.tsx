@@ -540,14 +540,14 @@ export function IdxBroksumView() {
 
       {/* Controls & Filters Panel */}
       <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#101726]/80 p-3.5 md:p-4">
-        <form onSubmit={handleSubmitSearch} className="flex flex-wrap items-end gap-3">
-          {/* Search Input */}
-          <div className="min-w-[180px] flex-1 space-y-1">
-            <label htmlFor="idx-broksum-input" className="block text-[10px] font-medium uppercase tracking-wide text-slate-500">
-              {mode === "ticker" ? "Kode Emiten IDX (4 Huruf)" : "Kode Broker BEI (2 Huruf)"}
-            </label>
-            <div className="flex gap-2">
-              <div className="relative flex-1">
+        <form onSubmit={handleSubmitSearch} className="space-y-3">
+          {/* Row 1: Search Input + Primary Action Buttons */}
+          <div className="flex flex-wrap items-end gap-2.5">
+            <div className="min-w-[220px] flex-1 space-y-1 sm:max-w-xs">
+              <label htmlFor="idx-broksum-input" className="block text-[10px] font-medium uppercase tracking-wide text-slate-500">
+                {mode === "ticker" ? "Kode Emiten IDX (4 Huruf)" : "Kode Broker BEI (2 Huruf)"}
+              </label>
+              <div className="relative">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                 <input
                   id="idx-broksum-input"
@@ -563,10 +563,13 @@ export function IdxBroksumView() {
                   className="h-[36px] w-full rounded-lg border border-slate-700 bg-slate-900 pl-8 pr-3 font-mono text-xs uppercase text-slate-100 placeholder:normal-case placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                 />
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="submit"
                 disabled={loading}
-                className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-60"
+                className="inline-flex h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-60"
               >
                 Cari
               </button>
@@ -575,7 +578,7 @@ export function IdxBroksumView() {
                   <Link
                     href={buildIdxChartHref(activeTicker, currentBroksumHref)}
                     onClick={() => saveIdxReturnHref(currentBroksumHref)}
-                    className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+                    className="inline-flex h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
                   >
                     <LineChart className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
                     <span>Chart {activeTicker}</span>
@@ -584,16 +587,19 @@ export function IdxBroksumView() {
                     href={`/idx/compare?tickers=${encodeURIComponent(
                       activeTicker === "BBCA" ? "BBCA,BBRI,BMRI,DSSA" : `${activeTicker},BBCA,BBRI,BMRI`
                     )}`}
-                    className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+                    className="inline-flex h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
                     title={`Bandingkan ${activeTicker} dengan emiten IDX lain`}
                   >
                     <GitCompareArrows className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                    <span className="hidden sm:inline">Compare</span>
+                    <span>Compare</span>
                   </Link>
                 </>
               )}
             </div>
           </div>
+
+          {/* Row 2: Period, Date Range, Investor, Flow & Refresh */}
+          <div className="flex flex-wrap items-end gap-3">
 
           {/* Period Presets */}
           <div className="space-y-1">
@@ -718,6 +724,7 @@ export function IdxBroksumView() {
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-sky-400" : ""}`} aria-hidden="true" />
             Refresh
           </button>
+          </div>
         </form>
 
         {/* Quick Picks */}
@@ -786,11 +793,14 @@ export function IdxBroksumView() {
             ? { label: "Sesi / Auth (401/403)", tone: "border-rose-500/40 bg-rose-500/10 text-rose-200" }
             : errorKind === "rate_limited"
             ? { label: "Rate Limit (429)", tone: "border-amber-500/40 bg-amber-500/10 text-amber-200" }
+            : errorKind === "upstream_error"
+            ? { label: "Upstream Provider Gangguan (502/503)", tone: "border-amber-500/45 bg-amber-500/10 text-amber-200" }
             : errorKind === "sidecar_down"
             ? { label: "Sidecar / Upstream Offline", tone: "border-rose-500/40 bg-rose-500/10 text-rose-200" }
             : activeMeta?.stale
             ? { label: "Stale Cache Fallback", tone: "border-amber-500/40 bg-amber-500/10 text-amber-200" }
             : { label: "Catatan Sumber Data", tone: "border-sky-500/35 bg-sky-500/10 text-sky-200" };
+        const isIpot502 = Boolean(errorMsg && errorMsg.includes("502"));
         return (
           <div
             role="status"
@@ -810,6 +820,11 @@ export function IdxBroksumView() {
                   )}
                 </div>
                 {errorMsg && <div className="font-semibold">{errorMsg}</div>}
+                {isIpot502 && (
+                  <div className="text-[11px] opacity-90">
+                    Endpoint broker summary publik IndoPremier (indopremier.com/module/saham/include/*) saat ini sedang mengembalikan 502 Bad Gateway dari sisi server mereka. Coba lagi saat layanan IPOT pulih, atau gunakan sesi Stockbit di sidecar lokal.
+                  </div>
+                )}
                 {activeMeta?.fallback_reason && (
                   <div className="text-[11px] opacity-90">
                     Fallback aktif: {activeMeta.fallback_reason}

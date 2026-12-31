@@ -326,6 +326,7 @@ test("IDX gateway classifies error_kind & validates compare ticker list", async 
   assert.equal(classifyIdxErrorKind(401, "Unauthorized"), "auth_error");
   assert.equal(classifyIdxErrorKind(403, "Cloudflare blocked"), "auth_error");
   assert.equal(classifyIdxErrorKind(429, "Too Many Requests"), "rate_limited");
+  assert.equal(classifyIdxErrorKind(502, "IPOT HTTP 502"), "upstream_error");
   assert.equal(classifyIdxErrorKind(undefined, "fetch failed"), "sidecar_down");
 
   assert.deepEqual(validateTickerList("bbca, bbri.jk, BMRI, BBCA"), ["BBCA", "BBRI", "BMRI"]);
