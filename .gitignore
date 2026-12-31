@@ -5,6 +5,10 @@
 engine/.env
 web/.env
 web/.env.local
+*stockbit-session*.json
+*idx-session*.json
+*.cookies
+
 
 # Python
 __pycache__/

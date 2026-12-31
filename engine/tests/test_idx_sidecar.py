@@ -1,0 +1,372 @@
+"""
+Unit & Integration tests for the isolated IDX Sidecar Engine (`fzn0x/idx`).
+Uses recorded fixtures in `engine/tests/fixtures/idx_sidecar/` (zero external network calls).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from engine.idx_sidecar.adapter import CliResult, IdxSidecarAdapter, IdxUpstreamError
+from engine.idx_sidecar.metrics import SidecarMetricsRegistry
+from engine.idx_sidecar.scheduler import IdxSidecarScheduler
+from engine.idx_sidecar.server import create_sidecar_server
+from engine.idx_sidecar.store import (
+    IdxSnapshotStore,
+    get_idx_session_status,
+    get_ttl_for_endpoint,
+)
+from engine.idx_sidecar.validation import (
+    IdxValidationError,
+    validate_date_range,
+    validate_filter_dsl,
+    validate_idx_ticker,
+    validate_limit,
+)
+
+FIXTURES_PATH = Path(__file__).parent / "fixtures" / "idx_sidecar" / "idx_envelopes.json"
+WIB = ZoneInfo("Asia/Jakarta")
+
+
+def _load_fixtures() -> dict[str, Any]:
+    return json.loads(FIXTURES_PATH.read_text(encoding="utf-8"))
+
+
+def _make_fixture_runner(
+    fixtures: dict[str, Any],
+    *,
+    fail_with: CliResult | None = None,
+    delay_secs: float = 0.0,
+    call_counter: list[list[str]] | None = None,
+):
+    def _runner(args: list[str], _env: dict[str, str], _timeout: float) -> CliResult:
+        if call_counter is not None:
+            call_counter.append(list(args))
+        if delay_secs > 0:
+            time.sleep(delay_secs)
+        if fail_with is not None:
+            return fail_with
+
+        joined = " ".join(args)
+        if "version" in args:
+            return CliResult(0, json.dumps({"version": "0.8.6", "providers": ["yahoo", "msn"]}), "", 4.0)
+        if "cache" in args and "stats" in args:
+            return CliResult(0, json.dumps({"dir": "/tmp/idx_cache", "files": 3, "bytes": 4096}), "", 2.0)
+        if "stockbit" in args and "status" in args:
+            return CliResult(
+                0,
+                json.dumps({
+                    "logged_in": False,
+                    "renewable": False,
+                    "expired": True,
+                    "reason": "refresh token expired",
+                    "access": {"present": False, "expires_at": None, "expires_in_secs": None},
+                    "refresh": {"present": True, "expires_at": 1700000000, "expires_in_secs": -120},
+                }),
+                "",
+                3.0,
+            )
+        if "stocks screen" in joined:
+            return CliResult(0, json.dumps(fixtures["screener"]), "", 45.0)
+        if "broker" in args:
+            return CliResult(0, json.dumps(fixtures["broker"]), "", 22.0)
+        if "bandar detect" in joined:
+            return CliResult(0, json.dumps(fixtures["bandar_detect"]), "", 28.0)
+        if "bandar screen" in joined:
+            return CliResult(0, json.dumps(fixtures["bandar_screen"]), "", 55.0)
+        if "stocks fundamental" in joined:
+            return CliResult(0, json.dumps(fixtures["fundamentals"]), "", 30.0)
+        if "stocks technical" in joined:
+            return CliResult(0, json.dumps(fixtures["technical"]), "", 18.0)
+        if "stocks actions" in joined:
+            return CliResult(0, json.dumps(fixtures["actions"]), "", 15.0)
+        if "stocks news" in joined:
+            return CliResult(0, json.dumps(fixtures["news"]), "", 12.0)
+        if "ownership ticker" in joined:
+            return CliResult(0, json.dumps(fixtures["ownership_holders"]), "", 8.0)
+        if "ownership composition" in joined:
+            return CliResult(0, json.dumps(fixtures["ownership_composition"]), "", 9.0)
+        if "ownership institutions" in joined:
+            return CliResult(0, json.dumps(fixtures["ownership_institutions"]), "", 14.0)
+        if "ownership sync" in joined:
+            return CliResult(0, json.dumps({"schema": "idx.ownership.snapshot-sync.v1", "provider": "github-mirror", "data": {"action": "up_to_date"}}), "", 10.0)
+        return CliResult(2, "", json.dumps({"error": {"code": "usage", "message": f"unexpected args: {joined}"}}), 1.0)
+
+    return _runner
+
+
+def test_real_idx_binary_json_jsonl_csv_and_cache_if_installed() -> None:
+    """Verifies installed `idx` binary handles -o json, -o jsonl, -o csv, and cache stats offline."""
+    idx_bin = shutil.which("idx") or str(Path.home() / ".local" / "bin" / "idx")
+    if not (os.path.isfile(idx_bin) and os.access(idx_bin, os.X_OK)):
+        pytest.skip("idx binary not installed in this environment")
+
+    v = subprocess.run([idx_bin, "-o", "json", "version"], capture_output=True, text=True, check=True)
+    assert "version" in json.loads(v.stdout)
+
+    cs = subprocess.run([idx_bin, "-o", "json", "cache", "stats"], capture_output=True, text=True, check=True)
+    assert "dir" in json.loads(cs.stdout)
+
+    jl = subprocess.run([idx_bin, "-o", "jsonl", "market", "holidays", "--year", "2026"], capture_output=True, text=True, check=True)
+    lines = [l for l in jl.stdout.splitlines() if l.strip()]
+    assert len(lines) >= 10
+    assert "date" in json.loads(lines[0])
+
+    csv_out = subprocess.run([idx_bin, "-o", "csv", "market", "holidays", "--year", "2026"], capture_output=True, text=True, check=True)
+    assert csv_out.stdout.splitlines()[0].startswith("date,")
+
+
+def test_strict_input_validation_and_injection_defense() -> None:
+    assert validate_idx_ticker("bbca") == "BBCA"
+    assert validate_idx_ticker("BBRI.JK") == "BBRI"
+
+    for bad in ("", "BTCUSDT", "BBC", "BBCA1", "BBCA;ls", "../etc", "BBCA --offline"):
+        with pytest.raises(IdxValidationError):
+            validate_idx_ticker(bad)
+
+    assert validate_date_range("2026-10-01", "2026-10-16") == ("2026-10-01", "2026-10-16")
+    with pytest.raises(IdxValidationError):
+        validate_date_range("2026-10-20", "2026-10-01")
+    with pytest.raises(IdxValidationError):
+        validate_date_range("2024-01-01", "2026-01-01")
+
+    assert validate_limit("25") == 25
+    with pytest.raises(IdxValidationError):
+        validate_limit(500)
+
+    assert validate_filter_dsl("pe<10,div>5,mcap>5T") == "pe<10,div>5,mcap>5T"
+    with pytest.raises(IdxValidationError):
+        validate_filter_dsl("pe<10;rm -rf /")
+    with pytest.raises(IdxValidationError):
+        validate_filter_dsl("--no-cache")
+
+
+def test_normalizer_canonical_contract_for_all_five_endpoints(tmp_path: Path) -> None:
+    fixtures = _load_fixtures()
+    store = IdxSnapshotStore(tmp_path / "snap.sqlite", enable_supabase=False)
+    adapter = IdxSidecarAdapter(store=store, runner=_make_fixture_runner(fixtures))
+
+    canonical_keys = {
+        "ticker",
+        "as_of",
+        "quote",
+        "technical",
+        "broksum",
+        "accumulation_score",
+        "fundamentals",
+        "corporate_actions",
+        "ownership",
+        "news",
+        "source_provider",
+    }
+
+    # 1) Broksum
+    brok = adapter.get_broksum(ticker="BBCA")
+    assert canonical_keys.issubset(brok.keys())
+    assert brok["ticker"] == "BBCA"
+    assert brok["broksum"]["foreign_net_value"] == 303900000000.0
+    assert brok["source_provider"] == "ipot"
+    assert brok["fundamentals"] is None  # never invents missing sections
+
+    # 2) Bandar detect + screen
+    bandar = adapter.get_bandar(ticker="BBCA", period="1w")
+    assert canonical_keys.issubset(bandar.keys())
+    assert bandar["accumulation_score"]["signal"] == "accumulation"
+    assert bandar["accumulation_score"]["score"] >= 70
+    assert bandar["broksum"]["total_lots"] == 1650000
+
+    bscreen = adapter.get_bandar(preset="accumulation", limit=10)
+    assert bscreen["mode"] == "screen"
+    assert len(bscreen["items"]) == 1
+    assert canonical_keys.issubset(bscreen["items"][0].keys())
+
+    # 3) Fundamentals (+ technical, corporate_actions, news)
+    fund = adapter.get_fundamentals(ticker="BBCA")
+    assert canonical_keys.issubset(fund.keys())
+    assert fund["fundamentals"]["valuation"]["pe_trailing"] == pytest.approx(12.87)
+    assert fund["fundamentals"]["health"]["debt_to_equity"] is None  # preserves null!
+    assert fund["technical"]["rsi14"] == pytest.approx(54.2)
+    assert len(fund["corporate_actions"]["actions"]) == 1
+    assert len(fund["news"]) == 1
+
+    # 4) Ownership (KSEI holders + composition + MSN institutions)
+    own = adapter.get_ownership(ticker="BBCA")
+    assert canonical_keys.issubset(own.keys())
+    assert own["ownership"]["ksei_holders"]["holders"][0]["controller_or_affiliate"] == "CONTROLLER"
+    assert own["ownership"]["ksei_composition"]["foreign_pct"] == pytest.approx(67.2201)
+    assert own["ownership"]["institutions"]["institutions_pct"] == pytest.approx(24.5)
+
+    # 5) Screener
+    scr = adapter.get_screener(preset="low-pe", limit=10)
+    assert scr["endpoint"] == "screener"
+    assert len(scr["items"]) == 1
+    assert canonical_keys.issubset(scr["items"][0].keys())
+    assert scr["items"][0]["ticker"] == "BBCA"
+
+
+def test_fallback_to_stale_snapshot_on_401_403_429_and_metrics(tmp_path: Path) -> None:
+    fixtures = _load_fixtures()
+    store = IdxSnapshotStore(tmp_path / "snap.sqlite", enable_supabase=False)
+    metrics = SidecarMetricsRegistry()
+
+    # Populate snapshot first
+    ok_adapter = IdxSidecarAdapter(store=store, metrics=metrics, runner=_make_fixture_runner(fixtures))
+    fresh = ok_adapter.get_broksum(ticker="BBCA")
+    assert fresh["stale"] is False
+
+    # Simulate 429 rate-limit failure on refresh -> must fall back to stale snapshot and record 429 metric
+    err_429 = CliResult(
+        3,
+        "",
+        json.dumps({"error": {"code": "provider", "message": "ipot HTTP 429 too many requests"}}),
+        12.0,
+    )
+    failing_adapter = IdxSidecarAdapter(
+        store=store,
+        metrics=metrics,
+        max_retries=0,
+        runner=_make_fixture_runner(fixtures, fail_with=err_429),
+    )
+    stale_resp = failing_adapter.get_broksum(ticker="BBCA", force_refresh=True)
+    assert stale_resp["stale"] is True
+    assert stale_resp["cached"] is True
+    assert "429" in stale_resp["fallback_reason"]
+    assert stale_resp["broksum"]["foreign_net_value"] == 303900000000.0
+
+    # Simulate 401 Stockbit session expired -> records status_401 + session alert
+    err_401 = CliResult(
+        3,
+        "",
+        json.dumps({"error": {"code": "provider", "message": "stockbit HTTP 401 unauthorized: refused the refresh token"}}),
+        9.0,
+    )
+    sb_adapter = IdxSidecarAdapter(
+        store=store,
+        metrics=metrics,
+        max_retries=0,
+        runner=_make_fixture_runner(fixtures, fail_with=err_401),
+    )
+    with pytest.raises(IdxUpstreamError) as exc_info:
+        sb_adapter.get_broksum(ticker="BBRI", source="stockbit")
+    assert exc_info.value.http_status == 401
+
+    session_alert = ok_adapter.check_stockbit_session()
+    assert session_alert["state"] == "expired"
+    assert "ALERT:" in (session_alert["message"] or "")
+
+    snap = metrics.snapshot()
+    assert snap["providers"]["ipot"]["status_429"] == 1
+    assert snap["providers"]["stockbit"]["status_401"] == 1
+    assert snap["stockbit_session"]["state"] == "expired"
+
+
+def test_singleflight_request_coalescing_deduplicates_concurrent_calls(tmp_path: Path) -> None:
+    fixtures = _load_fixtures()
+    calls: list[list[str]] = []
+    store = IdxSnapshotStore(tmp_path / "snap.sqlite", enable_supabase=False)
+    metrics = SidecarMetricsRegistry()
+    adapter = IdxSidecarAdapter(
+        store=store,
+        metrics=metrics,
+        runner=_make_fixture_runner(fixtures, delay_secs=0.15, call_counter=calls),
+    )
+
+    results: list[dict[str, Any]] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(adapter.get_broksum(ticker="BBCA")))
+        for _ in range(5)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == 5
+    # Only 1 actual subprocess CLI execution should occur across 5 concurrent identical requests
+    assert len(calls) == 1
+    assert metrics.snapshot()["coalesced_requests"] == 4
+
+
+def test_idx_session_ttl_and_scheduler_behavior(tmp_path: Path) -> None:
+    # Tuesday 10:00 WIB -> Open (short near-RT TTL)
+    open_dt = datetime(2026, 11, 3, 10, 0, tzinfo=WIB)
+    assert get_idx_session_status(open_dt) == "Open"
+    assert get_ttl_for_endpoint("broksum", open_dt) == 90
+
+    # Saturday 10:00 WIB -> Closed (long off-hours TTL)
+    closed_dt = datetime(2026, 11, 7, 10, 0, tzinfo=WIB)
+    assert get_idx_session_status(closed_dt) == "Closed"
+    assert get_ttl_for_endpoint("broksum", closed_dt) == 1800
+
+    fixtures = _load_fixtures()
+    store = IdxSnapshotStore(tmp_path / "snap.sqlite", enable_supabase=False)
+    adapter = IdxSidecarAdapter(store=store, runner=_make_fixture_runner(fixtures))
+    sched = IdxSidecarScheduler(adapter, watchlist=["BBCA"])
+
+    # Off-hours: skips near_rt, runs batch jobs
+    off_res = sched.run_once(now_ts=1_000_000.0, session_active=False)
+    assert "near_rt" not in off_res["executed"]
+    assert "screener" in off_res["executed"]
+    assert "fundamentals" in off_res["executed"]
+    assert "ownership" in off_res["executed"]
+
+    # Active session: executes near_rt
+    on_res = sched.run_once(now_ts=1_000_200.0, session_active=True)
+    assert "near_rt" in on_res["executed"]
+
+
+def test_internal_http_sidecar_server_auth_and_endpoints(tmp_path: Path) -> None:
+    fixtures = _load_fixtures()
+    store = IdxSnapshotStore(tmp_path / "snap.sqlite", enable_supabase=False)
+    adapter = IdxSidecarAdapter(store=store, runner=_make_fixture_runner(fixtures))
+    server = create_sidecar_server(host="127.0.0.1", port=0, adapter=adapter, internal_token="test-secret-xyz")
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+        # /health is accessible internally without token
+        with urllib.request.urlopen(f"{base}/health", timeout=3) as resp:
+            h = json.loads(resp.read().decode("utf-8"))
+            assert h["status"] == "ok"
+
+        # Missing internal token -> 401
+        with pytest.raises(urllib.error.HTTPError) as e401:
+            urllib.request.urlopen(f"{base}/internal/idx/broksum?ticker=BBCA", timeout=3)
+        assert e401.value.code == 401
+
+        # Invalid ticker -> 400
+        req_bad = urllib.request.Request(
+            f"{base}/internal/idx/broksum?ticker=BTCUSDT",
+            headers={"X-Internal-Token": "test-secret-xyz"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as e400:
+            urllib.request.urlopen(req_bad, timeout=3)
+        assert e400.value.code == 400
+
+        # Valid authorized request -> 200 normalized JSON
+        req_ok = urllib.request.Request(
+            f"{base}/internal/idx/broksum?ticker=BBCA",
+            headers={"X-Internal-Token": "test-secret-xyz"},
+        )
+        with urllib.request.urlopen(req_ok, timeout=3) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            assert body["ticker"] == "BBCA"
+            assert body["broksum"]["foreign_net_value"] == 303900000000.0
+    finally:
+        server.shutdown()
+        server.server_close()

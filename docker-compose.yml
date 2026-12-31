@@ -12,3 +12,37 @@ services:
       - ENGINE_DATA_DIR=/app/data
     volumes:
       - ./engine/data:/app/data
+
+  # Isolated IDX-only data sidecar (`fzn0x/idx`). Internal network only (NO public ports).
+  # Zero coupling with Crypto screening / OB Radar workers.
+  idx-sidecar:
+    build:
+      context: .
+      dockerfile: engine/idx_sidecar/Dockerfile
+    container_name: auto-signal-idx-sidecar
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Jakarta
+      - IDX_BIN=/usr/local/bin/idx
+      - IDX_OUTPUT=json
+      - IDX_CACHE_DIR=/app/idx_cache
+      - IDX_CONFIG=/app/idx_config/config.toml
+      - IDX_STOCKBIT_SESSION=/app/idx_config/stockbit-session.json
+      - IDX_SIDECAR_DATA_DIR=/app/idx_sidecar_data
+      - IDX_SIDECAR_HOST=0.0.0.0
+      - IDX_SIDECAR_PORT=8787
+    expose:
+      - "8787"
+    networks:
+      - idx-internal
+    volumes:
+      - ./engine/data/idx_cache:/app/idx_cache
+      - ./engine/data/idx_config:/app/idx_config
+      - ./engine/data/idx_sidecar:/app/idx_sidecar_data
+
+networks:
+  idx-internal:
+    driver: bridge
+

@@ -1,0 +1,834 @@
+"""
+Internal CLI Adapter for `fzn0x/idx` (`idx` binary):
+  - Executes `idx` strictly via argv list (`shell=False`) with sanitized inputs.
+  - Enforces per-call timeout & limited retry with jitter/backoff on transient failures.
+  - Detects HTTP 401/403/429, Cloudflare `blocked`, and Stockbit session expiration.
+  - Deduplicates concurrent in-flight requests (singleflight request coalescing).
+  - Serves fresh cache during IDX-session-aware TTL and falls back to last known
+    snapshot (`stale: true`, `fallback_reason`) whenever an upstream provider fails.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from concurrent.futures import Future
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from engine.idx_sidecar.metrics import SidecarMetricsRegistry
+from engine.idx_sidecar.normalizer import (
+    normalize_bandar_envelope,
+    normalize_bandar_screen_envelope,
+    normalize_broksum_envelope,
+    normalize_fundamentals_bundle,
+    normalize_ownership_bundle,
+    normalize_screener_envelope,
+)
+from engine.idx_sidecar.store import IdxSnapshotStore, get_idx_session_status, get_ttl_for_endpoint
+from engine.idx_sidecar.validation import (
+    ALLOWED_BANDAR_PRESETS,
+    ALLOWED_BANDAR_SORTS,
+    ALLOWED_BOARDS,
+    ALLOWED_INVESTORS,
+    ALLOWED_PERIODS,
+    ALLOWED_PROVIDERS,
+    ALLOWED_SCREEN_PRESETS,
+    ALLOWED_SCREEN_SORTS,
+    ALLOWED_SOURCES,
+    validate_choice,
+    validate_date_range,
+    validate_filter_dsl,
+    validate_idx_ticker,
+    validate_iso_date,
+    validate_limit,
+    validate_top,
+)
+
+logger = logging.getLogger("idx_sidecar.adapter")
+
+HTTP_STATUS_RE = re.compile(r"\b(401|403|429|500|502|503|504)\b")
+SECRET_REDACT_RE = re.compile(
+    r"(?i)(token|cookie|crumb|authorization|password|secret|key)\s*[:=]\s*[^\s,;\"']+"
+)
+
+
+def _redact(text: str) -> str:
+    return SECRET_REDACT_RE.sub(r"\1=<redacted>", text or "")
+
+
+@dataclass
+class CliResult:
+    exit_code: int
+    stdout: str
+    stderr: str
+    latency_ms: float
+
+
+class IdxUpstreamError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "idx",
+        code: str = "provider",
+        http_status: int | None = None,
+        exit_code: int = 3,
+    ) -> None:
+        super().__init__(_redact(message))
+        self.provider = provider
+        self.code = code
+        self.http_status = http_status
+        self.exit_code = exit_code
+
+
+class _SingleFlight:
+    """Thread-safe in-flight request coalescing by cache key."""
+
+    def __init__(self, metrics: SidecarMetricsRegistry) -> None:
+        self._lock = threading.Lock()
+        self._inflight: dict[str, Future[dict[str, Any]]] = {}
+        self._metrics = metrics
+
+    def run(self, key: str, fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        owner = False
+        with self._lock:
+            fut = self._inflight.get(key)
+            if fut is None:
+                fut = Future()
+                self._inflight[key] = fut
+                owner = True
+            else:
+                self._metrics.record_coalesced()
+
+        if not owner:
+            return copy.deepcopy(fut.result())
+
+        try:
+            result = fn()
+            fut.set_result(result)
+            return copy.deepcopy(result)
+        except Exception as exc:
+            fut.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+
+
+class IdxSidecarAdapter:
+    """High-level isolated IDX Sidecar adapter wrapping `fzn0x/idx`."""
+
+    def __init__(
+        self,
+        *,
+        binary_path: str | None = None,
+        store: IdxSnapshotStore | None = None,
+        metrics: SidecarMetricsRegistry | None = None,
+        timeout_secs: float | None = None,
+        max_retries: int = 1,
+        runner: Callable[[list[str], dict[str, str], float], CliResult] | None = None,
+    ) -> None:
+        self.binary_path = self._resolve_binary(binary_path)
+        data_dir = Path(os.getenv("IDX_SIDECAR_DATA_DIR", "./engine/data/idx_sidecar"))
+        self.store = store or IdxSnapshotStore(data_dir / "idx_sidecar_snapshots.sqlite")
+        self.metrics = metrics or SidecarMetricsRegistry()
+        self.timeout_secs = float(timeout_secs if timeout_secs is not None else os.getenv("IDX_TIMEOUT_SECS", "15"))
+        self.max_retries = max(0, min(3, int(max_retries)))
+        self._runner = runner or self._subprocess_runner
+        self._singleflight = _SingleFlight(self.metrics)
+
+    @staticmethod
+    def _resolve_binary(explicit: str | None) -> str:
+        candidates = [
+            explicit,
+            os.getenv("IDX_BIN"),
+            "/usr/local/bin/idx",
+            str(Path.home() / ".local" / "bin" / "idx"),
+            "idx",
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            if os.path.isabs(cand) and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+            found = shutil.which(cand)
+            if found:
+                return found
+        return explicit or os.getenv("IDX_BIN") or "idx"
+
+    def _build_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["IDX_OUTPUT"] = "json"
+        env["NO_COLOR"] = "1"
+        env["IDX_PROGRESS"] = "never"
+        cache_dir = os.getenv("IDX_CACHE_DIR")
+        if cache_dir:
+            Path(cache_dir).mkdir(parents=True, exist_ok=True)
+            env["IDX_CACHE_DIR"] = cache_dir
+        return env
+
+    def _subprocess_runner(self, args: list[str], env: dict[str, str], timeout_s: float) -> CliResult:
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                [self.binary_path, *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout_s,
+                check=False,
+            )
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return CliResult(
+                exit_code=int(proc.returncode),
+                stdout=proc.stdout or "",
+                stderr=proc.stderr or "",
+                latency_ms=elapsed,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            raise IdxUpstreamError(
+                f"idx CLI timed out after {timeout_s:.1f}s",
+                code="timeout",
+                exit_code=3,
+            ) from exc
+        except FileNotFoundError as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            raise IdxUpstreamError(
+                f"Binary `idx` tidak ditemukan di '{self.binary_path}'. Pasang `fzn0x/idx` terlebih dahulu.",
+                code="binary_missing",
+                exit_code=6,
+            ) from exc
+
+    def _classify_cli_error(self, res: CliResult, default_provider: str) -> IdxUpstreamError:
+        err_code = "provider"
+        err_msg = (res.stderr or res.stdout or f"idx exited with code {res.exit_code}").strip()
+        try:
+            parsed = json.loads(res.stderr.strip().splitlines()[-1])
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                err_code = str(parsed["error"].get("code") or err_code)
+                err_msg = str(parsed["error"].get("message") or err_msg)
+        except Exception:
+            pass
+
+        http_status: int | None = None
+        m = HTTP_STATUS_RE.search(err_msg)
+        if m:
+            http_status = int(m.group(1))
+
+        lower = err_msg.lower()
+        provider = default_provider
+        for pname in ("stockbit", "ipot", "yahoo", "msn", "ksei", "idx"):
+            if pname in lower:
+                provider = pname
+                break
+
+        if "unauthorized" in lower or "session expired" in lower or "refused the refresh" in lower:
+            http_status = http_status or 401
+        elif "forbidden" in lower or "cloudflare" in lower or err_code == "blocked":
+            http_status = http_status or 403
+        elif "too many requests" in lower or "rate limit" in lower:
+            http_status = http_status or 429
+
+        return IdxUpstreamError(
+            err_msg,
+            provider=provider,
+            code=err_code,
+            http_status=http_status,
+            exit_code=res.exit_code,
+        )
+
+    def run_cli_json(
+        self,
+        args: list[str],
+        *,
+        provider_hint: str = "idx",
+        allow_retry: bool = True,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
+        """Executes `idx -o json ...` with timeout + bounded retry and records per-provider metrics."""
+        cmd = ["-o", "json", "--timeout", str(int(max(5, self.timeout_secs))), *args]
+        env = self._build_env()
+        proc_timeout = (timeout_override or self.timeout_secs) + 8.0
+        attempts = (self.max_retries + 1) if allow_retry else 1
+        last_exc: IdxUpstreamError | None = None
+
+        for attempt in range(attempts):
+            try:
+                res = self._runner(cmd, env, proc_timeout)
+            except IdxUpstreamError as exc:
+                last_exc = exc
+                self.metrics.record_upstream_error(
+                    provider_hint,
+                    latency_ms=proc_timeout * 1000.0,
+                    http_status=exc.http_status,
+                    error_code=exc.code,
+                    message=str(exc),
+                )
+                if attempt + 1 < attempts and exc.code == "timeout":
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise
+
+            if res.exit_code == 0:
+                try:
+                    payload = json.loads(res.stdout)
+                except json.JSONDecodeError as exc:
+                    err = IdxUpstreamError(
+                        f"Output JSON tidak valid dari `idx`: {exc}",
+                        provider=provider_hint,
+                        code="invalid_json",
+                        exit_code=1,
+                    )
+                    self.metrics.record_upstream_error(
+                        provider_hint,
+                        latency_ms=res.latency_ms,
+                        error_code="invalid_json",
+                        message=str(err),
+                    )
+                    raise err from exc
+
+                prov = str(payload.get("provider") or provider_hint) if isinstance(payload, dict) else provider_hint
+                cached_by_cli = bool(payload.get("cached", False)) if isinstance(payload, dict) else False
+                self.metrics.record_upstream_success(
+                    prov,
+                    latency_ms=res.latency_ms,
+                    cached_by_cli=cached_by_cli,
+                )
+                return payload
+
+            err = self._classify_cli_error(res, provider_hint)
+            last_exc = err
+            # Do NOT retry deterministic usage/not_found/auth errors (401/403/404/exit 2/4/6)
+            retryable = (
+                attempt + 1 < attempts
+                and err.exit_code == 3
+                and err.http_status not in (401, 403)
+                and err.code not in ("blocked", "usage", "not_found", "config")
+            )
+            if retryable:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+
+            self.metrics.record_upstream_error(
+                err.provider,
+                latency_ms=res.latency_ms,
+                http_status=err.http_status,
+                error_code=err.code,
+                message=str(err),
+            )
+            raise err
+
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _make_cache_key(endpoint: str, params: dict[str, Any]) -> str:
+        canonical = json.dumps(params, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+        ticker = params.get("ticker") or "ALL"
+        return f"idx:{endpoint}:{ticker}:{digest}"
+
+    def _fetch_with_cache_and_fallback(
+        self,
+        *,
+        endpoint: str,
+        ticker: str | None,
+        params: dict[str, Any],
+        fetcher: Callable[[], dict[str, Any]],
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        cache_key = self._make_cache_key(endpoint, params)
+        existing = self.store.get(cache_key)
+
+        if existing is not None and not force_refresh and existing.is_fresh():
+            self.metrics.record_cache_hit(existing.source_provider, latency_ms=0.5, stale=False)
+            out = copy.deepcopy(existing.payload)
+            out["cached"] = True
+            out["stale"] = False
+            out["cache_age_secs"] = existing.age_seconds()
+            return out
+
+        def _compute() -> dict[str, Any]:
+            # Re-check cache in case another request just populated it
+            recheck = self.store.get(cache_key)
+            if recheck is not None and not force_refresh and recheck.is_fresh():
+                self.metrics.record_cache_hit(recheck.source_provider, latency_ms=0.5, stale=False)
+                out = copy.deepcopy(recheck.payload)
+                out["cached"] = True
+                out["stale"] = False
+                out["cache_age_secs"] = recheck.age_seconds()
+                return out
+
+            try:
+                fresh = fetcher()
+                ttl = get_ttl_for_endpoint(endpoint)
+                self.store.put(
+                    cache_key=cache_key,
+                    endpoint=endpoint,
+                    ticker=ticker,
+                    source_provider=str(fresh.get("source_provider") or "idx"),
+                    as_of=str(fresh.get("as_of") or datetime.now(timezone.utc).isoformat()),
+                    payload=fresh,
+                    ttl_seconds=ttl,
+                )
+                fresh["cache_age_secs"] = 0
+                return fresh
+            except IdxUpstreamError as exc:
+                # Fallback to last known good snapshot on 401/403/429/blocked/timeout/network errors
+                fallback = self.store.get(cache_key)
+                if fallback is not None:
+                    self.metrics.record_cache_hit(fallback.source_provider, latency_ms=1.0, stale=True)
+                    out = copy.deepcopy(fallback.payload)
+                    out["cached"] = True
+                    out["stale"] = True
+                    out["fallback_reason"] = f"{exc.code} (status={exc.http_status or 'n/a'}): {exc}"
+                    out["cache_age_secs"] = fallback.age_seconds()
+                    warnings = list(out.get("warnings") or [])
+                    warnings.append(
+                        f"Menampilkan snapshot terakhir ({fallback.age_seconds()}s lalu) karena upstream error: {exc}"
+                    )
+                    out["warnings"] = warnings
+                    return out
+                raise
+
+        return self._singleflight.run(cache_key, _compute)
+
+    # ------------------------------------------------------------------
+    # Public Domain Endpoints (1:1 with `/api/idx/*`)
+    # ------------------------------------------------------------------
+    def get_screener(
+        self,
+        *,
+        preset: str | None = None,
+        filter_expr: str | None = None,
+        sort: str | None = None,
+        desc: bool = True,
+        limit: int | str | None = 25,
+        include_fundamentals: bool = False,
+        include_returns: bool = False,
+        provider: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        v_preset = (
+            validate_choice(preset, ALLOWED_SCREEN_PRESETS, field="preset", default="")
+            if preset
+            else None
+        )
+        v_filter = validate_filter_dsl(filter_expr)
+        v_sort = (
+            validate_choice(sort, ALLOWED_SCREEN_SORTS, field="sort", default="")
+            if sort
+            else None
+        )
+        v_limit = validate_limit(limit, default=25, min_val=1, max_val=100)
+        v_provider = validate_choice(provider, ALLOWED_PROVIDERS, field="provider", default="auto")
+
+        params = {
+            "preset": v_preset,
+            "filter": v_filter,
+            "sort": v_sort,
+            "desc": bool(desc),
+            "limit": v_limit,
+            "fundamentals": bool(include_fundamentals),
+            "returns": bool(include_returns),
+            "provider": v_provider,
+        }
+
+        def _fetch() -> dict[str, Any]:
+            args = ["--provider", v_provider, "stocks", "screen", "--limit", str(v_limit)]
+            if v_preset:
+                args.extend(["--preset", v_preset])
+            if v_filter:
+                args.extend(["--filter", v_filter])
+            if v_sort:
+                args.extend(["--sort", v_sort])
+                args.append("--desc" if desc else "--asc")
+            if include_fundamentals:
+                args.append("--fundamentals")
+            if include_returns:
+                args.append("--returns")
+            env = self.run_cli_json(args, provider_hint="yahoo", timeout_override=max(30.0, self.timeout_secs))
+            return normalize_screener_envelope(env)
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="screener",
+            ticker=None,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_broksum(
+        self,
+        *,
+        ticker: str,
+        date_str: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        investor: str | None = "all",
+        board: str | None = "all",
+        source: str | None = "auto",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        v_ticker = validate_idx_ticker(ticker)
+        v_date = validate_iso_date(date_str, field="date")
+        v_from, v_to = validate_date_range(from_date, to_date)
+        v_investor = validate_choice(investor, ALLOWED_INVESTORS, field="investor", default="all")
+        v_board = validate_choice(board, ALLOWED_BOARDS, field="board", default="all")
+        v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+
+        params = {
+            "ticker": v_ticker,
+            "date": v_date,
+            "from": v_from,
+            "to": v_to,
+            "investor": v_investor,
+            "board": v_board,
+            "source": v_source,
+        }
+
+        def _fetch() -> dict[str, Any]:
+            args = [
+                "broker",
+                v_ticker,
+                "--investor",
+                v_investor,
+                "--board",
+                v_board,
+                "--source",
+                v_source,
+            ]
+            if v_date:
+                args.extend(["--date", v_date])
+            else:
+                if v_from:
+                    args.extend(["--from", v_from])
+                if v_to:
+                    args.extend(["--to", v_to])
+            env = self.run_cli_json(args, provider_hint="ipot" if v_source != "stockbit" else "stockbit")
+            return normalize_broksum_envelope(v_ticker, env)
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="broksum",
+            ticker=v_ticker,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_bandar(
+        self,
+        *,
+        ticker: str | None = None,
+        period: str | None = "1w",
+        date_str: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        top: int | str | None = 5,
+        investor: str | None = "all",
+        board: str | None = "all",
+        source: str | None = "auto",
+        preset: str | None = None,
+        filter_expr: str | None = None,
+        sort: str | None = None,
+        limit: int | str | None = 25,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        v_period = validate_choice(period, ALLOWED_PERIODS, field="period", default="1w")
+        v_top = validate_top(top, default=5)
+        v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+
+        if ticker:
+            v_ticker = validate_idx_ticker(ticker)
+            v_date = validate_iso_date(date_str, field="date")
+            v_from, v_to = validate_date_range(from_date, to_date)
+            v_investor = validate_choice(investor, ALLOWED_INVESTORS, field="investor", default="all")
+            v_board = validate_choice(board, ALLOWED_BOARDS, field="board", default="all")
+
+            params = {
+                "mode": "detect",
+                "ticker": v_ticker,
+                "period": v_period,
+                "date": v_date,
+                "from": v_from,
+                "to": v_to,
+                "top": v_top,
+                "investor": v_investor,
+                "board": v_board,
+                "source": v_source,
+            }
+
+            def _fetch_detect() -> dict[str, Any]:
+                args = [
+                    "bandar",
+                    "detect",
+                    v_ticker,
+                    "--top",
+                    str(v_top),
+                    "--investor",
+                    v_investor,
+                    "--board",
+                    v_board,
+                    "--source",
+                    v_source,
+                ]
+                if v_date:
+                    args.extend(["--date", v_date])
+                elif v_from or v_to:
+                    if v_from:
+                        args.extend(["--from", v_from])
+                    if v_to:
+                        args.extend(["--to", v_to])
+                else:
+                    args.extend(["--period", v_period])
+                env = self.run_cli_json(args, provider_hint="ipot" if v_source != "stockbit" else "stockbit")
+                return normalize_bandar_envelope(v_ticker, env)
+
+            return self._fetch_with_cache_and_fallback(
+                endpoint="bandar",
+                ticker=v_ticker,
+                params=params,
+                fetcher=_fetch_detect,
+                force_refresh=force_refresh,
+            )
+
+        # Market-wide bandarmology screen mode
+        v_preset = (
+            validate_choice(preset, ALLOWED_BANDAR_PRESETS, field="preset", default="")
+            if preset
+            else None
+        )
+        v_filter = validate_filter_dsl(filter_expr)
+        v_sort = (
+            validate_choice(sort, ALLOWED_BANDAR_SORTS, field="sort", default="")
+            if sort
+            else None
+        )
+        v_limit = validate_limit(limit, default=25, min_val=1, max_val=100)
+        params = {
+            "mode": "screen",
+            "period": v_period,
+            "top": v_top,
+            "preset": v_preset,
+            "filter": v_filter,
+            "sort": v_sort,
+            "limit": v_limit,
+            "source": v_source,
+        }
+
+        def _fetch_screen() -> dict[str, Any]:
+            args = [
+                "bandar",
+                "screen",
+                "--period",
+                v_period,
+                "--top",
+                str(v_top),
+                "--limit",
+                str(v_limit),
+                "--source",
+                v_source,
+            ]
+            if v_preset:
+                args.extend(["--preset", v_preset])
+            if v_filter:
+                args.extend(["--filter", v_filter])
+            if v_sort:
+                args.extend(["--sort", v_sort])
+            env = self.run_cli_json(
+                args,
+                provider_hint="ipot" if v_source != "stockbit" else "stockbit",
+                timeout_override=max(45.0, self.timeout_secs),
+            )
+            return normalize_bandar_screen_envelope(env)
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="bandar",
+            ticker=None,
+            params=params,
+            fetcher=_fetch_screen,
+            force_refresh=force_refresh,
+        )
+
+    def get_fundamentals(
+        self,
+        *,
+        ticker: str,
+        include_technical: bool = True,
+        include_actions: bool = True,
+        include_news: bool = True,
+        provider: str | None = "auto",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        v_ticker = validate_idx_ticker(ticker)
+        v_provider = validate_choice(provider, ALLOWED_PROVIDERS, field="provider", default="auto")
+        params = {
+            "ticker": v_ticker,
+            "technical": bool(include_technical),
+            "actions": bool(include_actions),
+            "news": bool(include_news),
+            "provider": v_provider,
+        }
+
+        def _fetch() -> dict[str, Any]:
+            fund_env = self.run_cli_json(
+                ["--provider", v_provider, "stocks", "fundamental", v_ticker],
+                provider_hint="yahoo",
+            )
+            tech_env: dict[str, Any] | None = None
+            actions_env: dict[str, Any] | None = None
+            news_env: dict[str, Any] | None = None
+            extra_warnings: list[str] = []
+
+            if include_technical:
+                try:
+                    tech_env = self.run_cli_json(["stocks", "technical", v_ticker], provider_hint="yahoo")
+                except IdxUpstreamError as exc:
+                    extra_warnings.append(f"technical unavailable: {exc}")
+
+            if include_actions:
+                try:
+                    actions_env = self.run_cli_json(["stocks", "actions", v_ticker], provider_hint="ipot")
+                except IdxUpstreamError as exc:
+                    extra_warnings.append(f"corporate_actions unavailable: {exc}")
+
+            if include_news:
+                try:
+                    news_env = self.run_cli_json(["stocks", "news", v_ticker, "--limit", "10"], provider_hint="news")
+                except IdxUpstreamError as exc:
+                    extra_warnings.append(f"news unavailable: {exc}")
+
+            rec = normalize_fundamentals_bundle(
+                v_ticker,
+                fundamentals_env=fund_env,
+                technical_env=tech_env,
+                actions_env=actions_env,
+                news_env=news_env,
+            )
+            if extra_warnings:
+                rec["warnings"] = list(rec.get("warnings") or []) + extra_warnings
+            return rec
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="fundamentals",
+            ticker=v_ticker,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_ownership(
+        self,
+        *,
+        ticker: str,
+        as_of: str | None = None,
+        include_composition: bool = True,
+        include_institutions: bool = True,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        v_ticker = validate_idx_ticker(ticker)
+        v_as_of = validate_iso_date(as_of, field="as_of")
+        params = {
+            "ticker": v_ticker,
+            "as_of": v_as_of,
+            "composition": bool(include_composition),
+            "institutions": bool(include_institutions),
+        }
+
+        def _fetch() -> dict[str, Any]:
+            holders_env: dict[str, Any] | None = None
+            comp_env: dict[str, Any] | None = None
+            inst_env: dict[str, Any] | None = None
+            extra_warnings: list[str] = []
+
+            try:
+                args = ["ownership", "ticker", v_ticker]
+                if v_as_of:
+                    args.extend(["--as-of", v_as_of])
+                holders_env = self.run_cli_json(args, provider_hint="ksei")
+            except IdxUpstreamError as exc:
+                extra_warnings.append(f"ksei_holders unavailable: {exc}")
+
+            if include_composition:
+                try:
+                    args = ["ownership", "composition", v_ticker]
+                    if v_as_of:
+                        args.extend(["--as-of", v_as_of])
+                    comp_env = self.run_cli_json(args, provider_hint="ksei")
+                except IdxUpstreamError as exc:
+                    extra_warnings.append(f"ksei_composition unavailable: {exc}")
+
+            if include_institutions:
+                try:
+                    inst_env = self.run_cli_json(["ownership", "institutions", v_ticker], provider_hint="msn")
+                except IdxUpstreamError as exc:
+                    extra_warnings.append(f"institutions unavailable: {exc}")
+
+            if holders_env is None and comp_env is None and inst_env is None:
+                raise IdxUpstreamError(
+                    "; ".join(extra_warnings) or f"Ownership data unavailable for {v_ticker}",
+                    provider="ksei",
+                    code="provider",
+                )
+
+            rec = normalize_ownership_bundle(
+                v_ticker,
+                holders_env=holders_env,
+                composition_env=comp_env,
+                institutions_env=inst_env,
+            )
+            if extra_warnings:
+                rec["warnings"] = list(rec.get("warnings") or []) + extra_warnings
+            return rec
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="ownership",
+            ticker=v_ticker,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def check_stockbit_session(self) -> dict[str, Any]:
+        """Runs `idx -o json stockbit status` (offline local JWT expiry check) & updates alert state."""
+        try:
+            payload = self.run_cli_json(["stockbit", "status"], provider_hint="stockbit", allow_retry=False)
+            return self.metrics.update_stockbit_session_status(payload)
+        except Exception as exc:
+            return self.metrics.update_stockbit_session_status(
+                {"logged_in": False, "renewable": False, "expired": False, "reason": str(exc)}
+            )
+
+    def health(self) -> dict[str, Any]:
+        version_info: dict[str, Any] | None = None
+        cache_info: dict[str, Any] | None = None
+        try:
+            version_info = self.run_cli_json(["version"], provider_hint="idx", allow_retry=False)
+        except Exception as exc:
+            version_info = {"error": str(exc)}
+        try:
+            cache_info = self.run_cli_json(["cache", "stats"], provider_hint="idx", allow_retry=False)
+        except Exception as exc:
+            cache_info = {"error": str(exc)}
+        session = self.check_stockbit_session()
+        return {
+            "status": "ok" if version_info and "error" not in version_info else "degraded",
+            "binary": self.binary_path,
+            "idx_cli": version_info,
+            "idx_cli_cache": cache_info,
+            "idx_session_status": get_idx_session_status(),
+            "snapshot_store": self.store.stats(),
+            "stockbit_session": session,
+            "metrics": self.metrics.snapshot(),
+        }
