@@ -521,6 +521,12 @@ def test_broksum_period_presets_pass_real_date_range_and_isolate_cache(tmp_path:
     r_1m = adapter.get_broksum(ticker="BBCA", period="1m", include_bandar=False)
     r_3m = adapter.get_broksum(ticker="BBCA", period="3m", include_bandar=False)
 
+    # 1D respects fzn0x/idx IDX holiday calendar (2026-12-31 is Libur Bursa -> rolls back to 2026-12-30)
+    f_hol, t_hol = adapter._resolve_period_dates(
+        "1d", None, None, now_wib=datetime(2026, 12, 31, 14, 0, tzinfo=WIB)
+    )
+    assert f_hol == "2026-12-30" and t_hol == "2026-12-30"
+
     # Every period preset must trigger a distinct CLI call with real `--from` and `--to`
     assert len(calls) == 4
     from_dates = [c[c.index("--from") + 1] for c in calls]

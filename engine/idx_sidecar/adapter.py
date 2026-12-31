@@ -477,26 +477,78 @@ class IdxSidecarAdapter:
             force_refresh=force_refresh,
         )
 
-    @staticmethod
+    # IDX trading holidays transcribed from `fzn0x/idx/data/holidays.csv` (2026–2027)
+    _DEFAULT_IDX_HOLIDAYS: frozenset[str] = frozenset(
+        {
+            "2026-01-01", "2026-01-16", "2026-02-16", "2026-02-17", "2026-03-18",
+            "2026-03-19", "2026-03-20", "2026-03-23", "2026-03-24", "2026-04-03",
+            "2026-05-01", "2026-05-14", "2026-05-15", "2026-05-27", "2026-05-28",
+            "2026-06-01", "2026-06-16", "2026-08-17", "2026-08-25", "2026-12-24",
+            "2026-12-25", "2026-12-31",
+            "2027-01-01", "2027-01-05", "2027-02-05", "2027-03-08", "2027-03-09",
+            "2027-03-10", "2027-03-11", "2027-03-12", "2027-03-15", "2027-03-25",
+            "2027-03-26", "2027-05-06", "2027-05-17", "2027-05-18", "2027-05-19",
+            "2027-05-20", "2027-06-01", "2027-08-17", "2027-12-24", "2027-12-31",
+        }
+    )
+
+    @classmethod
+    def _load_idx_holidays(cls) -> set[str]:
+        holidays = set(cls._DEFAULT_IDX_HOLIDAYS)
+        csv_path = os.getenv("IDX_HOLIDAYS", "").strip()
+        if csv_path and Path(csv_path).is_file():
+            try:
+                for line in Path(csv_path).read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or line.lower().startswith("date,"):
+                        continue
+                    part = line.split(",", 1)[0].strip()
+                    if len(part) == 10 and part[4] == "-" and part[7] == "-":
+                        holidays.add(part)
+            except OSError:
+                pass
+        return holidays
+
+    @classmethod
+    def _is_idx_trading_day(cls, d: date, holidays: set[str]) -> bool:
+        return d.weekday() < 5 and d.isoformat() not in holidays
+
+    @classmethod
+    def _latest_idx_trading_day(cls, d: date, holidays: set[str]) -> date:
+        cur = d
+        while not cls._is_idx_trading_day(cur, holidays):
+            cur -= timedelta(days=1)
+        return cur
+
+    @classmethod
     def _resolve_period_dates(
+        cls,
         period: str | None,
         from_date: str | None,
         to_date: str | None,
         *,
         now_wib: datetime | None = None,
     ) -> tuple[str | None, str | None]:
-        """Converts `1d`/`1w`/`1m`/`3m` presets into effective `(from_iso, to_iso)` in WIB."""
+        """
+        Converts `1d`/`1w`/`1m`/`3m` presets into effective `(from_iso, to_iso)` in WIB.
+        - `1d`: respects IDX trading holiday calendar (`fzn0x/idx/data/holidays.csv`) + weekends,
+          stepping back to the last open IDX trading day when closed.
+        - `1w`/`1m`/`3m`: preserves full calendar/week ranges as-is.
+        """
         if from_date or to_date:
             return from_date, to_date
         if not period:
             return None, None
         p = period.strip().lower()
         cur = (now_wib or datetime.now(ZoneInfo("Asia/Jakarta"))).date()
+        if p == "1d":
+            holidays = cls._load_idx_holidays()
+            open_day = cls._latest_idx_trading_day(cur, holidays)
+            return open_day.isoformat(), open_day.isoformat()
+
         while cur.weekday() >= 5:
             cur -= timedelta(days=1)
-        if p == "1d":
-            start = cur
-        elif p == "1w":
+        if p == "1w":
             start = cur - timedelta(days=6)
         elif p == "1m":
             start = cur - timedelta(days=30)
@@ -599,25 +651,47 @@ class IdxSidecarAdapter:
         }
 
         def _fetch() -> dict[str, Any]:
-            args = [
-                "broker",
-                v_ticker,
-                "--investor",
-                v_investor,
-                "--board",
-                v_board,
-                "--source",
-                v_source,
-            ]
-            if v_date:
-                args.extend(["--date", v_date])
-            else:
-                if eff_from:
-                    args.extend(["--from", eff_from])
-                if eff_to:
-                    args.extend(["--to", eff_to])
+            def _run_broker_cli(f_iso: str | None, t_iso: str | None) -> dict[str, Any]:
+                cli_args = [
+                    "broker",
+                    v_ticker,
+                    "--investor",
+                    v_investor,
+                    "--board",
+                    v_board,
+                    "--source",
+                    v_source,
+                ]
+                if v_date:
+                    cli_args.extend(["--date", v_date])
+                else:
+                    if f_iso:
+                        cli_args.extend(["--from", f_iso])
+                    if t_iso:
+                        cli_args.extend(["--to", t_iso])
+                return self.run_cli_json(cli_args, provider_hint=prov_hint)
+
             prov_hint = "ipot" if v_source != "stockbit" else "stockbit"
-            env = self.run_cli_json(args, provider_hint=prov_hint)
+            used_from, used_to = eff_from, eff_to
+            env = _run_broker_cli(used_from, used_to)
+
+            # For 1D preset: if the latest open date has no trades yet (e.g. before open or unannounced holiday),
+            # step back up to 4 open IDX trading days to find the last session with broksum activity.
+            if v_period == "1d" and not (v_date or v_from or v_to) and used_to:
+                raw_data = env.get("data")
+                item0 = raw_data[0] if isinstance(raw_data, list) and raw_data else (raw_data if isinstance(raw_data, dict) else {})
+                if not (item0.get("buyers") or item0.get("sellers")):
+                    holidays = self._load_idx_holidays()
+                    cursor = date.fromisoformat(used_to)
+                    for _ in range(4):
+                        cursor = self._latest_idx_trading_day(cursor - timedelta(days=1), holidays)
+                        cand = _run_broker_cli(cursor.isoformat(), cursor.isoformat())
+                        cd = cand.get("data")
+                        ci = cd[0] if isinstance(cd, list) and cd else (cd if isinstance(cd, dict) else {})
+                        if ci.get("buyers") or ci.get("sellers"):
+                            env = cand
+                            used_from = used_to = cursor.isoformat()
+                            break
 
             bandar_env: dict[str, Any] | None = None
             if include_bandar:
@@ -642,6 +716,8 @@ class IdxSidecarAdapter:
                             b_args.extend(["--from", v_from])
                         if v_to:
                             b_args.extend(["--to", v_to])
+                    elif v_period == "1d" and used_from and used_to:
+                        b_args.extend(["--from", used_from, "--to", used_to])
                     else:
                         b_args.extend(["--period", v_period or "1d"])
                     bandar_env = self.run_cli_json(b_args, provider_hint=prov_hint, allow_retry=False)
@@ -652,10 +728,10 @@ class IdxSidecarAdapter:
             if isinstance(rec.get("broksum"), dict):
                 rec["broksum"]["period"] = v_period or ("custom" if (v_from or v_to or v_date) else "1d")
                 rec["broksum"]["investor"] = v_investor
-                if eff_from and not rec["broksum"].get("from"):
-                    rec["broksum"]["from"] = eff_from
-                if eff_to and not rec["broksum"].get("to"):
-                    rec["broksum"]["to"] = eff_to
+                if used_from and not rec["broksum"].get("from"):
+                    rec["broksum"]["from"] = used_from
+                if used_to and not rec["broksum"].get("to"):
+                    rec["broksum"]["to"] = used_to
             return rec
 
         res = self._fetch_with_cache_and_fallback(

@@ -212,6 +212,23 @@ function isWeekendIso(iso: string): boolean {
   return dow === 0 || dow === 6;
 }
 
+// IDX trading holidays transcribed from `fzn0x/idx/data/holidays.csv` (2026–2027)
+export const IDX_TRADING_HOLIDAYS = new Set<string>([
+  "2026-01-01", "2026-01-16", "2026-02-16", "2026-02-17", "2026-03-18",
+  "2026-03-19", "2026-03-20", "2026-03-23", "2026-03-24", "2026-04-03",
+  "2026-05-01", "2026-05-14", "2026-05-15", "2026-05-27", "2026-05-28",
+  "2026-06-01", "2026-06-16", "2026-08-17", "2026-08-25", "2026-12-24",
+  "2026-12-25", "2026-12-31",
+  "2027-01-01", "2027-01-05", "2027-02-05", "2027-03-08", "2027-03-09",
+  "2027-03-10", "2027-03-11", "2027-03-12", "2027-03-15", "2027-03-25",
+  "2027-03-26", "2027-05-06", "2027-05-17", "2027-05-18", "2027-05-19",
+  "2027-05-20", "2027-06-01", "2027-08-17", "2027-12-24", "2027-12-31",
+]);
+
+function isIdxClosedIso(iso: string): boolean {
+  return isWeekendIso(iso) || IDX_TRADING_HOLIDAYS.has(iso);
+}
+
 export function todayWibIso(now = new Date()): string {
   return new Date(now.getTime() + 7 * 3_600_000).toISOString().slice(0, 10);
 }
@@ -219,6 +236,12 @@ export function todayWibIso(now = new Date()): string {
 export function latestWeekdayWibIso(now = new Date()): string {
   let d = todayWibIso(now);
   while (isWeekendIso(d)) d = addDaysIso(d, -1);
+  return d;
+}
+
+export function latestIdxTradingDayWibIso(now = new Date()): string {
+  let d = todayWibIso(now);
+  while (isIdxClosedIso(d)) d = addDaysIso(d, -1);
   return d;
 }
 
@@ -861,7 +884,7 @@ export async function fetchDirectBrokersLeaderboard(opts: {
     })
     .map((b, idx) => ({ ...b, rank: idx + 1 }));
 
-  const sessionDate = latestWeekdayWibIso();
+  const sessionDate = period === "1d" ? latestIdxTradingDayWibIso() : latestWeekdayWibIso();
   const warnings = [
     "Leaderboard broker diambil langsung dari 1 halaman publik IPOT (ma-topbroker, sesi bursa terakhir).",
   ];
@@ -902,7 +925,7 @@ export async function fetchDirectBrokerStocks(opts: {
   const fetchFn = opts.fetchFn ?? fetch;
   const broker = opts.broker.trim().toUpperCase();
   const period = (opts.period ?? "1w").toLowerCase();
-  const toDate = opts.to ?? latestWeekdayWibIso();
+  const toDate = opts.to ?? (period === "1d" ? latestIdxTradingDayWibIso() : latestWeekdayWibIso());
   const fromDate = opts.from ?? periodStartIso(period, toDate);
   const limit = Math.max(1, Math.min(100, opts.limit ?? 30));
   const scanCap = Math.max(10, Math.min(LIQUID_IDX_UNIVERSE.length, opts.scan ?? 18));
