@@ -257,10 +257,12 @@ export default function IdxNextDayPlanPage() {
 
                     <div className="grid grid-cols-2 gap-2">
                       <Link
-                        href={`/signal/${s.id}`}
+                        href={`/chart/${encodeURIComponent(
+                          (s.assets?.base_code ?? s.assets?.symbol ?? "").replace(/\.JK$/i, "")
+                        )}?market=idx`}
                         className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
                       >
-                        <LineChart className="h-4 w-4" aria-hidden="true" /> Chart
+                        <LineChart className="h-4 w-4 text-sky-400" aria-hidden="true" /> Chart
                       </Link>
                       {activeTradeAssetIds.has(s.asset_id) ? (
                         <Link
@@ -365,10 +367,26 @@ export default function IdxNextDayPlanPage() {
                         <td className="px-3 py-3 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             <Link
-                              href={`/signal/${s.id}`}
+                              href={`/chart/${encodeURIComponent(
+                                (s.assets?.base_code ?? s.assets?.symbol ?? "").replace(/\.JK$/i, "")
+                              )}?market=idx`}
                               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-500"
                             >
-                              <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Chart
+                              <LineChart className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" /> Chart
+                            </Link>
+                            <Link
+                              href={`/idx/broksum?mode=ticker&ticker=${encodeURIComponent(
+                                (s.assets?.base_code ?? s.assets?.symbol ?? "").replace(/\.JK$/i, "")
+                              )}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1.5 text-[11px] text-sky-200 hover:bg-sky-500/20"
+                            >
+                              Broksum
+                            </Link>
+                            <Link
+                              href={`/signal/${s.id}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1.5 text-[11px] text-slate-300 hover:border-slate-600"
+                            >
+                              Detail
                             </Link>
                             {activeTradeAssetIds.has(s.asset_id) ? (
                               <Link

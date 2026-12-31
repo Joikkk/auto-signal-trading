@@ -29,8 +29,10 @@ from engine.idx_sidecar.metrics import SidecarMetricsRegistry
 from engine.idx_sidecar.normalizer import (
     normalize_bandar_envelope,
     normalize_bandar_screen_envelope,
+    normalize_broker_stocks_envelope,
     normalize_broksum_envelope,
     normalize_fundamentals_bundle,
+    normalize_history_envelope,
     normalize_ownership_bundle,
     normalize_screener_envelope,
 )
@@ -45,9 +47,11 @@ from engine.idx_sidecar.validation import (
     ALLOWED_SCREEN_PRESETS,
     ALLOWED_SCREEN_SORTS,
     ALLOWED_SOURCES,
+    validate_broker_code,
     validate_choice,
     validate_date_range,
     validate_filter_dsl,
+    validate_history_tf,
     validate_idx_ticker,
     validate_iso_date,
     validate_limit,
@@ -473,15 +477,22 @@ class IdxSidecarAdapter:
         self,
         *,
         ticker: str,
+        period: str | None = None,
         date_str: str | None = None,
         from_date: str | None = None,
         to_date: str | None = None,
         investor: str | None = "all",
         board: str | None = "all",
         source: str | None = "auto",
+        include_bandar: bool = True,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         v_ticker = validate_idx_ticker(ticker)
+        v_period = (
+            validate_choice(period, ALLOWED_PERIODS, field="period", default="1d")
+            if period
+            else None
+        )
         v_date = validate_iso_date(date_str, field="date")
         v_from, v_to = validate_date_range(from_date, to_date)
         v_investor = validate_choice(investor, ALLOWED_INVESTORS, field="investor", default="all")
@@ -489,13 +500,16 @@ class IdxSidecarAdapter:
         v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
 
         params = {
+            "mode": "ticker",
             "ticker": v_ticker,
+            "period": v_period,
             "date": v_date,
             "from": v_from,
             "to": v_to,
             "investor": v_investor,
             "board": v_board,
             "source": v_source,
+            "include_bandar": bool(include_bandar),
         }
 
         def _fetch() -> dict[str, Any]:
@@ -516,13 +530,159 @@ class IdxSidecarAdapter:
                     args.extend(["--from", v_from])
                 if v_to:
                     args.extend(["--to", v_to])
-            env = self.run_cli_json(args, provider_hint="ipot" if v_source != "stockbit" else "stockbit")
-            return normalize_broksum_envelope(v_ticker, env)
+            prov_hint = "ipot" if v_source != "stockbit" else "stockbit"
+            env = self.run_cli_json(args, provider_hint=prov_hint)
+
+            bandar_env: dict[str, Any] | None = None
+            if include_bandar:
+                try:
+                    b_args = [
+                        "bandar",
+                        "detect",
+                        v_ticker,
+                        "--top",
+                        "5",
+                        "--investor",
+                        v_investor,
+                        "--board",
+                        v_board,
+                        "--source",
+                        v_source,
+                    ]
+                    if v_date:
+                        b_args.extend(["--date", v_date])
+                    elif v_from or v_to:
+                        if v_from:
+                            b_args.extend(["--from", v_from])
+                        if v_to:
+                            b_args.extend(["--to", v_to])
+                    else:
+                        b_args.extend(["--period", v_period or "1d"])
+                    bandar_env = self.run_cli_json(b_args, provider_hint=prov_hint, allow_retry=False)
+                except IdxUpstreamError:
+                    bandar_env = None
+
+            return normalize_broksum_envelope(v_ticker, env, bandar_env=bandar_env)
 
         return self._fetch_with_cache_and_fallback(
             endpoint="broksum",
             ticker=v_ticker,
             params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_broker_stocks(
+        self,
+        *,
+        broker_code: str,
+        period: str | None = "1w",
+        from_date: str | None = None,
+        to_date: str | None = None,
+        limit: int | str | None = 25,
+        scan: int | str | None = 100,
+        source: str | None = "auto",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Mode Per Broker (Broker -> Saham): wraps `idx bandar broker <CODE>`."""
+        v_code = validate_broker_code(broker_code)
+        v_period = validate_choice(period, ALLOWED_PERIODS, field="period", default="1w")
+        v_from, v_to = validate_date_range(from_date, to_date)
+        v_limit = validate_limit(limit, default=25, min_val=1, max_val=100)
+        v_scan = validate_limit(scan, default=100, min_val=10, max_val=200)
+        v_source = validate_choice(source, ALLOWED_SOURCES, field="source", default="auto")
+
+        params = {
+            "mode": "broker",
+            "broker": v_code,
+            "period": v_period,
+            "from": v_from,
+            "to": v_to,
+            "limit": v_limit,
+            "scan": v_scan,
+            "source": v_source,
+        }
+
+        def _fetch() -> dict[str, Any]:
+            args = [
+                "bandar",
+                "broker",
+                v_code,
+                "--limit",
+                str(v_limit),
+                "--scan",
+                str(v_scan),
+                "--source",
+                v_source,
+            ]
+            if v_from or v_to:
+                if v_from:
+                    args.extend(["--from", v_from])
+                if v_to:
+                    args.extend(["--to", v_to])
+            else:
+                args.extend(["--period", v_period])
+            prov_hint = "ipot" if v_source != "stockbit" else "stockbit"
+            env = self.run_cli_json(
+                args,
+                provider_hint=prov_hint,
+                timeout_override=max(45.0, self.timeout_secs),
+            )
+            return normalize_broker_stocks_envelope(v_code, env)
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="broksum",
+            ticker=None,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_history(
+        self,
+        *,
+        ticker: str,
+        tf: str | None = "1d",
+        provider: str | None = "auto",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """IDX OHLCV history candles (`idx stocks history <TICKER>`)."""
+        v_ticker = validate_idx_ticker(ticker)
+        v_tf = validate_history_tf(tf)
+        v_provider = validate_choice(provider, ALLOWED_PROVIDERS, field="provider", default="auto")
+        tf_cli = {
+            "5m": ("5d", "5m"),
+            "15m": ("1mo", "15m"),
+            "1h": ("3mo", "1h"),
+            "1d": ("1y", "1d"),
+            "1w": ("2y", "1wk"),
+        }[v_tf]
+
+        params = {
+            "ticker": v_ticker,
+            "tf": v_tf,
+            "provider": v_provider,
+        }
+
+        def _fetch() -> dict[str, Any]:
+            args = [
+                "--provider",
+                v_provider,
+                "stocks",
+                "history",
+                v_ticker,
+                "--period",
+                tf_cli[0],
+                "--interval",
+                tf_cli[1],
+            ]
+            env = self.run_cli_json(args, provider_hint="yahoo")
+            return normalize_history_envelope(v_ticker, v_tf, env)
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="broksum" if v_tf in ("5m", "15m", "1h") else "screener",
+            ticker=v_ticker,
+            params={"kind": "history", **params},
             fetcher=_fetch,
             force_refresh=force_refresh,
         )

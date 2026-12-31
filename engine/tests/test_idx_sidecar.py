@@ -80,6 +80,10 @@ def _make_fixture_runner(
             )
         if "stocks screen" in joined:
             return CliResult(0, json.dumps(fixtures["screener"]), "", 45.0)
+        if "bandar broker" in joined:
+            return CliResult(0, json.dumps(fixtures["bandar_broker"]), "", 35.0)
+        if "stocks history" in joined:
+            return CliResult(0, json.dumps(fixtures["history"]), "", 18.0)
         if "broker" in args:
             return CliResult(0, json.dumps(fixtures["broker"]), "", 22.0)
         if "bandar detect" in joined:
@@ -285,7 +289,7 @@ def test_singleflight_request_coalescing_deduplicates_concurrent_calls(tmp_path:
 
     results: list[dict[str, Any]] = []
     threads = [
-        threading.Thread(target=lambda: results.append(adapter.get_broksum(ticker="BBCA")))
+        threading.Thread(target=lambda: results.append(adapter.get_broksum(ticker="BBCA", include_bandar=False)))
         for _ in range(5)
     ]
     for t in threads:
@@ -357,9 +361,9 @@ def test_internal_http_sidecar_server_auth_and_endpoints(tmp_path: Path) -> None
             urllib.request.urlopen(req_bad, timeout=3)
         assert e400.value.code == 400
 
-        # Valid authorized request -> 200 normalized JSON
+        # Valid authorized request (mode=ticker) -> 200 normalized JSON with concentration & brokers_net
         req_ok = urllib.request.Request(
-            f"{base}/internal/idx/broksum?ticker=BBCA",
+            f"{base}/internal/idx/broksum?mode=ticker&ticker=BBCA",
             headers={"X-Internal-Token": "test-secret-xyz"},
         )
         with urllib.request.urlopen(req_ok, timeout=3) as resp:
@@ -367,6 +371,42 @@ def test_internal_http_sidecar_server_auth_and_endpoints(tmp_path: Path) -> None
             assert resp.status == 200
             assert body["ticker"] == "BBCA"
             assert body["broksum"]["foreign_net_value"] == 303900000000.0
+            assert body["broksum"]["concentration"]["top1_buy_pct"] is not None
+            assert len(body["broksum"]["brokers_net"]) >= 3
+            assert body["accumulation_score"]["signal"] == "accumulation"
+
+        # Mode=broker (Broker -> Saham)
+        req_brk = urllib.request.Request(
+            f"{base}/internal/idx/broksum?mode=broker&broker=YP&period=1w",
+            headers={"X-Internal-Token": "test-secret-xyz"},
+        )
+        with urllib.request.urlopen(req_brk, timeout=3) as resp:
+            body_brk = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            assert body_brk["mode"] == "broker"
+            assert body_brk["broker"]["code"] == "YP"
+            tickers = {s["ticker"] for s in body_brk["stocks"]}
+            assert {"BBCA", "DSSA", "KETR"}.issubset(tickers)
+
+        # History endpoint for IDX chart candles
+        req_hist = urllib.request.Request(
+            f"{base}/internal/idx/history?ticker=BBCA&tf=1d",
+            headers={"X-Internal-Token": "test-secret-xyz"},
+        )
+        with urllib.request.urlopen(req_hist, timeout=3) as resp:
+            body_hist = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            assert body_hist["ticker"] == "BBCA"
+            assert len(body_hist["candles"]) == 2
+
+        # Unsupported IDX TF (4h) -> 400
+        req_bad_tf = urllib.request.Request(
+            f"{base}/internal/idx/history?ticker=BBCA&tf=4h",
+            headers={"X-Internal-Token": "test-secret-xyz"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as e_tf:
+            urllib.request.urlopen(req_bad_tf, timeout=3)
+        assert e_tf.value.code == 400
     finally:
         server.shutdown()
         server.server_close()

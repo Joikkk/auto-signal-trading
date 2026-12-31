@@ -227,10 +227,51 @@ export function TradingChart({
             rows = await loadFromStorage();
           }
         } else {
-          rows = await loadFromStorage(tf);
-          if (rows.length === 0 && tf !== "1d") {
-            rows = await loadFromStorage("1d");
+          const idxTicker = symbol.trim().toUpperCase().replace(/\.JK$/i, "");
+          let idxSourceLabel = `IDX (${tf.toUpperCase()})`;
+          try {
+            const resp = await fetch(
+              `/api/idx/history?ticker=${encodeURIComponent(idxTicker)}&tf=${encodeURIComponent(tf)}`
+            );
+            const payload = (await resp.json().catch(() => ({}))) as {
+              candles?: KLineData[];
+              source_provider?: string;
+              timeframe?: string;
+              fallback_used?: boolean;
+            };
+            if (Array.isArray(payload.candles) && payload.candles.length > 0) {
+              rows = payload.candles;
+              const src = payload.source_provider?.includes("sidecar") ? "IDX Sidecar" : "Yahoo Finance";
+              idxSourceLabel = payload.fallback_used
+                ? `${src} (Fallback ${(payload.timeframe ?? "1d").toUpperCase()})`
+                : `${src} (${(payload.timeframe ?? tf).toUpperCase()})`;
+            }
+          } catch {
+            // fall through to Supabase Storage snapshot
           }
+          if (rows.length === 0) {
+            rows = await loadFromStorage(tf);
+            if (rows.length === 0 && tf !== "1d") {
+              rows = await loadFromStorage("1d");
+            }
+            if (rows.length > 0) {
+              idxSourceLabel = `Snapshot Storage (${tf})`;
+            }
+          }
+          if (cancelled) return;
+          if (rows.length === 0) {
+            setStatusMsg(`Candle ${idxTicker} (${tf.toUpperCase()}) belum tersedia. Coba timeframe 1D.`);
+            chart.applyNewData([]);
+            return;
+          }
+          const lastClose = rows[rows.length - 1].close;
+          chart.setPriceVolumePrecision(0, 0);
+          chart.applyNewData(rows);
+          setLoadedRows(rows);
+          onLivePrice?.(lastClose);
+          onCandlesLoaded?.(rows, tf);
+          setStatusMsg(idxSourceLabel);
+          return;
         }
 
         if (cancelled) return;
@@ -242,9 +283,7 @@ export function TradingChart({
 
         const lastClose = rows[rows.length - 1].close;
         const pricePrecision =
-          market === "idx"
-            ? 0
-            : lastClose >= 10
+          lastClose >= 10
             ? 2
             : lastClose >= 1
             ? 4
@@ -253,17 +292,15 @@ export function TradingChart({
             : lastClose >= 0.0001
             ? 6
             : 8;
-        chart.setPriceVolumePrecision(pricePrecision, market === "idx" ? 0 : 2);
+        chart.setPriceVolumePrecision(pricePrecision, 2);
         chart.applyNewData(rows);
         setLoadedRows(rows);
         onLivePrice?.(lastClose);
         onCandlesLoaded?.(rows, tf);
         setStatusMsg(
-          market === "crypto"
-            ? query.live
-              ? "Live WebSocket (Binance Vision)"
-              : "Histori di sekitar trade (Binance Vision)"
-            : `Snapshot IDX (${tf})`
+          query.live
+            ? "Live WebSocket (Binance Vision)"
+            : "Histori di sekitar trade (Binance Vision)"
         );
 
         // Connect live WebSocket for Crypto (only when the loaded window reaches the present)

@@ -139,9 +139,99 @@ def _normalize_quote(q: dict[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+def _compute_broksum_breakdown(
+    buyers: list[dict[str, Any]],
+    sellers: list[dict[str, Any]],
+    total_value: float | None,
+) -> tuple[dict[str, float | None], list[dict[str, Any]]]:
+    """Computes Top 1/3/5 broker concentration and unified per-broker net flow (buy - sell)."""
+    denom = float(total_value) if isinstance(total_value, (int, float)) and total_value > 0 else 0.0
+    if denom <= 0:
+        buy_sum = sum(float(r.get("value") or 0) for r in buyers)
+        sell_sum = sum(float(r.get("value") or 0) for r in sellers)
+        denom = max(buy_sum, sell_sum)
+
+    def _top_pct(rows: list[dict[str, Any]], n: int) -> float | None:
+        if denom <= 0 or not rows:
+            return None
+        s = sum(float(r.get("value") or 0) for r in rows[:n])
+        return round((s / denom) * 100.0, 2)
+
+    concentration = {
+        "top1_buy_pct": _top_pct(buyers, 1),
+        "top3_buy_pct": _top_pct(buyers, 3),
+        "top5_buy_pct": _top_pct(buyers, 5),
+        "top1_sell_pct": _top_pct(sellers, 1),
+        "top3_sell_pct": _top_pct(sellers, 3),
+        "top5_sell_pct": _top_pct(sellers, 5),
+    }
+
+    by_code: dict[str, dict[str, Any]] = {}
+    for side_key, rows in (("buy", buyers), ("sell", sellers)):
+        for r in rows:
+            code = str(r.get("code") or "").upper()
+            if not code:
+                continue
+            entry = by_code.setdefault(
+                code,
+                {
+                    "code": code,
+                    "name": r.get("name"),
+                    "kind": r.get("kind"),
+                    "buy_lots": 0.0,
+                    "buy_value": 0.0,
+                    "buy_avg": None,
+                    "sell_lots": 0.0,
+                    "sell_value": 0.0,
+                    "sell_avg": None,
+                },
+            )
+            if not entry["name"] and r.get("name"):
+                entry["name"] = r.get("name")
+            if not entry["kind"] and r.get("kind"):
+                entry["kind"] = r.get("kind")
+            lots = float(r.get("lots") or 0.0)
+            val = float(r.get("value") or 0.0)
+            avg = r.get("average_price")
+            if side_key == "buy":
+                entry["buy_lots"] += lots
+                entry["buy_value"] += val
+                entry["buy_avg"] = avg
+            else:
+                entry["sell_lots"] += lots
+                entry["sell_value"] += val
+                entry["sell_avg"] = avg
+
+    brokers_net: list[dict[str, Any]] = []
+    for entry in by_code.values():
+        net_val = entry["buy_value"] - entry["sell_value"]
+        net_lots = entry["buy_lots"] - entry["sell_lots"]
+        gross = entry["buy_value"] + entry["sell_value"]
+        net_ratio = (net_val / gross) if gross > 0 else 0.0
+        if net_ratio >= 0.05:
+            status = "AKUMULASI"
+        elif net_ratio <= -0.05:
+            status = "DISTRIBUSI"
+        else:
+            status = "NETRAL"
+        brokers_net.append({
+            **entry,
+            "net_lots": round(net_lots, 2),
+            "net_value": round(net_val, 2),
+            "avg_price": entry["buy_avg"] if net_val >= 0 else entry["sell_avg"],
+            "status": status,
+        })
+
+    brokers_net.sort(key=lambda x: abs(float(x["net_value"])), reverse=True)
+    return concentration, brokers_net
+
+
 def _normalize_broksum(b: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(b, dict):
         return None
+    buyers = b.get("buyers") or []
+    sellers = b.get("sellers") or []
+    concentration, brokers_net = _compute_broksum_breakdown(buyers, sellers, b.get("total_value"))
     return {
         "name": b.get("name"),
         "from": b.get("from"),
@@ -160,23 +250,52 @@ def _normalize_broksum(b: dict[str, Any] | None) -> dict[str, Any] | None:
         "sellers_complete": b.get("sellers_complete"),
         "rounded": b.get("rounded"),
         "source": b.get("source"),
-        "buyers": b.get("buyers") or [],
-        "sellers": b.get("sellers") or [],
+        "concentration": concentration,
+        "brokers_net": brokers_net,
+        "buyers": buyers,
+        "sellers": sellers,
     }
 
 
-def normalize_broksum_envelope(ticker: str, envelope: dict[str, Any]) -> dict[str, Any]:
+def normalize_broksum_envelope(
+    ticker: str,
+    envelope: dict[str, Any],
+    *,
+    bandar_env: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     data = envelope.get("data")
     item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+    bandar_item = None
+    if bandar_env:
+        bd = bandar_env.get("data")
+        bandar_item = bd[0] if isinstance(bd, list) and bd else (bd if isinstance(bd, dict) else None)
+
+    warnings = list(envelope.get("warnings") or [])
+    if bandar_env:
+        warnings.extend(bandar_env.get("warnings") or [])
+
     rec = empty_canonical_record(
         ticker=str((item or {}).get("symbol") or ticker).upper(),
         as_of=envelope.get("fetched_at"),
-        source_provider=_merge_providers(envelope.get("provider"), (item or {}).get("source")),
+        source_provider=_merge_providers(
+            envelope.get("provider"),
+            (item or {}).get("source"),
+            bandar_env.get("provider") if bandar_env else None,
+        ),
         cached=bool(envelope.get("cached", False)),
         stale=bool(envelope.get("stale", False)),
-        warnings=list(envelope.get("warnings") or []),
+        warnings=warnings,
     )
+    rec["mode"] = "ticker"
     rec["broksum"] = _normalize_broksum(item)
+    if bandar_item:
+        rec["quote"] = {
+            "name": bandar_item.get("name") or (item or {}).get("name"),
+            "currency": "IDR",
+            "price": bandar_item.get("price"),
+            "change_pct": bandar_item.get("price_change_pct"),
+        }
+        rec["accumulation_score"] = _compute_accumulation_score(bandar_item)
     return rec
 
 
@@ -531,3 +650,164 @@ def normalize_ownership_bundle(
         "institutions": inst,
     }
     return rec
+
+
+def normalize_broker_stocks_envelope(broker_code: str, envelope: dict[str, Any]) -> dict[str, Any]:
+    """
+    Maps `idx.bandar.broker.v1` (`idx bandar broker <CODE>`) into canonical Broker -> Stocks
+    breakdown for `/api/idx/broksum?mode=broker&broker=<CODE>`.
+    """
+    data = envelope.get("data") or {}
+    provider = _merge_providers(envelope.get("provider"))
+    fetched_at = envelope.get("fetched_at") or _now_iso()
+    bought = data.get("bought") or []
+    sold = data.get("sold") or []
+
+    by_ticker: dict[str, dict[str, Any]] = {}
+    for row in bought:
+        sym = str(row.get("symbol") or "").upper()
+        if not sym:
+            continue
+        entry = by_ticker.setdefault(
+            sym,
+            {
+                "ticker": sym,
+                "name": row.get("name"),
+                "buy_lots": 0.0,
+                "buy_value": 0.0,
+                "buy_avg": None,
+                "buy_rank": None,
+                "sell_lots": 0.0,
+                "sell_value": 0.0,
+                "sell_avg": None,
+                "sell_rank": None,
+                "share_pct": row.get("share_pct"),
+            },
+        )
+        entry["buy_lots"] += float(row.get("lots") or 0.0)
+        entry["buy_value"] += float(row.get("value") or 0.0)
+        entry["buy_avg"] = row.get("average_price")
+        entry["buy_rank"] = row.get("rank")
+        if entry["share_pct"] is None:
+            entry["share_pct"] = row.get("share_pct")
+
+    for row in sold:
+        sym = str(row.get("symbol") or "").upper()
+        if not sym:
+            continue
+        entry = by_ticker.setdefault(
+            sym,
+            {
+                "ticker": sym,
+                "name": row.get("name"),
+                "buy_lots": 0.0,
+                "buy_value": 0.0,
+                "buy_avg": None,
+                "buy_rank": None,
+                "sell_lots": 0.0,
+                "sell_value": 0.0,
+                "sell_avg": None,
+                "sell_rank": None,
+                "share_pct": row.get("share_pct"),
+            },
+        )
+        if not entry["name"] and row.get("name"):
+            entry["name"] = row.get("name")
+        entry["sell_lots"] += float(row.get("lots") or 0.0)
+        entry["sell_value"] += float(row.get("value") or 0.0)
+        entry["sell_avg"] = row.get("average_price")
+        entry["sell_rank"] = row.get("rank")
+        if row.get("share_pct") is not None:
+            prev_share = float(entry["share_pct"] or 0.0)
+            entry["share_pct"] = max(prev_share, float(row.get("share_pct") or 0.0))
+
+    stocks: list[dict[str, Any]] = []
+    for entry in by_ticker.values():
+        net_val = entry["buy_value"] - entry["sell_value"]
+        net_lots = entry["buy_lots"] - entry["sell_lots"]
+        gross = entry["buy_value"] + entry["sell_value"]
+        ratio = (net_val / gross) if gross > 0 else 0.0
+        if ratio >= 0.05:
+            status = "AKUMULASI"
+        elif ratio <= -0.05:
+            status = "DISTRIBUSI"
+        else:
+            status = "NETRAL"
+        stocks.append({
+            **entry,
+            "net_lots": round(net_lots, 2),
+            "net_value": round(net_val, 2),
+            "average_price": entry["buy_avg"] if net_val >= 0 else entry["sell_avg"],
+            "status": status,
+        })
+
+    stocks.sort(key=lambda x: abs(float(x["net_value"])), reverse=True)
+    bought_total = float(data.get("bought_value") or 0.0)
+    sold_total = float(data.get("sold_value") or 0.0)
+
+    return {
+        "endpoint": "broksum",
+        "mode": "broker",
+        "as_of": fetched_at,
+        "source_provider": provider,
+        "cached": bool(envelope.get("cached", False)),
+        "stale": bool(envelope.get("stale", False)),
+        "warnings": list(envelope.get("warnings") or []),
+        "broker": {
+            "code": str(data.get("code") or broker_code).upper(),
+            "name": data.get("name"),
+            "period": data.get("period"),
+            "from": data.get("from"),
+            "to": data.get("to"),
+            "scanned": data.get("scanned"),
+            "checked": data.get("checked"),
+            "failed": data.get("failed"),
+            "bought_value": bought_total,
+            "sold_value": sold_total,
+            "net_value": round(bought_total - sold_total, 2),
+        },
+        "stocks": stocks,
+    }
+
+
+def normalize_history_envelope(ticker: str, tf: str, envelope: dict[str, Any]) -> dict[str, Any]:
+    """Maps `idx.history.v1` (`idx stocks history`) into KLineData candles for IDX charts."""
+    data = envelope.get("data") or {}
+    raw_candles = data.get("candles") or []
+    candles: list[dict[str, Any]] = []
+    for c in raw_candles:
+        t_str = c.get("time")
+        if not t_str:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(t_str).replace("Z", "+00:00"))
+            ts_ms = int(dt.timestamp() * 1000)
+        except Exception:
+            continue
+        o, h, l, cl = c.get("open"), c.get("high"), c.get("low"), c.get("close")
+        if None in (o, h, l, cl):
+            continue
+        candles.append({
+            "timestamp": ts_ms,
+            "open": float(o),
+            "high": float(h),
+            "low": float(l),
+            "close": float(cl),
+            "volume": float(c.get("volume") or 0.0),
+        })
+
+    candles.sort(key=lambda x: x["timestamp"])
+    return {
+        "ticker": str(data.get("symbol") or ticker).upper(),
+        "symbol": f"{str(data.get('symbol') or ticker).upper()}.JK",
+        "timeframe": tf,
+        "requested_timeframe": tf,
+        "fallback_used": False,
+        "source_provider": _merge_providers(envelope.get("provider")),
+        "as_of": envelope.get("fetched_at") or _now_iso(),
+        "cached": bool(envelope.get("cached", False)),
+        "stale": bool(envelope.get("stale", False)),
+        "warnings": list(envelope.get("warnings") or []),
+        "candles": candles,
+    }
+

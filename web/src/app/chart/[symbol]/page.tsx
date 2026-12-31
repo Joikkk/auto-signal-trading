@@ -22,8 +22,11 @@ function inferGroupFromTfParam(tfParam: string | null, obTfParam: string | null)
 function AssetChartContent() {
   const params = useParams<{ symbol: string }>();
   const search = useSearchParams();
-  const symbol = decodeURIComponent(params?.symbol ?? "BTCUSDT");
+  const rawSymbol = decodeURIComponent(params?.symbol ?? "BTCUSDT").trim();
   const market = (search.get("market") === "idx" ? "idx" : "crypto") as Market;
+  const normalizedIdxTicker =
+    market === "idx" ? rawSymbol.toUpperCase().replace(/\.JK$/i, "") : rawSymbol;
+  const symbol = market === "idx" ? normalizedIdxTicker : rawSymbol;
   const requestedTf = search.get("tf") || undefined;
   const requestedGroup = inferGroupFromTfParam(search.get("tf"), search.get("obTf"));
 
@@ -49,11 +52,11 @@ function AssetChartContent() {
   const [asset, setAsset] = useState<AssetRow | null>(null);
   const [radarRows, setRadarRows] = useState<ObRadarRow[]>([]);
   const [selectedGroup, setSelectedGroup] = useState<ObRadarTfGroup | null>(requestedGroup);
-  const [returnHref, setReturnHref] = useState<string>("/");
+  const [returnHref, setReturnHref] = useState<string>(market === "idx" ? "/idx-plan" : "/");
 
   useEffect(() => {
-    setReturnHref(buildRadarReturnHref());
-  }, []);
+    setReturnHref(market === "idx" ? "/idx-plan" : buildRadarReturnHref());
+  }, [market]);
 
   const handleCandlesLoaded = useCallback((candles: KLineData[]) => {
     setLoadedCandles(candles);
@@ -65,22 +68,35 @@ function AssetChartContent() {
     let cancelled = false;
 
     const load = async () => {
-      const [{ data: assetData }, radarResp] = await Promise.all([
-        supabase
-          .from("assets")
-          .select("*")
-          .eq("market", market)
-          .eq("symbol", symbol)
-          .maybeSingle(),
-        supabase
-          .from("ob_radar_items")
-          .select("*")
-          .eq("symbol", symbol)
-          .in("tf_group", ["2H", "H4", "D1"])
-          .order("ob_score", { ascending: false })
-          .order("updated_at", { ascending: false })
-          .limit(20),
-      ]);
+      const assetQuery =
+        market === "idx"
+          ? supabase
+              .from("assets")
+              .select("*")
+              .eq("market", "idx")
+              .or(`symbol.eq.${symbol}.JK,symbol.eq.${symbol},base_code.eq.${symbol}`)
+              .limit(1)
+              .maybeSingle()
+          : supabase
+              .from("assets")
+              .select("*")
+              .eq("market", market)
+              .eq("symbol", symbol)
+              .maybeSingle();
+
+      const radarQuery =
+        market === "crypto"
+          ? supabase
+              .from("ob_radar_items")
+              .select("*")
+              .eq("symbol", symbol)
+              .in("tf_group", ["2H", "H4", "D1"])
+              .order("ob_score", { ascending: false })
+              .order("updated_at", { ascending: false })
+              .limit(20)
+          : Promise.resolve({ data: [], error: null });
+
+      const [{ data: assetData }, radarResp] = await Promise.all([assetQuery, radarQuery]);
 
       if (cancelled) return;
       setAsset((assetData as AssetRow) ?? null);

@@ -124,3 +124,65 @@ test("IDX gateway enforces request coalescing, caching, stale fallback on 429/50
   assert.equal(r2.status, 429);
   assert.ok(Number(r2.headers["Retry-After"]) >= 1);
 });
+
+test("IDX gateway validates 2-letter broker codes and IDX candles normalize BBCA/DSSA/KETR with 1d fallback", async () => {
+  const { validateBrokerCode } = await import("./idx-gateway.ts");
+  const {
+    IdxHistoryValidationError,
+    loadIdxHistoryCandles,
+    normalizeIdxChartSymbol,
+    normalizeIdxTimeframe,
+  } = await import("./idx-candles.ts");
+
+  assert.equal(validateBrokerCode("yp"), "YP");
+  assert.throws(() => validateBrokerCode("BTC"), IdxGatewayValidationError);
+
+  assert.deepEqual(normalizeIdxChartSymbol("bbca.jk"), { ticker: "BBCA", yahooSymbol: "BBCA.JK" });
+  assert.deepEqual(normalizeIdxChartSymbol("DSSA"), { ticker: "DSSA", yahooSymbol: "DSSA.JK" });
+  assert.deepEqual(normalizeIdxChartSymbol("ketr"), { ticker: "KETR", yahooSymbol: "KETR.JK" });
+  assert.equal(normalizeIdxTimeframe("1d"), "1d");
+  assert.throws(() => normalizeIdxTimeframe("4h"), IdxHistoryValidationError);
+
+  const mockYahooFetch = (async (url: string) => {
+    // Intraday 5m empty -> forces automatic 1d fallback
+    if (String(url).includes("interval=5m")) {
+      return new Response(JSON.stringify({ chart: { result: [{ timestamp: [], indicators: { quote: [{}] } }] } }), {
+        status: 200,
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        chart: {
+          result: [
+            {
+              timestamp: [1730682000, 1730768400],
+              indicators: {
+                quote: [
+                  {
+                    open: [5100, 5150],
+                    high: [5175, 5200],
+                    low: [5075, 5125],
+                    close: [5150, 5175],
+                    volume: [1000000, 1200000],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      }),
+      { status: 200 }
+    );
+  }) as unknown as typeof fetch;
+
+  const res = await loadIdxHistoryCandles({
+    symbol: "KETR.JK",
+    tf: "5m",
+    forceRefresh: true,
+    fetchFn: mockYahooFetch,
+  });
+  assert.equal(res.ticker, "KETR");
+  assert.equal(res.fallback_used, true);
+  assert.equal(res.timeframe, "1d");
+  assert.equal(res.candles.length, 2);
+});

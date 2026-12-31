@@ -140,15 +140,37 @@ def create_sidecar_server(
                         force_refresh=force,
                     )
                 elif path == "/internal/idx/broksum":
-                    ticker = _first(qs, "ticker") or ""
-                    data = svc.get_broksum(
-                        ticker=ticker,
-                        date_str=_first(qs, "date"),
-                        from_date=_first(qs, "from"),
-                        to_date=_first(qs, "to"),
-                        investor=_first(qs, "investor") or "all",
-                        board=_first(qs, "board") or "all",
-                        source=_first(qs, "source") or "auto",
+                    mode = (_first(qs, "mode") or "ticker").strip().lower()
+                    if mode == "broker":
+                        data = svc.get_broker_stocks(
+                            broker_code=_first(qs, "broker") or "",
+                            period=_first(qs, "period") or "1w",
+                            from_date=_first(qs, "from"),
+                            to_date=_first(qs, "to"),
+                            limit=_first(qs, "limit") or "25",
+                            scan=_first(qs, "scan") or "100",
+                            source=_first(qs, "source") or "auto",
+                            force_refresh=force,
+                        )
+                    else:
+                        ticker = _first(qs, "ticker") or ""
+                        data = svc.get_broksum(
+                            ticker=ticker,
+                            period=_first(qs, "period"),
+                            date_str=_first(qs, "date"),
+                            from_date=_first(qs, "from"),
+                            to_date=_first(qs, "to"),
+                            investor=_first(qs, "investor") or "all",
+                            board=_first(qs, "board") or "all",
+                            source=_first(qs, "source") or "auto",
+                            include_bandar=_parse_bool(_first(qs, "bandar"), default=True),
+                            force_refresh=force,
+                        )
+                elif path == "/internal/idx/history":
+                    data = svc.get_history(
+                        ticker=_first(qs, "ticker") or _first(qs, "symbol") or "",
+                        tf=_first(qs, "tf") or "1d",
+                        provider=_first(qs, "provider") or "auto",
                         force_refresh=force,
                     )
                 elif path == "/internal/idx/ownership":

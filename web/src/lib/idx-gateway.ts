@@ -45,6 +45,7 @@ export class IdxGatewayValidationError extends Error {
 }
 
 const IDX_TICKER_RE = /^[A-Z]{4}$/;
+const IDX_BROKER_RE = /^[A-Z]{2}$/;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const FILTER_DSL_RE = /^[A-Za-z0-9_.,<>=!:\-\s]+$/;
 
@@ -97,6 +98,21 @@ export function validateIdxTicker(raw: string | null): string {
   if (!IDX_TICKER_RE.test(s)) {
     throw new IdxGatewayValidationError(
       `Kode emiten IDX tidak valid: '${raw}'. Harus tepat 4 huruf A-Z (contoh: BBCA, BBRI).`
+    );
+  }
+  return s;
+}
+
+export function validateBrokerCode(raw: string | null): string {
+  if (!raw || !raw.trim()) {
+    throw new IdxGatewayValidationError(
+      "Parameter broker wajib diisi (2 huruf kapital, contoh: YP, AK, BK, RX)."
+    );
+  }
+  const s = raw.trim().toUpperCase();
+  if (!IDX_BROKER_RE.test(s)) {
+    throw new IdxGatewayValidationError(
+      `Kode broker IDX tidak valid: '${raw}'. Harus tepat 2 huruf A-Z (contoh: YP, AK, BK, RX).`
     );
   }
   return s;
@@ -269,11 +285,23 @@ export class IdxGatewayRuntime {
 
 export const defaultIdxGatewayRuntime = new IdxGatewayRuntime();
 
-/** Ensures every normalized single-ticker payload exposes the exact canonical keys (no invented values). */
+/** Ensures every normalized payload exposes the exact canonical keys (no invented values). */
 export function ensureCanonicalContract(
   raw: Record<string, unknown>,
   fallbackTicker?: string
 ): Record<string, unknown> {
+  if (raw.mode === "broker" && Array.isArray(raw.stocks)) {
+    return {
+      ...raw,
+      mode: "broker",
+      as_of: typeof raw.as_of === "string" ? raw.as_of : new Date().toISOString(),
+      source_provider: typeof raw.source_provider === "string" ? raw.source_provider : "unknown",
+      cached: Boolean(raw.cached),
+      stale: Boolean(raw.stale),
+      warnings: Array.isArray(raw.warnings) ? raw.warnings : [],
+      disclaimer: IDX_DISCLAIMER,
+    };
+  }
   if (Array.isArray(raw.items)) {
     return {
       ...raw,

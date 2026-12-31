@@ -2,14 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   ALLOWED_BOARDS,
   ALLOWED_INVESTORS,
+  ALLOWED_PERIODS,
   ALLOWED_SOURCES,
   IdxGatewayValidationError,
   executeIdxGatewayRequest,
   getClientKey,
+  validateBrokerCode,
   validateChoice,
   validateDateRange,
   validateIdxTicker,
   validateIsoDate,
+  validateLimit,
 } from "@/lib/idx-gateway";
 
 export const runtime = "nodejs";
@@ -18,30 +21,76 @@ export const dynamic = "force-dynamic";
 export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const sp = req.nextUrl.searchParams;
+    const mode = (sp.get("mode") ?? "ticker").trim().toLowerCase();
+    const source = validateChoice(sp.get("source"), ALLOWED_SOURCES, "source", "auto");
+    const refresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
+
+    if (mode === "broker") {
+      const broker = validateBrokerCode(sp.get("broker") ?? sp.get("code"));
+      const period = validateChoice(sp.get("period"), ALLOWED_PERIODS, "period", "1w");
+      const { from, to } = validateDateRange(sp.get("from"), sp.get("to"));
+      const limit = validateLimit(sp.get("limit"), 25, 1, 100);
+      const scan = validateLimit(sp.get("scan"), 100, 10, 200);
+
+      const result = await executeIdxGatewayRequest({
+        endpoint: "broksum",
+        queryParams: {
+          mode: "broker",
+          broker,
+          period,
+          from,
+          to,
+          limit: String(limit),
+          scan: String(scan),
+          source,
+          refresh: refresh ? "1" : undefined,
+        },
+        forceRefresh: refresh,
+        clientKey: getClientKey(req.headers),
+        requestHeaders: req.headers,
+        timeoutMs: 45_000,
+      });
+
+      return NextResponse.json(result.body, {
+        status: result.status,
+        headers: result.headers,
+      });
+    }
+
+    if (mode !== "ticker") {
+      throw new IdxGatewayValidationError("Parameter mode harus 'ticker' atau 'broker'.");
+    }
+
     const ticker = validateIdxTicker(sp.get("ticker"));
+    const period = sp.get("period")
+      ? validateChoice(sp.get("period"), ALLOWED_PERIODS, "period", "1d")
+      : null;
     const date = validateIsoDate(sp.get("date"), "date");
     const { from, to } = validateDateRange(sp.get("from"), sp.get("to"));
     const investor = validateChoice(sp.get("investor"), ALLOWED_INVESTORS, "investor", "all");
     const board = validateChoice(sp.get("board"), ALLOWED_BOARDS, "board", "all");
-    const source = validateChoice(sp.get("source"), ALLOWED_SOURCES, "source", "auto");
-    const refresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
+    const bandar = sp.get("bandar") === "0" || sp.get("bandar") === "false" ? "0" : "1";
 
     const result = await executeIdxGatewayRequest({
       endpoint: "broksum",
       ticker,
       queryParams: {
+        mode: "ticker",
         ticker,
+        period,
         date,
         from,
         to,
         investor,
         board,
         source,
+        bandar,
         refresh: refresh ? "1" : undefined,
       },
       forceRefresh: refresh,
       clientKey: getClientKey(req.headers),
       requestHeaders: req.headers,
+      timeoutMs: 25_000,
     });
 
     return NextResponse.json(result.body, {

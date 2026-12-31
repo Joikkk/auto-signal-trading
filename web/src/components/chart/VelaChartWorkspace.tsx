@@ -314,17 +314,42 @@ export function VelaChartWorkspace({
             volume: Number(c[5]),
           }));
         } else {
+          const idxTicker = symbol.trim().toUpperCase().replace(/\.JK$/i, "");
           const supabase = getSupabaseBrowserClient();
           const token = supabase
             ? (await supabase.auth.getSession()).data.session?.access_token
             : null;
           const res = await fetch(
-            `/api/candles/idx?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}`,
+            `/api/idx/history?ticker=${encodeURIComponent(idxTicker)}&tf=${encodeURIComponent(tf)}`,
             token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
           );
-          if (!res.ok) throw new Error("IDX klines gagal");
-          const payload = (await res.json()) as { candles?: KLineData[] };
+          const payload = (await res.json().catch(() => ({}))) as {
+            candles?: KLineData[];
+            source_provider?: string;
+            timeframe?: string;
+            fallback_used?: boolean;
+            stale?: boolean;
+            warnings?: string[];
+            message?: string;
+          };
+          if (!res.ok && (!payload.candles || payload.candles.length === 0)) {
+            throw new Error(payload.message || payload.warnings?.[0] || "Gagal memuat candle saham IDX");
+          }
           rows = payload.candles ?? [];
+          if (!cancelled) {
+            const srcLabel = payload.source_provider?.includes("sidecar")
+              ? "IDX Sidecar"
+              : "Yahoo Finance";
+            const fbNote = payload.fallback_used
+              ? ` • Fallback ${(payload.timeframe ?? "1d").toUpperCase()}`
+              : "";
+            const staleNote = payload.stale ? " • Cache" : "";
+            setStatusMsg(
+              rows.length > 0
+                ? `IDX • ${srcLabel}${fbNote}${staleNote}`
+                : payload.warnings?.[0] || `Candle ${idxTicker} (${tf.toUpperCase()}) tidak tersedia`
+            );
+          }
         }
 
         if (cancelled) return;
@@ -340,7 +365,9 @@ export function VelaChartWorkspace({
           chart.applyNewData(rows);
           setLoadedRows(rows);
         }
-        setStatusMsg(market === "crypto" ? "Live • Binance Vision" : "Delayed • Yahoo Finance");
+        if (market === "crypto") {
+          setStatusMsg("Live • Binance Vision");
+        }
 
         if (market === "crypto") {
           const streamName = `${symbol.toLowerCase()}@kline_${tf}`;
@@ -365,8 +392,11 @@ export function VelaChartWorkspace({
             }
           };
         }
-      } catch {
-        if (!cancelled) setStatusMsg("Gagal memuat data");
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : "Gagal memuat data";
+          setStatusMsg(market === "idx" ? msg : "Gagal memuat data");
+        }
       }
     };
 
@@ -772,16 +802,16 @@ export function VelaChartWorkspace({
             href={returnHref}
             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800"
           >
-            <ArrowLeft className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-            <span>OB Radar</span>
+            <ArrowLeft className={`h-3.5 w-3.5 ${market === "idx" ? "text-sky-400" : "text-emerald-400"}`} aria-hidden="true" />
+            <span>{market === "idx" ? "IDX Plan" : "OB Radar"}</span>
           </Link>
 
           <div className="flex items-center gap-1.5 border-r border-slate-800 pr-2">
-            <Radar className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+            <Radar className={`h-4 w-4 shrink-0 ${market === "idx" ? "text-sky-400" : "text-emerald-400"}`} aria-hidden="true" />
             <span className="font-mono text-sm font-bold text-slate-100">{displayName ?? symbol}</span>
             {livePrice !== null && (
               <span className="font-mono text-xs font-semibold tabular-nums text-sky-300">
-                {fmtPrice(livePrice)}
+                {market === "idx" ? `Rp ${Math.round(livePrice).toLocaleString("id-ID")}` : fmtPrice(livePrice)}
               </span>
             )}
             {checklist && (
@@ -790,6 +820,15 @@ export function VelaChartWorkspace({
               </span>
             )}
           </div>
+
+          {market === "idx" && (
+            <Link
+              href={`/idx/broksum?mode=ticker&ticker=${encodeURIComponent(symbol.toUpperCase().replace(/\.JK$/i, ""))}`}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-500/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-500/25"
+            >
+              Broksum
+            </Link>
+          )}
 
           {/* Timeframe Switcher */}
           <div className="no-scrollbar flex items-center gap-0.5 overflow-x-auto" role="group" aria-label="Timeframe">

@@ -10,9 +10,11 @@ import re
 from datetime import date
 
 IDX_TICKER_RE = re.compile(r"^[A-Z]{4}$")
+IDX_BROKER_CODE_RE = re.compile(r"^[A-Z]{2}$")
 DATE_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 FILTER_DSL_RE = re.compile(r"^[A-Za-z0-9_.,<>=!:\-\s]+$")
 
+ALLOWED_HISTORY_TFS = frozenset({"5m", "15m", "1h", "1d", "1w"})
 ALLOWED_PERIODS = frozenset({"1d", "1w", "1m", "3m"})
 ALLOWED_TOPS = frozenset({1, 3, 5, 10})
 ALLOWED_INVESTORS = frozenset({"all", "foreign", "domestic"})
@@ -175,3 +177,32 @@ def validate_filter_dsl(raw: str | None, *, max_len: int = 160) -> str | None:
     if "--" in s or ";" in s or "|" in s or "`" in s or "$" in s:
         raise IdxValidationError("Filter mengandung pola karakter terlarang.")
     return s
+
+
+def validate_broker_code(raw: str | None) -> str:
+    """Validates a 2-letter IDX broker/exchange member code (`^[A-Z]{2}$`, e.g. YP, AK, BK, RX)."""
+    if raw is None or str(raw).strip() == "":
+        raise IdxValidationError("Kode broker wajib diisi (2 huruf kapital, mis. YP, AK, BK, RX).")
+    cleaned = str(raw).strip().upper()
+    if not IDX_BROKER_CODE_RE.fullmatch(cleaned):
+        raise IdxValidationError(
+            f"Kode broker IDX tidak valid: '{raw}'. Harus tepat 2 huruf A-Z (contoh: YP, AK, BK, RX)."
+        )
+    return cleaned
+
+
+def validate_history_tf(raw: str | None) -> str:
+    """Validates IDX chart timeframe (`5m`, `15m`, `1h`, `1d`, `1w` — no 4h/2h on IDX)."""
+    val = str(raw or "1d").strip().lower()
+    if val in ("1wk", "w", "w1"):
+        val = "1w"
+    elif val in ("d", "d1"):
+        val = "1d"
+    elif val in ("60m", "h1"):
+        val = "1h"
+    if val not in ALLOWED_HISTORY_TFS:
+        raise IdxValidationError(
+            f"Timeframe '{raw}' tidak didukung untuk saham IDX. Gunakan: {', '.join(sorted(ALLOWED_HISTORY_TFS))}."
+        )
+    return val
+

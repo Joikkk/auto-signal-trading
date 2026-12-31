@@ -7,6 +7,7 @@ import {
   Activity,
   Bell,
   Briefcase,
+  Building2,
   CalendarClock,
   LayoutGrid,
   LineChart,
@@ -212,6 +213,15 @@ export function TopBar({
               >
                 <CalendarClock className="h-4 w-4 text-sky-400" aria-hidden="true" />
                 <span>Next-Day Plan</span>
+              </Link>
+              <Link
+                href="/idx/broksum"
+                className={navClass("/idx/broksum")}
+                aria-current={pathname === "/idx/broksum" ? "page" : undefined}
+                title="Analisa Broksum Saham IDX"
+              >
+                <Building2 className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Broksum IDX</span>
               </Link>
               <Link
                 href="/trades"
