@@ -430,22 +430,23 @@ export function classifyIdxErrorKind(
   return "upstream_error";
 }
 
-async function fetchSupabaseSnapshotFallback(
+async function fetchSupabaseSnapshot(
   endpoint: IdxGatewayEndpoint,
   ticker: string | null,
   brokerCode: string | null,
+  period: string | null,
   userAuthHeader: string | null,
   fetchFn: typeof fetch
-): Promise<Record<string, unknown> | null> {
+): Promise<{ payload: Record<string, unknown>; fresh: boolean } | null> {
   const supaUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
   if (!supaUrl || !anonKey) return null;
 
   const params = new URLSearchParams({
-    select: "cache_key,payload_json,as_of,source_provider,updated_at",
+    select: "cache_key,payload_json,as_of,source_provider,ttl_seconds,updated_at",
     endpoint: `eq.${endpoint}`,
     order: "updated_at.desc",
-    limit: brokerCode ? "10" : "1",
+    limit: "15",
   });
   if (ticker) {
     params.set("ticker", `eq.${ticker}`);
@@ -473,6 +474,7 @@ async function fetchSupabaseSnapshotFallback(
     const rows = (await resp.json()) as Array<{
       cache_key?: string;
       payload_json?: Record<string, unknown>;
+      ttl_seconds?: number;
       updated_at?: string;
     }>;
     if (!Array.isArray(rows) || rows.length === 0) return null;
@@ -482,25 +484,144 @@ async function fetchSupabaseSnapshotFallback(
       const target = brokerCode.toUpperCase();
       const brokerRow = rows.find((r) => {
         const p = r.payload_json;
-        const b = p && typeof p.broker === "object" && p.broker !== null
-          ? (p.broker as Record<string, unknown>)
-          : null;
-        return String(b?.code ?? "").toUpperCase() === target;
+        const b =
+          p && typeof p.broker === "object" && p.broker !== null
+            ? (p.broker as Record<string, unknown>)
+            : null;
+        if (String(b?.code ?? "").toUpperCase() !== target) return false;
+        if (period && b?.period && String(b.period).toLowerCase() !== period.toLowerCase()) {
+          return false;
+        }
+        return true;
       });
       if (!brokerRow) return null;
       match = brokerRow;
+    } else if (ticker && period) {
+      const periodRow = rows.find((r) => {
+        const p = r.payload_json;
+        const acc =
+          p && typeof p.accumulation_score === "object" && p.accumulation_score !== null
+            ? (p.accumulation_score as Record<string, unknown>)
+            : null;
+        return acc?.period && String(acc.period).toLowerCase() === period.toLowerCase();
+      });
+      if (periodRow) match = periodRow;
     }
 
     if (!match?.payload_json) return null;
+    const updatedMs = match.updated_at ? Date.parse(match.updated_at) : 0;
+    const ttlMs = Math.max(60, Number(match.ttl_seconds ?? 900)) * 1000;
+    const fresh = updatedMs > 0 && Date.now() - updatedMs < ttlMs;
     const payload = structuredClone(match.payload_json);
     payload.cached = true;
-    payload.stale = true;
-    payload.error_kind = "stale_cache";
-    payload.fallback_reason = "supabase_snapshot_fallback";
-    return payload;
+    payload.stale = !fresh;
+    if (!fresh) {
+      payload.error_kind = "stale_cache";
+      payload.fallback_reason = "supabase_snapshot_fallback";
+    }
+    return { payload, fresh };
   } catch {
     return null;
   }
+}
+
+/**
+ * On-demand RPC relay via `public.idx_sidecar_requests` connecting Vercel to the user's
+ * local Docker `idx-sidecar` (with Stockbit session) securely via Supabase without any
+ * open local port. Fails fast (~4s) if local sidecar is offline or table is not yet created.
+ */
+export async function executeSupabaseSidecarRelay(opts: {
+  endpoint: IdxGatewayEndpoint;
+  queryParams: Record<string, string | null | undefined>;
+  userAuthHeader: string | null;
+  fetchFn: typeof fetch;
+  claimTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  pollIntervalMs?: number;
+}): Promise<Record<string, unknown> | null> {
+  const supaUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
+  if (!supaUrl || !anonKey || !opts.userAuthHeader) return null;
+
+  const base = supaUrl.replace(/\/$/, "");
+  const headers: Record<string, string> = {
+    apikey: anonKey,
+    Authorization: opts.userAuthHeader,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+
+  const cleanParams: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.queryParams)) {
+    if (v !== undefined && v !== null && v !== "") cleanParams[k] = v;
+  }
+
+  let reqId: string | null = null;
+  try {
+    const insertResp = await opts.fetchFn(`${base}/rest/v1/idx_sidecar_requests`, {
+      method: "POST",
+      headers: { ...headers, Prefer: "return=representation" },
+      body: JSON.stringify({
+        endpoint: opts.endpoint,
+        query_params: cleanParams,
+        status: "pending",
+      }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!insertResp.ok) {
+      // Table not migrated yet or RLS denied -> fail fast so fallback proceeds
+      return null;
+    }
+    const inserted = (await insertResp.json()) as Array<{ id?: string }>;
+    reqId = inserted?.[0]?.id ?? null;
+    if (!reqId) return null;
+  } catch {
+    return null;
+  }
+
+  const claimTimeoutMs = opts.claimTimeoutMs ?? 4500;
+  const totalTimeoutMs =
+    opts.totalTimeoutMs ?? (opts.queryParams.mode === "broker" ? 26_000 : 16_000);
+  const pollIntervalMs = opts.pollIntervalMs ?? 450;
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < totalTimeoutMs) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    try {
+      const pollResp = await opts.fetchFn(
+        `${base}/rest/v1/idx_sidecar_requests?select=status,response_json,error_message&id=eq.${encodeURIComponent(
+          reqId
+        )}&limit=1`,
+        {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+      if (!pollResp.ok) return null;
+      const rows = (await pollResp.json()) as Array<{
+        status?: string;
+        response_json?: Record<string, unknown> | null;
+        error_message?: string | null;
+      }>;
+      const row = rows?.[0];
+      if (!row) return null;
+      if (row.status === "completed" && row.response_json) {
+        return row.response_json;
+      }
+      if (row.status === "error") {
+        // Sidecar responded with an error; let direct fallback / stale snapshot try next
+        return null;
+      }
+      // If still unclaimed ('pending') after claimTimeoutMs -> local Docker sidecar is offline
+      if (row.status === "pending" && Date.now() - startedAt >= claimTimeoutMs) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export interface ProxyGatewayOptions {
@@ -526,11 +647,13 @@ export interface ProxyGatewayResult {
 }
 
 /**
- * Full 3-tier resilient gateway execution pipeline:
- *   Auth -> Rate Limit -> Fresh Cache Lookup -> Request Coalescing
- *   -> Tier 1: Internal Sidecar (when configured)
- *   -> Tier 2: Direct Server-Side Free Providers (IPOT / Yahoo Finance, no browser calls)
- *   -> Tier 3: Stale Memory Cache / Supabase `idx_sidecar_snapshots`
+ * Full resilient gateway execution pipeline:
+ *   Auth -> Rate Limit -> Fresh Memory Cache -> Request Coalescing
+ *   -> Tier 1a: Internal Sidecar HTTP (when `IDX_SIDECAR_URL` is configured)
+ *   -> Tier 1b: Fresh Supabase Snapshot (`idx_sidecar_snapshots`, instant <150ms)
+ *   -> Tier 1c: Supabase On-Demand Relay (`idx_sidecar_requests` -> local Docker sidecar w/ Stockbit)
+ *   -> Tier 2:  Direct Server-Side Free Providers (IPOT / Yahoo Finance)
+ *   -> Tier 3:  Stale Memory Cache / Stale Supabase Snapshot
  *   -> Categorized error (`sidecar_down` / `auth_error` / `rate_limited` / `upstream_error`).
  */
 export async function executeIdxGatewayRequest(
@@ -602,13 +725,19 @@ export async function executeIdxGatewayRequest(
   const configuredSidecar = (opts.sidecarUrl ?? process.env.IDX_SIDECAR_URL ?? "").trim().replace(/\/$/, "");
   const internalToken = opts.internalToken ?? process.env.IDX_SIDECAR_INTERNAL_TOKEN?.trim() ?? "";
   const timeoutMs = opts.timeoutMs ?? 20_000;
-  let usedDirectServer = false;
+  const userAuthHeader = opts.requestHeaders?.get("authorization") ?? null;
+  const brokerCode =
+    opts.endpoint === "broksum" && opts.queryParams.mode === "broker"
+      ? opts.queryParams.broker ?? null
+      : null;
+  const periodParam = opts.queryParams.period ?? null;
+  let cacheSourceTag = "MISS";
 
   try {
     const payload = await runtime.coalesce(cacheKey, async () => {
       let sidecarErr: (Error & { httpStatus?: number; body?: Record<string, unknown> }) | null = null;
 
-      // Tier 1: Call internal `idx-sidecar` when configured
+      // Tier 1a: Call internal `idx-sidecar` HTTP directly when configured
       if (configuredSidecar) {
         const targetUrl = `${configuredSidecar}/internal/idx/${opts.endpoint}${
           qs.toString() ? `?${qs.toString()}` : ""
@@ -618,7 +747,6 @@ export async function executeIdxGatewayRequest(
           reqHeaders["X-Internal-Token"] = internalToken;
         }
 
-        // Fast fail on connection errors when directFallback exists (avoid waiting 20s on Vercel)
         const sidecarTimeoutMs = opts.directFallback ? Math.min(timeoutMs, 3500) : timeoutMs;
         const maxAttempts = opts.directFallback ? 1 : 2;
 
@@ -658,12 +786,48 @@ export async function executeIdxGatewayRequest(
         }
       }
 
-      // Tier 2: Direct server-side free IDX provider (IPOT / Yahoo Finance) — eliminates `fetch failed` on Vercel!
+      // Tier 1b: Fresh Supabase snapshot mirrored by local `idx-sidecar` (Stockbit/IPOT/KSEI)
+      const hasCustomDateFilter = Boolean(opts.queryParams.from || opts.queryParams.to || opts.queryParams.date);
+      const hasCustomInvestorFilter = Boolean(opts.queryParams.investor && opts.queryParams.investor !== "all");
+      if (!configuredSidecar && !opts.forceRefresh && !hasCustomDateFilter && !hasCustomInvestorFilter) {
+        const supaHit = await fetchSupabaseSnapshot(
+          opts.endpoint,
+          opts.ticker ?? null,
+          brokerCode,
+          periodParam,
+          userAuthHeader,
+          fetchFn
+        );
+        if (supaHit && supaHit.fresh) {
+          cacheSourceTag = "SUPABASE-FRESH";
+          const ttlMs = getGatewayTtlMs(opts.endpoint);
+          runtime.setCached(cacheKey, supaHit.payload, ttlMs);
+          return supaHit.payload;
+        }
+      }
+
+      // Tier 1c: On-demand Supabase relay -> local Docker `idx-sidecar` (uses Stockbit session!)
+      if (!configuredSidecar && userAuthHeader) {
+        const relayData = await executeSupabaseSidecarRelay({
+          endpoint: opts.endpoint,
+          queryParams: opts.queryParams,
+          userAuthHeader,
+          fetchFn,
+        });
+        if (relayData) {
+          cacheSourceTag = "SIDECAR-RELAY";
+          const ttlMs = getGatewayTtlMs(opts.endpoint);
+          runtime.setCached(cacheKey, relayData, ttlMs);
+          return relayData;
+        }
+      }
+
+      // Tier 2: Direct server-side free IDX provider (IPOT / Yahoo Finance)
       if (opts.directFallback) {
         try {
           const directPayload = await opts.directFallback();
           if (directPayload) {
-            usedDirectServer = true;
+            cacheSourceTag = "DIRECT-SERVER";
             const ttlMs = getGatewayTtlMs(opts.endpoint);
             runtime.setCached(cacheKey, directPayload, ttlMs);
             return directPayload;
@@ -673,7 +837,6 @@ export async function executeIdxGatewayRequest(
           if (typedDirect.httpStatus === 404) {
             throw typedDirect;
           }
-          // Preserve sidecar error if present, otherwise surface direct error
           if (!sidecarErr) {
             sidecarErr =
               directErr instanceof Error
@@ -691,7 +854,7 @@ export async function executeIdxGatewayRequest(
       body: ensureCanonicalContract(payload, opts.ticker ?? undefined),
       headers: {
         "Cache-Control": "private, max-age=30",
-        "X-IDX-Cache": usedDirectServer ? "DIRECT-SERVER" : "MISS",
+        "X-IDX-Cache": cacheSourceTag,
         "X-RateLimit-Remaining": String(rl.remaining),
       },
     };
@@ -741,22 +904,19 @@ export async function executeIdxGatewayRequest(
       };
     }
 
-    // Tier 3b: Periodic snapshot stored in Supabase `public.idx_sidecar_snapshots`
-    const brokerCode =
-      opts.endpoint === "broksum" && opts.queryParams.mode === "broker"
-        ? opts.queryParams.broker ?? null
-        : null;
-    const supaSnap = await fetchSupabaseSnapshotFallback(
+    // Tier 3b: Stale snapshot stored in Supabase `public.idx_sidecar_snapshots`
+    const supaSnap = await fetchSupabaseSnapshot(
       opts.endpoint,
       opts.ticker ?? null,
       brokerCode,
-      opts.requestHeaders?.get("authorization") ?? null,
+      periodParam,
+      userAuthHeader,
       fetchFn
     );
     if (supaSnap) {
       return {
         status: 200,
-        body: ensureCanonicalContract(supaSnap, opts.ticker ?? undefined),
+        body: ensureCanonicalContract(supaSnap.payload, opts.ticker ?? undefined),
         headers: {
           "Cache-Control": "no-store",
           "X-IDX-Cache": "STALE-SUPABASE",

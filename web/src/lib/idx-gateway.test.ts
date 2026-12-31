@@ -392,3 +392,68 @@ test("IDX navigation & filter persistence restores exact IDX route and never lan
   assert.equal(readIdxReturnHref(null, storage), idxHref);
 });
 
+test("IDX gateway Supabase on-demand relay bridges Vercel to local Stockbit sidecar", async () => {
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  process.env.NEXT_PUBLIC_SUPABASE_URL = "https://mock-project.supabase.co";
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "anon-key-test";
+
+  try {
+    let pollCount = 0;
+    const mockRelayFetch = (async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/rest/v1/idx_sidecar_snapshots")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.includes("/rest/v1/idx_sidecar_requests") && init?.method === "POST") {
+        return new Response(JSON.stringify([{ id: "req-uuid-123" }]), { status: 201 });
+      }
+      if (u.includes("/rest/v1/idx_sidecar_requests") && init?.method === "GET") {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return new Response(JSON.stringify([{ status: "processing", response_json: null }]), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              status: "completed",
+              response_json: {
+                mode: "ticker",
+                ticker: "BBCA",
+                as_of: "2026-12-31T14:30:00Z",
+                source_provider: "stockbit",
+                broksum: { total_value: 2_100_000_000_000, foreign_net_value: 185_000_000_000, buyers: [], sellers: [] },
+              },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response("unexpected", { status: 502 });
+    }) as unknown as typeof fetch;
+
+    const runtime = new IdxGatewayRuntime({ maxPerMinute: 20, windowMs: 60_000 });
+    const reqHeaders = new Headers({ Authorization: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test.sig" });
+    const res = await executeIdxGatewayRequest({
+      endpoint: "broksum",
+      ticker: "BBCA",
+      queryParams: { mode: "ticker", ticker: "BBCA", period: "1w" },
+      requestHeaders: reqHeaders,
+      runtime,
+      fetchFn: mockRelayFetch,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["X-IDX-Cache"], "SIDECAR-RELAY");
+    assert.equal(res.body.source_provider, "stockbit");
+    assert.equal(res.body.ticker, "BBCA");
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = prevKey;
+  }
+});
+
+

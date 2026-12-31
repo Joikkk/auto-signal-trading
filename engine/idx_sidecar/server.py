@@ -241,15 +241,24 @@ def main() -> None:
     port = int(os.getenv("IDX_SIDECAR_PORT", "8787"))
     adapter = IdxSidecarAdapter()
     scheduler: IdxSidecarScheduler | None = None
+    relay: Any | None = None
 
     if _parse_bool(os.getenv("IDX_SIDECAR_SCHEDULER_ENABLED", "true"), default=True):
         scheduler = IdxSidecarScheduler(adapter)
         scheduler.start()
 
+    if _parse_bool(os.getenv("IDX_SIDECAR_RELAY_ENABLED", "true"), default=True):
+        from engine.idx_sidecar.relay import IdxSidecarRelayWorker
+
+        relay = IdxSidecarRelayWorker(adapter)
+        relay.start()
+
     server = create_sidecar_server(host=host, port=port, adapter=adapter)
 
     def _shutdown(signum: int, _frame: Any) -> None:
         logger.info("Shutting down idx-sidecar (signal=%s)...", signum)
+        if relay:
+            relay.stop()
         if scheduler:
             scheduler.stop()
         server.shutdown()

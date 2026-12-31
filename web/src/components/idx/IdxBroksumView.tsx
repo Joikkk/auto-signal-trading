@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -261,6 +261,8 @@ export function IdxBroksumView() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorKind, setErrorKind] = useState<string | null>(null);
   const [cacheHeader, setCacheHeader] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
 
   const currentBroksumHref = useMemo(() => {
     const qs = new URLSearchParams();
@@ -286,6 +288,11 @@ export function IdxBroksumView() {
 
   const fetchBroksum = useCallback(
     async (opts?: { forceRefresh?: boolean }) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const mySeq = ++reqSeqRef.current;
+
       setLoading(true);
       setErrorMsg(null);
       setErrorKind(null);
@@ -317,9 +324,13 @@ export function IdxBroksumView() {
 
         const resp = await fetch(`/api/idx/broksum?${qs.toString()}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          signal: controller.signal,
         });
+        if (mySeq !== reqSeqRef.current) return;
+
         setCacheHeader(resp.headers.get("X-IDX-Cache"));
         const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (mySeq !== reqSeqRef.current) return;
 
         if (!resp.ok) {
           const msg =
@@ -345,6 +356,7 @@ export function IdxBroksumView() {
           setBrokerData(body as unknown as BrokerStocksResponse);
         }
       } catch (err) {
+        if (controller.signal.aborted || mySeq !== reqSeqRef.current) return;
         setErrorKind("sidecar_down");
         setErrorMsg(
           err instanceof Error
@@ -352,7 +364,9 @@ export function IdxBroksumView() {
             : "Gagal menghubungi gateway /api/idx/broksum."
         );
       } finally {
-        setLoading(false);
+        if (mySeq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [mode, activeTicker, activeBroker, investor, period, fromDate, toDate]
@@ -361,6 +375,9 @@ export function IdxBroksumView() {
   useEffect(() => {
     saveIdxReturnHref(currentBroksumHref);
     void fetchBroksum();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [fetchBroksum, currentBroksumHref]);
 
   const handleSubmitSearch = (e: React.FormEvent) => {

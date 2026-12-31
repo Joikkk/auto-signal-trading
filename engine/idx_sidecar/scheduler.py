@@ -25,7 +25,7 @@ from engine.idx_sidecar.validation import validate_idx_tickers
 
 logger = logging.getLogger("idx_sidecar.scheduler")
 
-DEFAULT_WATCHLIST = ["BBCA", "BBRI", "BMRI", "TLKM", "ASII", "BBNI", "ICBP", "UNTR", "ADRO", "AMMN"]
+DEFAULT_WATCHLIST = ["BBCA", "BBRI", "BMRI", "TLKM", "ASII", "DSSA", "KETR", "ADRO", "AMMN", "BBNI"]
 
 
 class IdxSidecarScheduler:
@@ -36,6 +36,7 @@ class IdxSidecarScheduler:
         watchlist: list[str] | None = None,
         tick_seconds: int = 30,
         near_rt_interval_secs: int = 120,
+        off_hours_broksum_interval_secs: int = 1800,
         screener_interval_secs: int = 1800,
         fundamentals_interval_secs: int = 21600,
         ownership_interval_secs: int = 43200,
@@ -52,6 +53,7 @@ class IdxSidecarScheduler:
                 self.watchlist = list(DEFAULT_WATCHLIST)
         self.tick_seconds = max(5, int(tick_seconds))
         self.near_rt_interval_secs = max(60, int(near_rt_interval_secs))
+        self.off_hours_broksum_interval_secs = max(300, int(off_hours_broksum_interval_secs))
         self.screener_interval_secs = max(300, int(screener_interval_secs))
         self.fundamentals_interval_secs = max(1800, int(fundamentals_interval_secs))
         self.ownership_interval_secs = max(3600, int(ownership_interval_secs))
@@ -61,6 +63,7 @@ class IdxSidecarScheduler:
         self._thread: threading.Thread | None = None
         self._last_runs: dict[str, float] = {
             "near_rt": 0.0,
+            "off_hours_broksum": 0.0,
             "screener": 0.0,
             "fundamentals": 0.0,
             "ownership": 0.0,
@@ -83,11 +86,20 @@ class IdxSidecarScheduler:
             self._last_runs["near_rt"] = now
             for ticker in self.watchlist:
                 try:
-                    self.adapter.get_broksum(ticker=ticker)
+                    self.adapter.get_broksum(ticker=ticker, period="1w")
                     self.adapter.get_bandar(ticker=ticker, period="1d")
                 except Exception as exc:
                     logger.warning("Near-RT IDX refresh gagal (%s): %s", ticker, exc)
             executed.append("near_rt")
+        elif not active and (now - self._last_runs["off_hours_broksum"]) >= self.off_hours_broksum_interval_secs:
+            # Low-frequency off-hours snapshot sync so Supabase cache stays warm after 16:00 WIB
+            self._last_runs["off_hours_broksum"] = now
+            for ticker in self.watchlist:
+                try:
+                    self.adapter.get_broksum(ticker=ticker, period="1w")
+                except Exception as exc:
+                    logger.warning("Off-hours broksum sync gagal (%s): %s", ticker, exc)
+            executed.append("off_hours_broksum")
 
         # Batch screener refresh
         if (now - self._last_runs["screener"]) >= self.screener_interval_secs:

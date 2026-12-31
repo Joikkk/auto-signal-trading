@@ -435,3 +435,24 @@ def test_seed_from_fixtures_populates_snapshot_store(tmp_path: Path) -> None:
     assert yp is not None and yp.payload["mode"] == "broker"
     assert yp.payload["broker"]["code"] == "YP"
 
+
+def test_relay_dispatch_handles_broksum_broker_and_compare(tmp_path: Path) -> None:
+    from engine.idx_sidecar.relay import dispatch_sidecar_request
+
+    fixtures = _load_fixtures()
+    store = IdxSnapshotStore(tmp_path / "relay.sqlite", enable_supabase=False)
+    adapter = IdxSidecarAdapter(store=store, runner=_make_fixture_runner(fixtures))
+
+    bbca = dispatch_sidecar_request(adapter, "broksum", {"mode": "ticker", "ticker": "BBCA", "period": "1w"})
+    assert bbca["ticker"] == "BBCA"
+    assert bbca["broksum"]["foreign_net_value"] == 303900000000.0
+
+    yp = dispatch_sidecar_request(adapter, "broksum", {"mode": "broker", "broker": "YP", "period": "1w"})
+    assert yp["mode"] == "broker"
+    assert yp["broker"]["code"] == "YP"
+
+    cmp_res = dispatch_sidecar_request(adapter, "compare", {"tickers": "BBCA,BBRI"})
+    assert cmp_res["endpoint"] == "compare"
+    assert [it["ticker"] for it in cmp_res["items"]] == ["BBCA", "BBRI"]
+
+
