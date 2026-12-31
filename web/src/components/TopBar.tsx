@@ -9,6 +9,7 @@ import {
   Briefcase,
   Building2,
   CalendarClock,
+  GitCompareArrows,
   LayoutGrid,
   LineChart,
   Settings,
@@ -222,6 +223,15 @@ export function TopBar({
               >
                 <Building2 className="h-4 w-4 text-sky-400" aria-hidden="true" />
                 <span>Broksum IDX</span>
+              </Link>
+              <Link
+                href="/idx/compare"
+                className={navClass("/idx/compare")}
+                aria-current={pathname === "/idx/compare" ? "page" : undefined}
+                title="Bandingkan Multi-Saham IDX"
+              >
+                <GitCompareArrows className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <span>Compare IDX</span>
               </Link>
               <Link
                 href="/trades"

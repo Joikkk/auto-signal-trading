@@ -2,12 +2,21 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { LineChart, Lock, SlidersHorizontal, Star } from "lucide-react";
+import { Building2, GitCompareArrows, LineChart, Lock, Search, SlidersHorizontal, Star } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { ObRadarBoard } from "@/components/radar/ObRadarBoard";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
 import { findCalibrationBucket, isWatchZoneLimit, missedRatioFor } from "@/lib/calibration";
+import {
+  buildIdxChartHref,
+  loadIdxHomeFilters,
+  parseIdxHomeFromSearch,
+  saveIdxHomeFilters,
+  saveIdxReturnHref,
+  serializeIdxHomeHref,
+  type IdxHomeTab,
+} from "@/lib/idx-nav-state";
 import { getSupabaseBrowserClient, isSupabaseConfigured } from "@/lib/supabase";
 import {
   formatSmcTtlCountdown,
@@ -26,6 +35,8 @@ export default function HomePage() {
   const [strategyFilter, setStrategyFilter] = useState<"all" | StrategyType>("all");
   const [directionFilter, setDirectionFilter] = useState<"ALL" | "LONG">("ALL");
   const [syariahOnly, setSyariahOnly] = useState(false);
+  const [idxSearch, setIdxSearch] = useState("");
+  const [idxHydrated, setIdxHydrated] = useState(false);
   const [validityFilter, setValidityFilter] = useState<"active" | "ideal" | "all">("active");
   const [minScore, setMinScore] = useState(65);
   const [showWatchlistTier, setShowWatchlistTier] = useState(false);
@@ -46,6 +57,88 @@ export default function HomePage() {
   const [tradeModalSignal, setTradeModalSignal] = useState<SignalRow | null>(null);
 
   const configured = isSupabaseConfigured();
+
+  // Restore IDX market & filters from URL query (e.g. returning Back from an IDX chart)
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const parsed = parseIdxHomeFromSearch(window.location.search);
+      if (parsed.market === "idx") {
+        setMarket("idx");
+        const hasFilterParams =
+          window.location.search.includes("tab=") ||
+          window.location.search.includes("syariah=") ||
+          window.location.search.includes("strategy=") ||
+          window.location.search.includes("q=");
+        const f = hasFilterParams ? parsed.filters : loadIdxHomeFilters() ?? parsed.filters;
+        setViewTab(f.tab);
+        setSyariahOnly(f.syariah);
+        setStrategyFilter((f.strategy as "all" | StrategyType) || "all");
+        setScoreMode(f.scoreMode);
+        setValidityFilter(f.validity);
+        setMinScore(f.minScore);
+        setIdxSearch(f.q);
+      }
+    }
+    setIdxHydrated(true);
+  }, []);
+
+  const currentIdxHref = useMemo(() => {
+    const idxTab: IdxHomeTab = viewTab === "radar" ? "signals" : viewTab;
+    return serializeIdxHomeHref({
+      tab: idxTab,
+      syariah: syariahOnly,
+      strategy: strategyFilter,
+      scoreMode,
+      validity: validityFilter,
+      minScore,
+      q: idxSearch,
+    });
+  }, [viewTab, syariahOnly, strategyFilter, scoreMode, validityFilter, minScore, idxSearch]);
+
+  // Persist active IDX filters to URL & sessionStorage (never touches Crypto URLs)
+  useEffect(() => {
+    if (!idxHydrated || market !== "idx" || typeof window === "undefined") return;
+    const idxTab: IdxHomeTab = viewTab === "radar" ? "signals" : viewTab;
+    if (viewTab === "radar") {
+      setViewTab("signals");
+      return;
+    }
+    saveIdxHomeFilters({
+      tab: idxTab,
+      syariah: syariahOnly,
+      strategy: strategyFilter,
+      scoreMode,
+      validity: validityFilter,
+      minScore,
+      q: idxSearch,
+    });
+    saveIdxReturnHref(currentIdxHref);
+    window.history.replaceState(window.history.state, "", currentIdxHref);
+  }, [
+    idxHydrated,
+    market,
+    viewTab,
+    syariahOnly,
+    strategyFilter,
+    scoreMode,
+    validityFilter,
+    minScore,
+    idxSearch,
+    currentIdxHref,
+  ]);
+
+  const handleMarketChange = (nextMarket: Market) => {
+    setMarket(nextMarket);
+    if (nextMarket === "idx") {
+      const saved = loadIdxHomeFilters();
+      setViewTab(saved?.tab ?? "signals");
+    } else {
+      setViewTab("radar");
+      if (typeof window !== "undefined" && window.location.search.includes("market=idx")) {
+        window.history.replaceState(window.history.state, "", "/");
+      }
+    }
+  };
 
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
@@ -244,6 +337,11 @@ export default function HomePage() {
       if (strategyFilter !== "all" && s.strategy_type !== strategyFilter) return false;
       if (market === "crypto" && directionFilter === "LONG" && s.direction !== "LONG") return false;
       if (market === "idx" && syariahOnly && !s.assets?.is_syariah) return false;
+      if (market === "idx" && idxSearch.trim()) {
+        const needle = idxSearch.trim().toUpperCase();
+        const hay = `${s.assets?.base_code ?? ""} ${s.assets?.symbol ?? ""} ${s.assets?.display_name ?? ""}`.toUpperCase();
+        if (!hay.includes(needle)) return false;
+      }
       if (validityFilter === "active" && !["IDEAL", "LATE"].includes(s.validity_status)) return false;
       if (validityFilter === "ideal" && s.validity_status !== "IDEAL") return false;
       if (scoreFor(s) < minScore) return false;
@@ -263,20 +361,34 @@ export default function HomePage() {
     return Array.from(bestByBucket.values())
       .sort((a, b) => scoreFor(b) - scoreFor(a))
       .slice(0, 50);
-  }, [signals, modeFilter, strategyFilter, directionFilter, syariahOnly, validityFilter, minScore, scoreMode, market, showWatchlistTier]);
+  }, [signals, modeFilter, strategyFilter, directionFilter, syariahOnly, idxSearch, validityFilter, minScore, scoreMode, market, showWatchlistTier]);
 
-  const watchlistAssets = useMemo(
-    () => assets.filter((a) => watchlistIds.has(a.id)),
-    [assets, watchlistIds]
-  );
+  const watchlistAssets = useMemo(() => {
+    const needle = market === "idx" ? idxSearch.trim().toUpperCase() : "";
+    return assets.filter((a) => {
+      if (!watchlistIds.has(a.id)) return false;
+      if (needle) {
+        const hay = `${a.base_code} ${a.symbol} ${a.display_name ?? ""}`.toUpperCase();
+        if (!hay.includes(needle)) return false;
+      }
+      return true;
+    });
+  }, [assets, watchlistIds, market, idxSearch]);
 
-  const universeAssets = useMemo(
-    () =>
-      assets
-        .filter((a) => a.is_liquid && (market !== "idx" || !syariahOnly || a.is_syariah))
-        .slice(0, 50),
-    [assets, market, syariahOnly]
-  );
+  const universeAssets = useMemo(() => {
+    const needle = market === "idx" ? idxSearch.trim().toUpperCase() : "";
+    return assets
+      .filter((a) => {
+        if (!a.is_liquid) return false;
+        if (market === "idx" && syariahOnly && !a.is_syariah) return false;
+        if (needle) {
+          const hay = `${a.base_code} ${a.symbol} ${a.display_name ?? ""}`.toUpperCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      })
+      .slice(0, 50);
+  }, [assets, market, syariahOnly, idxSearch]);
 
   const activeFilterCount =
     (scoreMode !== "combined" ? 1 : 0) +
@@ -284,35 +396,40 @@ export default function HomePage() {
     (strategyFilter !== "all" ? 1 : 0) +
     (market === "crypto" && directionFilter !== "ALL" ? 1 : 0) +
     (market === "idx" && syariahOnly ? 1 : 0) +
+    (market === "idx" && idxSearch.trim() ? 1 : 0) +
     (validityFilter !== "active" ? 1 : 0) +
     (minScore !== 65 ? 1 : 0) +
     (showWatchlistTier ? 1 : 0);
 
   return (
     <div className="min-h-dvh">
-      <TopBar activeMarket={market} onMarketChange={setMarket} />
+      <TopBar activeMarket={market} onMarketChange={handleMarketChange} />
 
       <main className="mx-auto max-w-7xl space-y-3 px-3 py-3 md:space-y-5 md:px-4 md:py-5">
         {/* Compact View Tabs & Summary */}
         <section className="rounded-xl border border-slate-800 bg-[#121826] p-2 md:flex md:flex-wrap md:items-center md:justify-between md:gap-3 md:p-4">
           <div
-            className="grid grid-cols-2 gap-1 text-[11px] font-medium sm:grid-cols-4 md:flex md:flex-wrap md:items-center md:gap-2 md:text-xs"
+            className={`grid gap-1 text-[11px] font-medium md:flex md:flex-wrap md:items-center md:gap-2 md:text-xs ${
+              market === "crypto" ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3"
+            }`}
             role="tablist"
             aria-label="Tampilan Board"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewTab === "radar"}
-              onClick={() => setViewTab("radar")}
-              className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
-                viewTab === "radar"
-                  ? "bg-emerald-500/20 text-emerald-300"
-                  : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-              }`}
-            >
-              OB Radar <span className="font-mono">({obRadarItems.length})</span>
-            </button>
+            {market === "crypto" && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewTab === "radar"}
+                onClick={() => setViewTab("radar")}
+                className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
+                  viewTab === "radar"
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                }`}
+              >
+                OB Radar <span className="font-mono">({obRadarItems.length})</span>
+              </button>
+            )}
             <button
               type="button"
               role="tab"
@@ -320,11 +437,14 @@ export default function HomePage() {
               onClick={() => setViewTab("signals")}
               className={`min-h-[44px] rounded-lg px-2 py-1.5 text-center transition md:min-h-0 md:px-3 ${
                 viewTab === "signals"
-                  ? "bg-slate-700/80 text-slate-100"
+                  ? market === "idx"
+                    ? "bg-sky-500/20 text-sky-200"
+                    : "bg-slate-700/80 text-slate-100"
                   : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
               }`}
             >
-              Arsip Sinyal <span className="font-mono">({top50Signals.length})</span>
+              {market === "idx" ? "Analisa Saham IDX" : "Arsip Sinyal"}{" "}
+              <span className="font-mono">({top50Signals.length})</span>
             </button>
             <button
               type="button"
@@ -354,12 +474,57 @@ export default function HomePage() {
             </button>
           </div>
 
-          <div className="mt-2 px-1 text-[11px] text-slate-400 md:mt-0 md:px-0 md:text-xs">
-            {market === "crypto"
-              ? "Kripto • 1 Aset = 1 Baris (Skor ≥ 65 & R:R ≥ 1:1.5)"
-              : "Saham IDX (BEI) • 1 Aset = 1 Baris (Delay ~15m)"}
+          <div className="mt-2 flex flex-wrap items-center gap-2 px-1 text-[11px] text-slate-400 md:mt-0 md:px-0 md:text-xs">
+            {market === "crypto" ? (
+              <span>Kripto • 1 Aset = 1 Baris (Skor ≥ 65 &amp; R:R ≥ 1:1.5)</span>
+            ) : (
+              <>
+                <Link
+                  href="/idx/broksum"
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20"
+                >
+                  <Building2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                  Broksum IDX
+                </Link>
+                <Link
+                  href="/idx/compare"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-sky-500/40 hover:text-sky-200"
+                >
+                  <GitCompareArrows className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                  Compare Saham
+                </Link>
+                <span className="hidden lg:inline">Saham BEI • Delay ~15m</span>
+              </>
+            )}
           </div>
         </section>
+
+        {/* IDX Quick Search Bar for Watchlist & Universe */}
+        {market === "idx" && (viewTab === "watchlist" || viewTab === "universe") && (
+          <section className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-[#121826] p-3 text-xs">
+            <div className="relative min-w-[200px] flex-1 md:max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                type="text"
+                value={idxSearch}
+                onChange={(e) => setIdxSearch(e.target.value)}
+                placeholder="Cari emiten BEI (BBCA, DSSA, KETR)..."
+                className="h-9 w-full rounded-lg border border-slate-700 bg-slate-900 pl-8 pr-2.5 font-mono text-xs text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+            {viewTab === "universe" && (
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={syariahOnly}
+                  onChange={(e) => setSyariahOnly(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-sky-400"
+                />
+                Hanya Syariah (ISSI)
+              </label>
+            )}
+          </section>
+        )}
 
         {/* Compact Collapsible Filter Bar on Mobile, Inline on Desktop */}
         {viewTab === "signals" && (
@@ -396,6 +561,19 @@ export default function HomePage() {
                 filtersOpen ? "mt-3 grid" : "hidden"
               } grid-cols-1 gap-2.5 sm:grid-cols-2 md:mt-0 md:flex md:flex-wrap md:items-center md:gap-3`}
             >
+              {market === "idx" && (
+                <div className="relative min-w-[180px]">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                  <input
+                    type="text"
+                    value={idxSearch}
+                    onChange={(e) => setIdxSearch(e.target.value)}
+                    placeholder="Cari emiten IDX..."
+                    className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 pl-8 pr-2.5 font-mono text-xs text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-sky-500 focus:outline-none md:min-h-0 md:py-1.5"
+                  />
+                </div>
+              )}
+
               <select
                 value={scoreMode}
                 onChange={(e) => setScoreMode(e.target.value as ScoreMode)}
@@ -439,13 +617,13 @@ export default function HomePage() {
                 className="min-h-[44px] w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-base text-slate-200 md:min-h-0 md:w-auto md:px-2.5 md:py-1.5 md:text-xs"
               >
                 <option value="all">Tipe: Semua Strategi</option>
-                <option value="scalping">Scalping</option>
+                {market === "crypto" && <option value="scalping">Scalping</option>}
                 <option value="intraday">Intraday</option>
                 <option value="breakout">Breakout</option>
                 <option value="swing">Swing / Hold</option>
-                <option value="trend_1d">Trend 1D</option>
-                <option value="trend_4h">Trend 4H</option>
-                <option value="smc_ob">SMC OB</option>
+                {market === "crypto" && <option value="trend_1d">Trend 1D</option>}
+                {market === "crypto" && <option value="trend_4h">Trend 4H</option>}
+                {market === "crypto" && <option value="smc_ob">SMC OB</option>}
               </select>
 
               {market === "crypto" ? (
@@ -511,8 +689,8 @@ export default function HomePage() {
           </section>
         )}
 
-        {/* Primary Deterministic OB Radar & Screener (2H, H4, D1 — No Auto-Trade / No Calls) */}
-        {viewTab === "radar" && !authRequired && (
+        {/* Primary Deterministic OB Radar & Screener (Crypto ONLY — never rendered on IDX) */}
+        {market === "crypto" && viewTab === "radar" && !authRequired && (
           <ObRadarBoard items={obRadarItems} loading={loading} loadError={obRadarError} />
         )}
 
@@ -1217,7 +1395,14 @@ export default function HomePage() {
                     </div>
 
                     <Link
-                      href={`/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`}
+                      href={
+                        asset.market === "idx"
+                          ? buildIdxChartHref(asset.symbol, currentIdxHref)
+                          : `/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`
+                      }
+                      onClick={() => {
+                        if (asset.market === "idx") saveIdxReturnHref(currentIdxHref);
+                      }}
                       className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
                     >
                       <LineChart className="h-4 w-4" aria-hidden="true" /> Chart
@@ -1306,12 +1491,29 @@ export default function HomePage() {
                           : "—"}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <Link
-                          href={`/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
-                        >
-                          <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Buka Chart
-                        </Link>
+                        <div className="inline-flex items-center gap-1.5">
+                          <Link
+                            href={
+                              asset.market === "idx"
+                                ? buildIdxChartHref(asset.symbol, currentIdxHref)
+                                : `/chart/${encodeURIComponent(asset.symbol)}?market=${asset.market}`
+                            }
+                            onClick={() => {
+                              if (asset.market === "idx") saveIdxReturnHref(currentIdxHref);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300"
+                          >
+                            <LineChart className="h-3.5 w-3.5" aria-hidden="true" /> Buka Chart
+                          </Link>
+                          {asset.market === "idx" && (
+                            <Link
+                              href={`/idx/broksum?mode=ticker&ticker=${encodeURIComponent(asset.base_code)}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1.5 text-[11px] text-sky-200 hover:bg-sky-500/20"
+                            >
+                              Broksum
+                            </Link>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

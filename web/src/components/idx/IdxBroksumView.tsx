@@ -10,12 +10,14 @@ import {
   Building2,
   Clock,
   Database,
+  GitCompareArrows,
   LineChart,
   RefreshCw,
   Search,
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
+import { buildIdxChartHref, saveIdxReturnHref } from "@/lib/idx-nav-state";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 
 type BroksumMode = "ticker" | "broker";
@@ -257,7 +259,17 @@ export function IdxBroksumView() {
   const [brokerData, setBrokerData] = useState<BrokerStocksResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorKind, setErrorKind] = useState<string | null>(null);
   const [cacheHeader, setCacheHeader] = useState<string | null>(null);
+
+  const currentBroksumHref = useMemo(() => {
+    const qs = new URLSearchParams();
+    qs.set("mode", mode);
+    if (mode === "ticker") qs.set("ticker", activeTicker);
+    else qs.set("broker", activeBroker);
+    if (period !== "1w") qs.set("period", period);
+    return `/idx/broksum?${qs.toString()}`;
+  }, [mode, activeTicker, activeBroker, period]);
 
   const syncUrl = useCallback(
     (nextMode: BroksumMode, t: string, b: string) => {
@@ -265,7 +277,9 @@ export function IdxBroksumView() {
       qs.set("mode", nextMode);
       if (nextMode === "ticker") qs.set("ticker", t);
       else qs.set("broker", b);
-      router.replace(`/idx/broksum?${qs.toString()}`, { scroll: false });
+      const next = `/idx/broksum?${qs.toString()}`;
+      router.replace(next, { scroll: false });
+      saveIdxReturnHref(next);
     },
     [router]
   );
@@ -274,6 +288,7 @@ export function IdxBroksumView() {
     async (opts?: { forceRefresh?: boolean }) => {
       setLoading(true);
       setErrorMsg(null);
+      setErrorKind(null);
       try {
         const qs = new URLSearchParams();
         qs.set("mode", mode);
@@ -311,6 +326,15 @@ export function IdxBroksumView() {
             typeof body.message === "string"
               ? body.message
               : `Provider IDX mengembalikan status HTTP ${resp.status}.`;
+          const kind =
+            typeof body.error_kind === "string"
+              ? body.error_kind
+              : resp.status === 429
+              ? "rate_limited"
+              : resp.status === 401 || resp.status === 403
+              ? "auth_error"
+              : "sidecar_down";
+          setErrorKind(kind);
           setErrorMsg(msg);
           return;
         }
@@ -321,6 +345,7 @@ export function IdxBroksumView() {
           setBrokerData(body as unknown as BrokerStocksResponse);
         }
       } catch (err) {
+        setErrorKind("sidecar_down");
         setErrorMsg(
           err instanceof Error
             ? err.message
@@ -334,8 +359,9 @@ export function IdxBroksumView() {
   );
 
   useEffect(() => {
+    saveIdxReturnHref(currentBroksumHref);
     void fetchBroksum();
-  }, [fetchBroksum]);
+  }, [fetchBroksum, currentBroksumHref]);
 
   const handleSubmitSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -545,13 +571,26 @@ export function IdxBroksumView() {
                 Cari
               </button>
               {mode === "ticker" && (
-                <Link
-                  href={`/chart/${encodeURIComponent(activeTicker)}?market=idx`}
-                  className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
-                >
-                  <LineChart className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                  <span>Chart {activeTicker}</span>
-                </Link>
+                <>
+                  <Link
+                    href={buildIdxChartHref(activeTicker, currentBroksumHref)}
+                    onClick={() => saveIdxReturnHref(currentBroksumHref)}
+                    className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+                  >
+                    <LineChart className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    <span>Chart {activeTicker}</span>
+                  </Link>
+                  <Link
+                    href={`/idx/compare?tickers=${encodeURIComponent(
+                      activeTicker === "BBCA" ? "BBCA,BBRI,BMRI,DSSA" : `${activeTicker},BBCA,BBRI,BMRI`
+                    )}`}
+                    className="inline-flex h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+                    title={`Bandingkan ${activeTicker} dengan emiten IDX lain`}
+                  >
+                    <GitCompareArrows className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                    <span className="hidden sm:inline">Compare</span>
+                  </Link>
+                </>
               )}
             </div>
           </div>
@@ -740,28 +779,63 @@ export function IdxBroksumView() {
         </span>
       </div>
 
-      {/* Resilient Error / Warning Banner (Never crashes page!) */}
-      {(errorMsg || activeMeta?.stale || warnings.length > 0) && (
-        <div
-          role="status"
-          className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200"
-        >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
-          <div className="space-y-1">
-            {errorMsg && <div className="font-semibold">{errorMsg}</div>}
-            {activeMeta?.fallback_reason && (
-              <div className="text-[11px] text-amber-200/90">
-                Fallback aktif: {activeMeta.fallback_reason}
+      {/* Resilient Categorized Error / Stale Banner (Never crashes page!) */}
+      {(errorMsg || activeMeta?.stale || warnings.length > 0) && (() => {
+        const badgeInfo =
+          errorKind === "auth_error"
+            ? { label: "Sesi / Auth (401/403)", tone: "border-rose-500/40 bg-rose-500/10 text-rose-200" }
+            : errorKind === "rate_limited"
+            ? { label: "Rate Limit (429)", tone: "border-amber-500/40 bg-amber-500/10 text-amber-200" }
+            : errorKind === "sidecar_down"
+            ? { label: "Sidecar / Upstream Offline", tone: "border-rose-500/40 bg-rose-500/10 text-rose-200" }
+            : activeMeta?.stale
+            ? { label: "Stale Cache Fallback", tone: "border-amber-500/40 bg-amber-500/10 text-amber-200" }
+            : { label: "Catatan Sumber Data", tone: "border-sky-500/35 bg-sky-500/10 text-sky-200" };
+        return (
+          <div
+            role="status"
+            className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border p-3 text-xs ${badgeInfo.tone}`}
+          >
+            <div className="flex min-w-0 items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded border border-current/30 bg-black/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase">
+                    {badgeInfo.label}
+                  </span>
+                  {activeMeta?.as_of && (
+                    <span className="font-mono text-[10px] opacity-85">
+                      Update terakhir: {fmtAsOf(activeMeta.as_of)}
+                    </span>
+                  )}
+                </div>
+                {errorMsg && <div className="font-semibold">{errorMsg}</div>}
+                {activeMeta?.fallback_reason && (
+                  <div className="text-[11px] opacity-90">
+                    Fallback aktif: {activeMeta.fallback_reason}
+                  </div>
+                )}
+                {warnings.slice(0, 3).map((w, i) => (
+                  <div key={i} className="text-[11px] opacity-85">
+                    • {w}
+                  </div>
+                ))}
               </div>
+            </div>
+            {(errorMsg || activeMeta?.stale) && (
+              <button
+                type="button"
+                onClick={() => void fetchBroksum({ forceRefresh: true })}
+                disabled={loading}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-current/35 bg-black/25 px-3 py-1.5 text-[11px] font-semibold transition hover:bg-black/40 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+                Coba Lagi
+              </button>
             )}
-            {warnings.slice(0, 3).map((w, i) => (
-              <div key={i} className="text-[11px] text-amber-200/80">
-                • {w}
-              </div>
-            ))}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODE 1: PER SAHAM (Ticker -> Broker) */}
       {mode === "ticker" && (
@@ -1118,7 +1192,8 @@ export function IdxBroksumView() {
                         </td>
                         <td className="px-3.5 py-2.5 text-right">
                           <Link
-                            href={`/chart/${encodeURIComponent(row.ticker)}?market=idx`}
+                            href={buildIdxChartHref(row.ticker, currentBroksumHref)}
+                            onClick={() => saveIdxReturnHref(currentBroksumHref)}
                             className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
                           >
                             <LineChart className="h-3 w-3 text-sky-400" aria-hidden="true" />

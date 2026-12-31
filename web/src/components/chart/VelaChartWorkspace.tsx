@@ -5,10 +5,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { init, dispose, LineType, type Chart, type KLineData } from "klinecharts";
 import {
   ArrowLeft,
+  Building2,
   ChevronRight,
   Eye,
   EyeOff,
   GitCommitHorizontal,
+  GitCompareArrows,
   Layers,
   ListChecks,
   Minus,
@@ -170,6 +172,7 @@ export function VelaChartWorkspace({
   symbol,
   displayName,
   returnHref,
+  returnLabel,
   defaultTimeframe,
   availableGroups,
   activeGroup,
@@ -186,6 +189,7 @@ export function VelaChartWorkspace({
   symbol: string;
   displayName?: string;
   returnHref: string;
+  returnLabel?: string;
   defaultTimeframe?: string;
   availableGroups: ObRadarTfGroup[];
   activeGroup: ObRadarTfGroup;
@@ -200,6 +204,11 @@ export function VelaChartWorkspace({
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
+  const isIdx = market === "idx";
+  const cleanIdxTicker = useMemo(
+    () => symbol.trim().toUpperCase().replace(/\.JK$/i, ""),
+    [symbol]
+  );
 
   const tfs = market === "crypto" ? CRYPTO_TFS : IDX_TFS;
   const [tf, setTf] = useState<string>(
@@ -212,6 +221,11 @@ export function VelaChartWorkspace({
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [statusMsg, setStatusMsg] = useState<string>("Memuat...");
   const [loadedRows, setLoadedRows] = useState<KLineData[]>([]);
+  const [idxAnalysis, setIdxAnalysis] = useState<{
+    loading: boolean;
+    error: string | null;
+    data: Record<string, unknown> | null;
+  }>({ loading: false, error: null, data: null });
 
   // Vela UI controls
   const [indicatorsMenuOpen, setIndicatorsMenuOpen] = useState(false);
@@ -221,6 +235,50 @@ export function VelaChartWorkspace({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"checklist" | "objects">("checklist");
   const [settings, setSettings] = useState<IndicatorSettingsState>(DEFAULT_SETTINGS);
+
+  // Lazy-load IDX stock analysis (technicals, valuation, broksum) when IDX drawer opens
+  useEffect(() => {
+    if (!isIdx || !drawerOpen || drawerTab !== "checklist") return;
+    if (idxAnalysis.data || idxAnalysis.loading) return;
+    let cancelled = false;
+    const loadIdxSnapshot = async () => {
+      setIdxAnalysis({ loading: true, error: null, data: null });
+      try {
+        const supabase = getSupabaseBrowserClient();
+        const token = supabase
+          ? (await supabase.auth.getSession()).data.session?.access_token
+          : null;
+        const resp = await fetch(
+          `/api/idx/fundamentals?ticker=${encodeURIComponent(cleanIdxTicker)}&broksum=1`,
+          token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+        );
+        const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!cancelled) {
+          if (!resp.ok) {
+            setIdxAnalysis({
+              loading: false,
+              error: String(body.message ?? `HTTP ${resp.status}`),
+              data: null,
+            });
+          } else {
+            setIdxAnalysis({ loading: false, error: null, data: body });
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setIdxAnalysis({
+            loading: false,
+            error: err instanceof Error ? err.message : "Gagal memuat analisa IDX.",
+            data: null,
+          });
+        }
+      }
+    };
+    void loadIdxSnapshot();
+    return () => {
+      cancelled = true;
+    };
+  }, [isIdx, drawerOpen, drawerTab, cleanIdxTicker, idxAnalysis.data, idxAnalysis.loading]);
 
   // Ephemeral in-memory user drawing layers (session-only, zero DB/storage writes)
   const [activeTool, setActiveTool] = useState<string | null>(null);
@@ -784,13 +842,14 @@ export function VelaChartWorkspace({
   const activeIndicatorCount = useMemo(() => {
     let n = 0;
     if (settings.emaEnabled) n += 1;
-    if (settings.htfObEnabled) n += 1;
-    if (settings.contextObEnabled) n += 1;
-    if (settings.ltfObEnabled) n += 1;
-    if (settings.chochEnabled) n += 1;
+    if (!isIdx && settings.htfObEnabled) n += 1;
+    if (!isIdx && settings.contextObEnabled) n += 1;
+    if (!isIdx && settings.ltfObEnabled) n += 1;
+    if (!isIdx && settings.chochEnabled) n += 1;
     if (settings.stochRsiEnabled) n += 1;
+    if (isIdx && settings.volEnabled) n += 1;
     return n;
-  }, [settings]);
+  }, [settings, isIdx]);
 
   return (
     <div className="flex h-[calc(100dvh-56px)] w-full flex-col overflow-hidden bg-[#0b0f17] text-slate-200">
@@ -802,32 +861,47 @@ export function VelaChartWorkspace({
             href={returnHref}
             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800"
           >
-            <ArrowLeft className={`h-3.5 w-3.5 ${market === "idx" ? "text-sky-400" : "text-emerald-400"}`} aria-hidden="true" />
-            <span>{market === "idx" ? "IDX Plan" : "OB Radar"}</span>
+            <ArrowLeft className={`h-3.5 w-3.5 ${isIdx ? "text-sky-400" : "text-emerald-400"}`} aria-hidden="true" />
+            <span>{isIdx ? returnLabel ?? "Saham IDX" : "OB Radar"}</span>
           </Link>
 
           <div className="flex items-center gap-1.5 border-r border-slate-800 pr-2">
-            <Radar className={`h-4 w-4 shrink-0 ${market === "idx" ? "text-sky-400" : "text-emerald-400"}`} aria-hidden="true" />
+            {isIdx ? (
+              <Building2 className="h-4 w-4 shrink-0 text-sky-400" aria-hidden="true" />
+            ) : (
+              <Radar className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+            )}
             <span className="font-mono text-sm font-bold text-slate-100">{displayName ?? symbol}</span>
             {livePrice !== null && (
               <span className="font-mono text-xs font-semibold tabular-nums text-sky-300">
-                {market === "idx" ? `Rp ${Math.round(livePrice).toLocaleString("id-ID")}` : fmtPrice(livePrice)}
+                {isIdx ? `Rp ${Math.round(livePrice).toLocaleString("id-ID")}` : fmtPrice(livePrice)}
               </span>
             )}
-            {checklist && (
+            {!isIdx && checklist && (
               <span className="hidden rounded border border-blue-500/40 bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-blue-200 sm:inline-block">
                 OB {checklist.obScore}/3
               </span>
             )}
           </div>
 
-          {market === "idx" && (
-            <Link
-              href={`/idx/broksum?mode=ticker&ticker=${encodeURIComponent(symbol.toUpperCase().replace(/\.JK$/i, ""))}`}
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-500/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-500/25"
-            >
-              Broksum
-            </Link>
+          {isIdx && (
+            <div className="flex items-center gap-1">
+              <Link
+                href={`/idx/broksum?mode=ticker&ticker=${encodeURIComponent(cleanIdxTicker)}`}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-sky-500/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-500/25"
+              >
+                Broksum
+              </Link>
+              <Link
+                href={`/idx/compare?tickers=${encodeURIComponent(
+                  cleanIdxTicker === "BBCA" ? "BBCA,BBRI,BMRI,DSSA" : `${cleanIdxTicker},BBCA,BBRI,BMRI`
+                )}`}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-sky-500/40 hover:text-sky-200"
+              >
+                <GitCompareArrows className="h-3 w-3 text-sky-400" aria-hidden="true" />
+                Compare
+              </Link>
+            </div>
           )}
 
           {/* Timeframe Switcher */}
@@ -839,7 +913,9 @@ export function VelaChartWorkspace({
                 onClick={() => setTf(item)}
                 className={`shrink-0 rounded px-2 py-1 font-mono text-[11px] font-medium transition ${
                   tf === item
-                    ? "bg-emerald-500/20 text-emerald-300"
+                    ? isIdx
+                      ? "bg-sky-500/20 text-sky-300"
+                      : "bg-emerald-500/20 text-emerald-300"
                     : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
                 }`}
               >
@@ -848,8 +924,8 @@ export function VelaChartWorkspace({
             ))}
           </div>
 
-          {/* Radar Group Quick Context (2H / H4 / D1) */}
-          {availableGroups.length > 0 && (
+          {/* Radar Group Quick Context (Crypto 2H / H4 / D1 only) */}
+          {!isIdx && availableGroups.length > 0 && (
             <div className="hidden items-center gap-0.5 border-l border-slate-800 pl-2 md:flex">
               {availableGroups.map((g) => (
                 <button
@@ -891,7 +967,9 @@ export function VelaChartWorkspace({
             {indicatorsMenuOpen && (
               <div className="absolute right-0 mt-1.5 w-80 rounded-xl border border-slate-700 bg-[#101726] p-3 shadow-2xl">
                 <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-2">
-                  <span className="text-xs font-semibold text-slate-100">Indikator &amp; Overlay (Independen)</span>
+                  <span className="text-xs font-semibold text-slate-100">
+                    {isIdx ? "Indikator Saham IDX" : "Indikator & Overlay (Independen)"}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setIndicatorsMenuOpen(false)}
@@ -926,85 +1004,90 @@ export function VelaChartWorkspace({
                     </button>
                   </div>
 
-                  {/* HTF OB (Non-Merged, First-Hit Lock) */}
-                  <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={settings.htfObEnabled}
-                        onChange={(e) => setSettings((s) => ({ ...s, htfObEnabled: e.target.checked }))}
-                        className="accent-emerald-500"
-                      />
-                      <span className="font-medium text-slate-200">
-                        HTF OB{" "}
-                        <span className="text-[10px] text-emerald-400">Hijau</span>
-                        {" / "}
-                        <span className="text-[10px] text-rose-400">Merah</span>
-                      </span>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setSettingsModal("htfOb")}
-                      className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                      title="Warna HTF OB (Bullish Hijau / Bearish Merah)"
-                    >
-                      <Settings2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                  {/* Crypto-only Order Block & CHoCH Overlays */}
+                  {!isIdx && (
+                    <>
+                      {/* HTF OB (Non-Merged, First-Hit Lock) */}
+                      <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={settings.htfObEnabled}
+                            onChange={(e) => setSettings((s) => ({ ...s, htfObEnabled: e.target.checked }))}
+                            className="accent-emerald-500"
+                          />
+                          <span className="font-medium text-slate-200">
+                            HTF OB{" "}
+                            <span className="text-[10px] text-emerald-400">Hijau</span>
+                            {" / "}
+                            <span className="text-[10px] text-rose-400">Merah</span>
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setSettingsModal("htfOb")}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                          title="Warna HTF OB (Bullish Hijau / Bearish Merah)"
+                        >
+                          <Settings2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
 
-                  {/* Context / Non-Hit OB Zones */}
-                  <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={settings.contextObEnabled}
-                        onChange={(e) => setSettings((s) => ({ ...s, contextObEnabled: e.target.checked }))}
-                        className="accent-slate-400"
-                      />
-                      <span className="font-medium text-slate-300">
-                        Context / Non-Hit OB ({contextBoxes.length})
-                      </span>
-                    </label>
-                  </div>
+                      {/* Context / Non-Hit OB Zones */}
+                      <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={settings.contextObEnabled}
+                            onChange={(e) => setSettings((s) => ({ ...s, contextObEnabled: e.target.checked }))}
+                            className="accent-slate-400"
+                          />
+                          <span className="font-medium text-slate-300">
+                            Context / Non-Hit OB ({contextBoxes.length})
+                          </span>
+                        </label>
+                      </div>
 
-                  {/* LTF Order Blocks (Blue Bullish / Orange Bearish) */}
-                  <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={settings.ltfObEnabled}
-                        onChange={(e) => setSettings((s) => ({ ...s, ltfObEnabled: e.target.checked }))}
-                        className="accent-blue-500"
-                      />
-                      <span className="font-medium text-slate-200">
-                        LTF OB ({checklist ? checklist.ltf.toUpperCase() : "M15/H1"}){" "}
-                        <span className="text-[10px] text-blue-400">Biru</span>
-                        {" / "}
-                        <span className="text-[10px] text-orange-400">Oranye</span>
-                      </span>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setSettingsModal("ltfOb")}
-                      className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-                      title="Warna LTF OB (Bullish Biru / Bearish Oranye)"
-                    >
-                      <Settings2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
+                      {/* LTF Order Blocks (Blue Bullish / Orange Bearish) */}
+                      <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={settings.ltfObEnabled}
+                            onChange={(e) => setSettings((s) => ({ ...s, ltfObEnabled: e.target.checked }))}
+                            className="accent-blue-500"
+                          />
+                          <span className="font-medium text-slate-200">
+                            LTF OB ({checklist ? checklist.ltf.toUpperCase() : "M15/H1"}){" "}
+                            <span className="text-[10px] text-blue-400">Biru</span>
+                            {" / "}
+                            <span className="text-[10px] text-orange-400">Oranye</span>
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setSettingsModal("ltfOb")}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                          title="Warna LTF OB (Bullish Biru / Bearish Oranye)"
+                        >
+                          <Settings2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
 
-                  {/* CHoCH Markers */}
-                  <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={settings.chochEnabled}
-                        onChange={(e) => setSettings((s) => ({ ...s, chochEnabled: e.target.checked }))}
-                        className="accent-cyan-400"
-                      />
-                      <span className="font-medium text-slate-200">CHoCH Markers (Close Body)</span>
-                    </label>
-                  </div>
+                      {/* CHoCH Markers */}
+                      <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={settings.chochEnabled}
+                            onChange={(e) => setSettings((s) => ({ ...s, chochEnabled: e.target.checked }))}
+                            className="accent-cyan-400"
+                          />
+                          <span className="font-medium text-slate-200">CHoCH Markers (Close Body)</span>
+                        </label>
+                      </div>
+                    </>
+                  )}
 
                   {/* Stoch RSI Bottom Pane */}
                   <div className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5">
@@ -1054,12 +1137,14 @@ export function VelaChartWorkspace({
             }}
             className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
               drawerOpen && drawerTab === "checklist"
-                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                ? isIdx
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
                 : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
             }`}
           >
             <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Checklist</span>
+            <span className="hidden sm:inline">{isIdx ? "Analisa IDX" : "Checklist"}</span>
           </button>
 
           <button
@@ -1215,7 +1300,7 @@ export function VelaChartWorkspace({
                 )}
               </span>
             )}
-            {settings.htfObEnabled && (
+            {!isIdx && settings.htfObEnabled && (
               <span className="inline-flex items-center gap-2 rounded bg-[#0b0f17]/80 px-2 py-0.5 font-mono text-slate-300 backdrop-blur-xs">
                 <span className="inline-flex items-center gap-1">
                   <span
@@ -1239,7 +1324,7 @@ export function VelaChartWorkspace({
                 </span>
               </span>
             )}
-            {settings.ltfObEnabled && (
+            {!isIdx && settings.ltfObEnabled && (
               <span className="inline-flex items-center gap-2 rounded bg-[#0b0f17]/80 px-2 py-0.5 font-mono text-slate-300 backdrop-blur-xs">
                 <span className="inline-flex items-center gap-1">
                   <span
@@ -1264,14 +1349,14 @@ export function VelaChartWorkspace({
               </span>
             )}
             <span className="rounded bg-[#0b0f17]/80 px-2 py-0.5 font-mono text-slate-400 backdrop-blur-xs">
-              {statusMsg} • Non-Call
+              {statusMsg}{isIdx ? "" : " • Non-Call"}
             </span>
           </div>
 
           <div ref={containerRef} className="h-full w-full min-w-0" />
         </div>
 
-        {/* Collapsible Right Drawer: Checklist & Vela Object Tree */}
+        {/* Collapsible Right Drawer: Checklist / Analisa IDX & Object Tree */}
         {drawerOpen && (
           <aside className="flex w-72 shrink-0 flex-col border-l border-slate-800/90 bg-[#0e1420] text-xs sm:w-80">
             <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
@@ -1285,7 +1370,7 @@ export function VelaChartWorkspace({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  Checklist
+                  {isIdx ? "Analisa IDX" : "Checklist"}
                 </button>
                 <button
                   type="button"
@@ -1311,7 +1396,111 @@ export function VelaChartWorkspace({
 
             <div className="flex-1 space-y-3 overflow-y-auto p-3">
               {drawerTab === "checklist" ? (
-                !checklist ? (
+                isIdx ? (
+                  <div className="space-y-3 text-[11px]">
+                    {idxAnalysis.loading ? (
+                      <div className="rounded-lg bg-slate-900/70 p-3 text-slate-400">
+                        Memuat analisa fundamental, teknikal &amp; broksum {cleanIdxTicker}...
+                      </div>
+                    ) : idxAnalysis.error ? (
+                      <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-amber-200">
+                        <div className="font-semibold">Snapshot IDX belum termuat</div>
+                        <div className="mt-1 text-[10px] opacity-90">{idxAnalysis.error}</div>
+                      </div>
+                    ) : idxAnalysis.data ? (() => {
+                      const d = idxAnalysis.data;
+                      const tech = (d.technical as Record<string, unknown> | null) ?? null;
+                      const fund = (d.fundamentals as Record<string, unknown> | null) ?? null;
+                      const acc = (d.accumulation_score as Record<string, unknown> | null) ?? null;
+                      const brok = (d.broksum as Record<string, unknown> | null) ?? null;
+                      return (
+                        <>
+                          <div className="grid grid-cols-2 gap-2 font-mono tabular-nums">
+                            <div className="rounded-lg bg-slate-900/70 p-2">
+                              <div className="text-[10px] text-slate-500">Tren Teknikal</div>
+                              <div className="font-bold text-slate-100">{String(tech?.trend ?? "—")}</div>
+                              <div className="text-[10px] text-slate-400">
+                                RSI {typeof tech?.rsi_14 === "number" ? tech.rsi_14.toFixed(1) : "—"}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-slate-900/70 p-2">
+                              <div className="text-[10px] text-slate-500">Risiko Drawdown</div>
+                              <div className="font-bold text-amber-300">{String(tech?.drawdown_risk ?? "—")}</div>
+                              <div className="text-[10px] text-slate-400">
+                                {typeof tech?.drawdown_52w_pct === "number"
+                                  ? `${tech.drawdown_52w_pct.toFixed(1)}% dr 52W High`
+                                  : "—"}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-slate-900/70 p-2">
+                              <div className="text-[10px] text-slate-500">Valuasi (PER / PBV)</div>
+                              <div className="font-semibold text-slate-100">
+                                {typeof fund?.pe_trailing === "number" ? `${fund.pe_trailing.toFixed(1)}x` : "—"} /{" "}
+                                {typeof fund?.price_to_book === "number" ? `${fund.price_to_book.toFixed(2)}x` : "—"}
+                              </div>
+                              <div className="text-[10px] text-sky-300">
+                                Div {typeof fund?.dividend_yield_pct === "number" ? `${fund.dividend_yield_pct.toFixed(2)}%` : "—"}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-slate-900/70 p-2">
+                              <div className="text-[10px] text-slate-500">Aliran Broker (1W)</div>
+                              <div className="font-semibold text-emerald-300">
+                                {String(acc?.signal ?? "netral").replace(/_/g, " ")}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                Skor {typeof acc?.score === "number" ? `${acc.score}/100` : "—"}
+                              </div>
+                            </div>
+                          </div>
+
+                          {typeof tech?.summary_id === "string" && (
+                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2.5 leading-relaxed text-slate-300">
+                              <div className="mb-1 text-[10px] font-semibold uppercase text-sky-300">
+                                Ringkasan Analisa Saham
+                              </div>
+                              {tech.summary_id}
+                            </div>
+                          )}
+
+                          {typeof brok?.foreign_net_value === "number" && (
+                            <div className="rounded-lg bg-slate-900/60 px-2.5 py-2 font-mono text-[11px]">
+                              <span className="text-slate-400">Asing Net (1W): </span>
+                              <span className={brok.foreign_net_value >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                                {brok.foreign_net_value >= 0 ? "+" : "-"}Rp{" "}
+                                {(Math.abs(brok.foreign_net_value) / 1e9).toFixed(2)} M
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            <Link
+                              href={`/idx/broksum?mode=ticker&ticker=${encodeURIComponent(cleanIdxTicker)}`}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/15 px-2.5 py-1.5 font-semibold text-sky-200 hover:bg-sky-500/25"
+                            >
+                              Buka Broksum
+                            </Link>
+                            <Link
+                              href={`/idx/compare?tickers=${encodeURIComponent(
+                                cleanIdxTicker === "BBCA" ? "BBCA,BBRI,BMRI,DSSA" : `${cleanIdxTicker},BBCA,BBRI,BMRI`
+                              )}`}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-medium text-slate-200 hover:border-sky-500/40"
+                            >
+                              Compare Saham
+                            </Link>
+                          </div>
+
+                          <p className="text-[10px] leading-relaxed text-slate-500">
+                            Alat bantu analisa pribadi, bukan rekomendasi investasi. Keputusan &amp; risiko sepenuhnya milik pengguna.
+                          </p>
+                        </>
+                      );
+                    })() : (
+                      <p className="text-slate-400">
+                        Klik panel ini untuk memuat ringkasan analisa saham {cleanIdxTicker}.
+                      </p>
+                    )}
+                  </div>
+                ) : !checklist ? (
                   <p className="text-[11px] text-slate-400">
                     Belum ada snapshot OB Radar tersimpan untuk {symbol}.
                   </p>

@@ -16,7 +16,16 @@ export type IdxGatewayEndpoint =
   | "bandar"
   | "fundamentals"
   | "broksum"
-  | "ownership";
+  | "ownership"
+  | "compare";
+
+export type IdxErrorKind =
+  | "sidecar_down"
+  | "auth_error"
+  | "rate_limited"
+  | "stale_cache"
+  | "validation_error"
+  | "upstream_error";
 
 export interface IdxNormalizedRecord {
   ticker: string;
@@ -82,6 +91,7 @@ const ENDPOINT_TTLS_MS: Record<IdxGatewayEndpoint, { active: number; off: number
   screener: { active: 900_000, off: 3_600_000 },
   fundamentals: { active: 21_600_000, off: 43_200_000 },
   ownership: { active: 43_200_000, off: 86_400_000 },
+  compare: { active: 180_000, off: 1_800_000 },
 };
 
 export const IDX_DISCLAIMER =
@@ -101,6 +111,34 @@ export function validateIdxTicker(raw: string | null): string {
     );
   }
   return s;
+}
+
+export function validateTickerList(raw: string | null, min = 2, max = 10): string[] {
+  if (!raw || !raw.trim()) {
+    throw new IdxGatewayValidationError(
+      `Parameter tickers wajib diisi minimal ${min} emiten IDX dipisahkan koma (contoh: BBCA,BBRI,BMRI).`
+    );
+  }
+  const parts = raw
+    .split(/[\s,;]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const unique: string[] = [];
+  for (const part of parts) {
+    const clean = validateIdxTicker(part);
+    if (!unique.includes(clean)) unique.push(clean);
+  }
+  if (unique.length < min) {
+    throw new IdxGatewayValidationError(
+      `Minimal ${min} emiten unik diperlukan untuk perbandingan (diterima: ${unique.length}).`
+    );
+  }
+  if (unique.length > max) {
+    throw new IdxGatewayValidationError(
+      `Maksimal ${max} emiten per perbandingan (diterima: ${unique.length}).`
+    );
+  }
+  return unique;
 }
 
 export function validateBrokerCode(raw: string | null): string {
@@ -357,9 +395,34 @@ export function checkGatewayAuth(headers: Headers): { ok: boolean; reason?: stri
   return { ok: false, reason: "Unauthorized: sertakan sesi Supabase atau header X-IDX-Gateway-Key." };
 }
 
+export function classifyIdxErrorKind(
+  httpStatus: number | undefined,
+  message: string
+): IdxErrorKind {
+  const lower = (message || "").toLowerCase();
+  if (httpStatus === 401 || httpStatus === 403 || lower.includes("401") || lower.includes("403") || lower.includes("unauthorized") || lower.includes("forbidden") || lower.includes("cloudflare")) {
+    return "auth_error";
+  }
+  if (httpStatus === 429 || lower.includes("429") || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "rate_limited";
+  }
+  if (
+    lower.includes("fetch failed") ||
+    lower.includes("econnrefused") ||
+    lower.includes("enotfound") ||
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("sidecar")
+  ) {
+    return "sidecar_down";
+  }
+  return "upstream_error";
+}
+
 async function fetchSupabaseSnapshotFallback(
   endpoint: IdxGatewayEndpoint,
   ticker: string | null,
+  brokerCode: string | null,
   userAuthHeader: string | null,
   fetchFn: typeof fetch
 ): Promise<Record<string, unknown> | null> {
@@ -368,13 +431,15 @@ async function fetchSupabaseSnapshotFallback(
   if (!supaUrl || !anonKey) return null;
 
   const params = new URLSearchParams({
-    select: "payload_json,as_of,source_provider,updated_at",
+    select: "cache_key,payload_json,as_of,source_provider,updated_at",
     endpoint: `eq.${endpoint}`,
     order: "updated_at.desc",
-    limit: "1",
+    limit: brokerCode ? "10" : "1",
   });
   if (ticker) {
     params.set("ticker", `eq.${ticker}`);
+  } else if (brokerCode) {
+    params.set("ticker", "is.null");
   }
   const headers: Record<string, string> = {
     apikey: anonKey,
@@ -385,20 +450,41 @@ async function fetchSupabaseSnapshotFallback(
   }
 
   try {
-    const resp = await fetchFn(`${supaUrl.replace(/\/$/, "")}/rest/v1/idx_sidecar_snapshots?${params.toString()}`, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(4000),
-    });
+    const resp = await fetchFn(
+      `${supaUrl.replace(/\/$/, "")}/rest/v1/idx_sidecar_snapshots?${params.toString()}`,
+      {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(4000),
+      }
+    );
     if (!resp.ok) return null;
     const rows = (await resp.json()) as Array<{
+      cache_key?: string;
       payload_json?: Record<string, unknown>;
       updated_at?: string;
     }>;
-    if (!Array.isArray(rows) || rows.length === 0 || !rows[0]?.payload_json) return null;
-    const payload = structuredClone(rows[0].payload_json);
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    let match = rows[0];
+    if (brokerCode) {
+      const target = brokerCode.toUpperCase();
+      const brokerRow = rows.find((r) => {
+        const p = r.payload_json;
+        const b = p && typeof p.broker === "object" && p.broker !== null
+          ? (p.broker as Record<string, unknown>)
+          : null;
+        return String(b?.code ?? "").toUpperCase() === target;
+      });
+      if (!brokerRow) return null;
+      match = brokerRow;
+    }
+
+    if (!match?.payload_json) return null;
+    const payload = structuredClone(match.payload_json);
     payload.cached = true;
     payload.stale = true;
+    payload.error_kind = "stale_cache";
     payload.fallback_reason = "supabase_snapshot_fallback";
     return payload;
   } catch {
@@ -418,6 +504,8 @@ export interface ProxyGatewayOptions {
   sidecarUrl?: string;
   internalToken?: string;
   timeoutMs?: number;
+  /** Tier-2 direct server-side free provider (IPOT/Yahoo) used when sidecar is unset/unreachable. */
+  directFallback?: () => Promise<Record<string, unknown> | null>;
 }
 
 export interface ProxyGatewayResult {
@@ -427,9 +515,12 @@ export interface ProxyGatewayResult {
 }
 
 /**
- * Full gateway execution pipeline:
- *   Auth -> Rate Limit -> Cache Lookup -> Request Coalescing -> Internal Sidecar Call
- *   -> Fallback (stale memory / Supabase snapshot) -> Canonical Normalization.
+ * Full 3-tier resilient gateway execution pipeline:
+ *   Auth -> Rate Limit -> Fresh Cache Lookup -> Request Coalescing
+ *   -> Tier 1: Internal Sidecar (when configured)
+ *   -> Tier 2: Direct Server-Side Free Providers (IPOT / Yahoo Finance, no browser calls)
+ *   -> Tier 3: Stale Memory Cache / Supabase `idx_sidecar_snapshots`
+ *   -> Categorized error (`sidecar_down` / `auth_error` / `rate_limited` / `upstream_error`).
  */
 export async function executeIdxGatewayRequest(
   opts: ProxyGatewayOptions
@@ -442,7 +533,11 @@ export async function executeIdxGatewayRequest(
     if (!auth.ok) {
       return {
         status: 401,
-        body: { error: "unauthorized", message: auth.reason ?? "Unauthorized" },
+        body: {
+          error: "unauthorized",
+          error_kind: "auth_error",
+          message: auth.reason ?? "Unauthorized",
+        },
         headers: { "Cache-Control": "no-store" },
       };
     }
@@ -454,6 +549,7 @@ export async function executeIdxGatewayRequest(
       status: 429,
       body: {
         error: "rate_limited",
+        error_kind: "rate_limited",
         message: "Terlalu banyak permintaan ke API IDX. Coba lagi sebentar.",
         retry_after_secs: rl.retryAfterSec,
       },
@@ -492,52 +588,91 @@ export async function executeIdxGatewayRequest(
     };
   }
 
-  const baseUrl = (opts.sidecarUrl ?? process.env.IDX_SIDECAR_URL ?? "http://idx-sidecar:8787").replace(
-    /\/$/,
-    ""
-  );
+  const configuredSidecar = (opts.sidecarUrl ?? process.env.IDX_SIDECAR_URL ?? "").trim().replace(/\/$/, "");
   const internalToken = opts.internalToken ?? process.env.IDX_SIDECAR_INTERNAL_TOKEN?.trim() ?? "";
   const timeoutMs = opts.timeoutMs ?? 20_000;
+  let usedDirectServer = false;
 
   try {
     const payload = await runtime.coalesce(cacheKey, async () => {
-      const targetUrl = `${baseUrl}/internal/idx/${opts.endpoint}${qs.toString() ? `?${qs.toString()}` : ""}`;
-      const reqHeaders: Record<string, string> = { Accept: "application/json" };
-      if (internalToken) {
-        reqHeaders["X-Internal-Token"] = internalToken;
-      }
+      let sidecarErr: (Error & { httpStatus?: number; body?: Record<string, unknown> }) | null = null;
 
-      let lastErr: Error | null = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const resp = await fetchFn(targetUrl, {
-            method: "GET",
-            headers: reqHeaders,
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-          if (resp.ok) {
-            const ttlMs = getGatewayTtlMs(opts.endpoint);
-            runtime.setCached(cacheKey, data, ttlMs);
-            return data;
+      // Tier 1: Call internal `idx-sidecar` when configured
+      if (configuredSidecar) {
+        const targetUrl = `${configuredSidecar}/internal/idx/${opts.endpoint}${
+          qs.toString() ? `?${qs.toString()}` : ""
+        }`;
+        const reqHeaders: Record<string, string> = { Accept: "application/json" };
+        if (internalToken) {
+          reqHeaders["X-Internal-Token"] = internalToken;
+        }
+
+        // Fast fail on connection errors when directFallback exists (avoid waiting 20s on Vercel)
+        const sidecarTimeoutMs = opts.directFallback ? Math.min(timeoutMs, 3500) : timeoutMs;
+        const maxAttempts = opts.directFallback ? 1 : 2;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          try {
+            const resp = await fetchFn(targetUrl, {
+              method: "GET",
+              headers: reqHeaders,
+              signal: AbortSignal.timeout(sidecarTimeoutMs),
+            });
+            const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+            if (resp.ok) {
+              const ttlMs = getGatewayTtlMs(opts.endpoint);
+              runtime.setCached(cacheKey, data, ttlMs);
+              return data;
+            }
+            const err = new Error(String(data.message ?? `Sidecar HTTP ${resp.status}`)) as Error & {
+              httpStatus?: number;
+              body?: Record<string, unknown>;
+            };
+            err.httpStatus = resp.status;
+            err.body = data;
+            if (resp.status === 400 || resp.status === 404) {
+              throw err;
+            }
+            sidecarErr = err;
+          } catch (err) {
+            const typed = err as Error & { httpStatus?: number; body?: Record<string, unknown> };
+            if (typed.httpStatus === 400 || typed.httpStatus === 404) {
+              throw err;
+            }
+            sidecarErr =
+              err instanceof Error
+                ? typed
+                : (new Error(String(err)) as Error & { httpStatus?: number; body?: Record<string, unknown> });
           }
-          if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
-            // Validation / not_found errors shouldn't be retried
-            const err = new Error(String(data.message ?? `Sidecar HTTP ${resp.status}`));
-            (err as Error & { httpStatus?: number; body?: Record<string, unknown> }).httpStatus = resp.status;
-            (err as Error & { httpStatus?: number; body?: Record<string, unknown> }).body = data;
-            throw err;
-          }
-          lastErr = new Error(String(data.message ?? `Sidecar HTTP ${resp.status}`));
-        } catch (err) {
-          const typed = err as Error & { httpStatus?: number };
-          if (typed.httpStatus && typed.httpStatus >= 400 && typed.httpStatus < 500 && typed.httpStatus !== 429) {
-            throw err;
-          }
-          lastErr = err instanceof Error ? err : new Error(String(err));
         }
       }
-      throw lastErr ?? new Error("IDX sidecar tidak merespons.");
+
+      // Tier 2: Direct server-side free IDX provider (IPOT / Yahoo Finance) — eliminates `fetch failed` on Vercel!
+      if (opts.directFallback) {
+        try {
+          const directPayload = await opts.directFallback();
+          if (directPayload) {
+            usedDirectServer = true;
+            const ttlMs = getGatewayTtlMs(opts.endpoint);
+            runtime.setCached(cacheKey, directPayload, ttlMs);
+            return directPayload;
+          }
+        } catch (directErr) {
+          const typedDirect = directErr as Error & { httpStatus?: number };
+          if (typedDirect.httpStatus === 404) {
+            throw typedDirect;
+          }
+          // Preserve sidecar error if present, otherwise surface direct error
+          if (!sidecarErr) {
+            sidecarErr =
+              directErr instanceof Error
+                ? (directErr as Error & { httpStatus?: number; body?: Record<string, unknown> })
+                : (new Error(String(directErr)) as Error & { httpStatus?: number; body?: Record<string, unknown> });
+          }
+        }
+      }
+
+      throw sidecarErr ?? new Error("Layanan sidecar IDX belum dikonfigurasi dan provider langsung tidak merespons.");
     });
 
     return {
@@ -545,7 +680,7 @@ export async function executeIdxGatewayRequest(
       body: ensureCanonicalContract(payload, opts.ticker ?? undefined),
       headers: {
         "Cache-Control": "private, max-age=30",
-        "X-IDX-Cache": "MISS",
+        "X-IDX-Cache": usedDirectServer ? "DIRECT-SERVER" : "MISS",
         "X-RateLimit-Remaining": String(rl.remaining),
       },
     };
@@ -554,12 +689,18 @@ export async function executeIdxGatewayRequest(
     if (typed.httpStatus === 400 || typed.httpStatus === 404) {
       return {
         status: typed.httpStatus,
-        body: typed.body ?? { error: "upstream_client_error", message: typed.message },
+        body: typed.body ?? {
+          error: typed.httpStatus === 404 ? "not_found" : "validation_error",
+          error_kind: "validation_error",
+          message: typed.message,
+        },
         headers: { "Cache-Control": "no-store" },
       };
     }
 
-    // Fallback #1: Stale in-memory snapshot
+    const errorKind = classifyIdxErrorKind(typed.httpStatus, typed.message);
+
+    // Tier 3a: Stale in-memory snapshot
     const staleSlot = runtime.getCached(cacheKey);
     if (staleSlot) {
       const stalePayload = ensureCanonicalContract(
@@ -567,12 +708,13 @@ export async function executeIdxGatewayRequest(
           ...structuredClone(staleSlot.slot.payload),
           cached: true,
           stale: true,
-          fallback_reason: `sidecar_unavailable: ${typed.message}`,
+          error_kind: "stale_cache",
+          fallback_reason: `${errorKind}: ${typed.message}`,
           warnings: [
             ...(Array.isArray(staleSlot.slot.payload.warnings)
               ? (staleSlot.slot.payload.warnings as string[])
               : []),
-            `Menampilkan snapshot cache terakhir karena sidecar IDX sedang gagal: ${typed.message}`,
+            `Menampilkan snapshot cache terakhir karena upstream IDX sedang gagal (${errorKind}): ${typed.message}`,
           ],
         },
         opts.ticker ?? undefined
@@ -588,10 +730,15 @@ export async function executeIdxGatewayRequest(
       };
     }
 
-    // Fallback #2: Periodic snapshot stored in Supabase `public.idx_sidecar_snapshots`
+    // Tier 3b: Periodic snapshot stored in Supabase `public.idx_sidecar_snapshots`
+    const brokerCode =
+      opts.endpoint === "broksum" && opts.queryParams.mode === "broker"
+        ? opts.queryParams.broker ?? null
+        : null;
     const supaSnap = await fetchSupabaseSnapshotFallback(
       opts.endpoint,
       opts.ticker ?? null,
+      brokerCode,
       opts.requestHeaders?.get("authorization") ?? null,
       fetchFn
     );
@@ -607,11 +754,27 @@ export async function executeIdxGatewayRequest(
       };
     }
 
+    const httpStatus =
+      errorKind === "rate_limited"
+        ? 429
+        : errorKind === "auth_error"
+        ? typed.httpStatus === 401
+          ? 401
+          : 403
+        : 502;
+
     return {
-      status: 502,
+      status: httpStatus,
       body: {
-        error: "idx_sidecar_unavailable",
-        message: `Layanan sidecar IDX belum tersedia dan belum ada snapshot fallback: ${typed.message}`,
+        error: errorKind === "sidecar_down" ? "idx_sidecar_unavailable" : errorKind,
+        error_kind: errorKind,
+        last_updated: null,
+        message:
+          errorKind === "auth_error"
+            ? `Akses provider IDX ditolak (401/403): ${typed.message}`
+            : errorKind === "rate_limited"
+            ? `Provider IDX sedang membatasi permintaan (429): ${typed.message}`
+            : `Layanan sidecar & provider langsung IDX belum merespons (${typed.message}).`,
       },
       headers: { "Cache-Control": "no-store" },
     };

@@ -186,3 +186,208 @@ test("IDX gateway validates 2-letter broker codes and IDX candles normalize BBCA
   assert.equal(res.timeframe, "1d");
   assert.equal(res.candles.length, 2);
 });
+
+const SAMPLE_IPOT_BBCA_HTML = `
+<div>
+  <input id="startDateBrokerSummary" value="10/12/2026" />
+  <input id="endDateBrokerSummary" value="10/16/2026" />
+  <table>
+    <tbody>
+      <tr>
+        <td><span class="text-foreign">AK</span></td><td>420,000</td><td>370.0 B</td><td>8,805</td>
+        <td>1</td>
+        <td><span class="text-bumn">CC</span></td><td>260,000</td><td>229.0 B</td><td>8,808</td>
+      </tr>
+      <tr>
+        <td><span class="text-local">YP</span></td><td>195,000</td><td>171.8 B</td><td>8,812</td>
+        <td>2</td>
+        <td><span class="text-local">PD</span></td><td>180,000</td><td>158.5 B</td><td>8,806</td>
+      </tr>
+    </tbody>
+  </table>
+  <div>T. Val : 1.85 T<span>|</span>F. NVal : 245.0 B<span>|</span>T.Lot : 2.1 M<span>|</span>Avg : 8,810</div>
+</div>
+`;
+
+test("IDX gateway Tier-2 direct provider resolves BBCA & YP when sidecar fails with fetch failed", async () => {
+  const {
+    executeDirectIdxFallback,
+    parseIpotBrokerSummaryHtml,
+  } = await import("./idx-direct-providers.ts");
+
+  const parsed = parseIpotBrokerSummaryHtml(SAMPLE_IPOT_BBCA_HTML);
+  assert.equal(parsed.from, "2026-10-12");
+  assert.equal(parsed.to, "2026-10-16");
+  assert.equal(parsed.buyers.length, 2);
+  assert.equal(parsed.buyers[0].code, "AK");
+  assert.equal(parsed.buyers[0].kind, "foreign");
+  assert.equal(parsed.buyers[1].code, "YP");
+  assert.equal(parsed.buyers[1].name, "MIRAE ASSET SEKURITAS INDONESIA");
+  assert.equal(parsed.total_value, 1_850_000_000_000);
+  assert.equal(parsed.foreign_net_value, 245_000_000_000);
+
+  const mockDirectFetch = (async (url: string) => {
+    const u = String(url);
+    if (u.includes("idx-sidecar")) {
+      throw new TypeError("fetch failed");
+    }
+    if (u.includes("data-brokersummary.php")) {
+      return new Response(SAMPLE_IPOT_BBCA_HTML, { status: 200 });
+    }
+    if (u.includes("finance/chart")) {
+      return new Response(
+        JSON.stringify({
+          chart: {
+            result: [
+              {
+                meta: {
+                  longName: "PT Bank Central Asia Tbk",
+                  currency: "IDR",
+                  regularMarketPrice: 8850,
+                  chartPreviousClose: 8750,
+                },
+                timestamp: [1730682000, 1730768400],
+                indicators: {
+                  quote: [
+                    {
+                      open: [8700, 8800],
+                      high: [8800, 8900],
+                      low: [8650, 8750],
+                      close: [8750, 8850],
+                      volume: [12000000, 15000000],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const runtime = new IdxGatewayRuntime({ maxPerMinute: 30, windowMs: 60_000 });
+
+  // 1) BBCA Per Saham: sidecar throws `fetch failed`, Tier-2 IPOT+Yahoo succeeds!
+  const bbcaRes = await executeIdxGatewayRequest({
+    endpoint: "broksum",
+    ticker: "BBCA",
+    queryParams: { mode: "ticker", ticker: "BBCA", period: "1w", bandar: "1" },
+    clientKey: "vercel-user",
+    runtime,
+    fetchFn: mockDirectFetch,
+    sidecarUrl: "http://idx-sidecar:8787",
+    directFallback: () =>
+      executeDirectIdxFallback({
+        endpoint: "broksum",
+        ticker: "BBCA",
+        queryParams: { mode: "ticker", ticker: "BBCA", period: "1w", bandar: "1" },
+        fetchFn: mockDirectFetch,
+      }),
+  });
+  assert.equal(bbcaRes.status, 200);
+  assert.equal(bbcaRes.headers["X-IDX-Cache"], "DIRECT-SERVER");
+  assert.equal(bbcaRes.body.ticker, "BBCA");
+  assert.ok(typeof bbcaRes.body.as_of === "string" && bbcaRes.body.as_of.length > 10);
+  assert.ok(String(bbcaRes.body.source_provider).includes("ipot"));
+  const broksumObj = bbcaRes.body.broksum as Record<string, unknown>;
+  assert.equal(broksumObj.total_value, 1_850_000_000_000);
+  assert.ok(Array.isArray(broksumObj.brokers_net) && broksumObj.brokers_net.length >= 2);
+
+  // 2) YP Per Broker: sidecar throws `fetch failed`, Tier-2 IPOT broker scan succeeds!
+  const ypRes = await executeIdxGatewayRequest({
+    endpoint: "broksum",
+    queryParams: { mode: "broker", broker: "YP", period: "1w", limit: "25" },
+    clientKey: "vercel-user",
+    runtime,
+    fetchFn: mockDirectFetch,
+    sidecarUrl: "http://idx-sidecar:8787",
+    directFallback: () =>
+      executeDirectIdxFallback({
+        endpoint: "broksum",
+        queryParams: { mode: "broker", broker: "YP", period: "1w", limit: "25" },
+        fetchFn: mockDirectFetch,
+      }),
+  });
+  assert.equal(ypRes.status, 200);
+  assert.equal(ypRes.headers["X-IDX-Cache"], "DIRECT-SERVER");
+  assert.equal(ypRes.body.mode, "broker");
+  const brokerMeta = ypRes.body.broker as Record<string, unknown>;
+  assert.equal(brokerMeta.code, "YP");
+  assert.equal(brokerMeta.name, "MIRAE ASSET SEKURITAS INDONESIA");
+  assert.ok(Array.isArray(ypRes.body.stocks) && (ypRes.body.stocks as unknown[]).length > 0);
+});
+
+test("IDX gateway classifies error_kind & validates compare ticker list", async () => {
+  const { classifyIdxErrorKind, validateTickerList } = await import("./idx-gateway.ts");
+
+  assert.equal(classifyIdxErrorKind(401, "Unauthorized"), "auth_error");
+  assert.equal(classifyIdxErrorKind(403, "Cloudflare blocked"), "auth_error");
+  assert.equal(classifyIdxErrorKind(429, "Too Many Requests"), "rate_limited");
+  assert.equal(classifyIdxErrorKind(undefined, "fetch failed"), "sidecar_down");
+
+  assert.deepEqual(validateTickerList("bbca, bbri.jk, BMRI, BBCA"), ["BBCA", "BBRI", "BMRI"]);
+  assert.throws(() => validateTickerList("BBCA"), IdxGatewayValidationError);
+  assert.throws(() => validateTickerList("BTCUSDT,BBCA"), IdxGatewayValidationError);
+});
+
+test("IDX navigation & filter persistence restores exact IDX route and never lands on Crypto", async () => {
+  const {
+    buildIdxChartHref,
+    getIdxReturnLabel,
+    parseIdxHomeFromSearch,
+    parseIdxPlanFromSearch,
+    readIdxReturnHref,
+    saveIdxReturnHref,
+    serializeIdxHomeHref,
+    serializeIdxPlanHref,
+  } = await import("./idx-nav-state.ts");
+
+  const mem = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+    removeItem: (k: string) => {
+      mem.delete(k);
+    },
+  };
+
+  // Homepage IDX with active filters -> Chart -> Back restores exact IDX URL & filters
+  const idxHref = serializeIdxHomeHref({
+    tab: "universe",
+    syariah: true,
+    q: "BBCA",
+  });
+  assert.equal(idxHref, "/?market=idx&tab=universe&syariah=1&q=BBCA");
+  saveIdxReturnHref(idxHref, storage);
+
+  const chartUrl = buildIdxChartHref("BBCA.JK", idxHref);
+  assert.ok(chartUrl.startsWith("/chart/BBCA?market=idx&returnTo="));
+
+  const restored = readIdxReturnHref(null, storage);
+  assert.equal(restored, idxHref);
+  assert.equal(getIdxReturnLabel(restored), "Saham IDX");
+
+  const parsed = parseIdxHomeFromSearch(restored.slice(1));
+  assert.equal(parsed.market, "idx");
+  assert.equal(parsed.filters.tab, "universe");
+  assert.equal(parsed.filters.syariah, true);
+  assert.equal(parsed.filters.q, "BBCA");
+
+  // IDX Plan filters round-trip
+  const planHref = serializeIdxPlanHref({ setup: "swing", syariah: true, liquid: true, q: "DSSA" });
+  const parsedPlan = parseIdxPlanFromSearch(planHref.split("?")[1] ?? "");
+  assert.deepEqual(parsedPlan, { setup: "swing", syariah: true, liquid: true, q: "DSSA" });
+  assert.equal(getIdxReturnLabel("/idx/broksum?mode=ticker&ticker=BBCA"), "Broksum IDX");
+  assert.equal(getIdxReturnLabel("/idx/compare?tickers=BBCA,BBRI"), "Compare IDX");
+
+  // Guard: Crypto or external URLs are NEVER accepted as IDX returnHref
+  saveIdxReturnHref("/", storage);
+  saveIdxReturnHref("https://evil.example", storage);
+  assert.equal(readIdxReturnHref(null, storage), idxHref);
+});
+

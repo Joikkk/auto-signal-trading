@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { executeDirectIdxFallback } from "@/lib/idx-direct-providers";
 import {
   ALLOWED_BOARDS,
   ALLOWED_INVESTORS,
@@ -32,23 +33,29 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       const limit = validateLimit(sp.get("limit"), 25, 1, 100);
       const scan = validateLimit(sp.get("scan"), 100, 10, 200);
 
+      const queryParams = {
+        mode: "broker",
+        broker,
+        period,
+        from,
+        to,
+        limit: String(limit),
+        scan: String(scan),
+        source,
+        refresh: refresh ? "1" : undefined,
+      };
       const result = await executeIdxGatewayRequest({
         endpoint: "broksum",
-        queryParams: {
-          mode: "broker",
-          broker,
-          period,
-          from,
-          to,
-          limit: String(limit),
-          scan: String(scan),
-          source,
-          refresh: refresh ? "1" : undefined,
-        },
+        queryParams,
         forceRefresh: refresh,
         clientKey: getClientKey(req.headers),
         requestHeaders: req.headers,
         timeoutMs: 45_000,
+        directFallback: () =>
+          executeDirectIdxFallback({
+            endpoint: "broksum",
+            queryParams,
+          }),
       });
 
       return NextResponse.json(result.body, {
@@ -71,26 +78,33 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const board = validateChoice(sp.get("board"), ALLOWED_BOARDS, "board", "all");
     const bandar = sp.get("bandar") === "0" || sp.get("bandar") === "false" ? "0" : "1";
 
+    const queryParams = {
+      mode: "ticker",
+      ticker,
+      period,
+      date,
+      from,
+      to,
+      investor,
+      board,
+      source,
+      bandar,
+      refresh: refresh ? "1" : undefined,
+    };
     const result = await executeIdxGatewayRequest({
       endpoint: "broksum",
       ticker,
-      queryParams: {
-        mode: "ticker",
-        ticker,
-        period,
-        date,
-        from,
-        to,
-        investor,
-        board,
-        source,
-        bandar,
-        refresh: refresh ? "1" : undefined,
-      },
+      queryParams,
       forceRefresh: refresh,
       clientKey: getClientKey(req.headers),
       requestHeaders: req.headers,
       timeoutMs: 25_000,
+      directFallback: () =>
+        executeDirectIdxFallback({
+          endpoint: "broksum",
+          ticker,
+          queryParams,
+        }),
     });
 
     return NextResponse.json(result.body, {

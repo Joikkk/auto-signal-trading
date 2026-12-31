@@ -182,6 +182,14 @@ def create_sidecar_server(
                         include_institutions=_parse_bool(_first(qs, "institutions"), default=True),
                         force_refresh=force,
                     )
+                elif path == "/internal/idx/compare":
+                    data = svc.get_compare(
+                        tickers=_first(qs, "tickers") or _first(qs, "symbols") or "",
+                        include_broksum=_parse_bool(_first(qs, "broksum"), default=True),
+                        include_actions=_parse_bool(_first(qs, "actions"), default=True),
+                        include_news=_parse_bool(_first(qs, "news"), default=True),
+                        force_refresh=force,
+                    )
                 else:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,

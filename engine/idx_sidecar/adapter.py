@@ -53,6 +53,7 @@ from engine.idx_sidecar.validation import (
     validate_filter_dsl,
     validate_history_tf,
     validate_idx_ticker,
+    validate_idx_tickers,
     validate_iso_date,
     validate_limit,
     validate_top,
@@ -955,6 +956,109 @@ class IdxSidecarAdapter:
         return self._fetch_with_cache_and_fallback(
             endpoint="ownership",
             ticker=v_ticker,
+            params=params,
+            fetcher=_fetch,
+            force_refresh=force_refresh,
+        )
+
+    def get_compare(
+        self,
+        *,
+        tickers: str | list[str],
+        include_broksum: bool = True,
+        include_actions: bool = True,
+        include_news: bool = True,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        v_tickers = validate_idx_tickers(tickers, max_count=10)
+        if len(v_tickers) < 2:
+            from engine.idx_sidecar.validation import IdxValidationError
+
+            raise IdxValidationError("Minimal 2 kode emiten IDX untuk perbandingan.")
+
+        params = {
+            "tickers": ",".join(v_tickers),
+            "broksum": bool(include_broksum),
+            "actions": bool(include_actions),
+            "news": bool(include_news),
+        }
+
+        def _fetch() -> dict[str, Any]:
+            items: list[dict[str, Any]] = []
+            warnings: list[str] = []
+            for sym in v_tickers:
+                try:
+                    rec = self.get_fundamentals(
+                        ticker=sym,
+                        include_technical=True,
+                        include_actions=include_actions,
+                        include_news=include_news,
+                        force_refresh=force_refresh,
+                    )
+                except IdxUpstreamError as exc:
+                    warnings.append(f"{sym} fundamentals unavailable: {exc}")
+                    rec = {
+                        "ticker": sym,
+                        "as_of": datetime.now(timezone.utc).isoformat(),
+                        "quote": None,
+                        "technical": None,
+                        "broksum": None,
+                        "accumulation_score": None,
+                        "fundamentals": None,
+                        "corporate_actions": None,
+                        "ownership": None,
+                        "news": None,
+                        "source_provider": "unavailable",
+                        "warnings": [str(exc)],
+                    }
+
+                if include_broksum:
+                    try:
+                        brok = self.get_broksum(
+                            ticker=sym,
+                            period="1w",
+                            include_bandar=True,
+                            force_refresh=force_refresh,
+                        )
+                        rec["broksum"] = brok.get("broksum")
+                        rec["accumulation_score"] = brok.get("accumulation_score")
+                        if not rec.get("quote") and brok.get("quote"):
+                            rec["quote"] = brok.get("quote")
+                    except IdxUpstreamError as exc:
+                        warnings.append(f"{sym} broksum unavailable: {exc}")
+
+                try:
+                    own = self.get_ownership(
+                        ticker=sym,
+                        include_composition=False,
+                        include_institutions=False,
+                        force_refresh=False,
+                    )
+                    rec["ownership"] = own.get("ownership")
+                except IdxUpstreamError:
+                    pass
+
+                rec["ticker"] = sym
+                items.append(rec)
+
+            return {
+                "endpoint": "compare",
+                "as_of": datetime.now(timezone.utc).isoformat(),
+                "source_provider": "idx-sidecar",
+                "cached": False,
+                "stale": False,
+                "warnings": warnings,
+                "meta": {
+                    "tickers": v_tickers,
+                    "loaded": sum(1 for it in items if it.get("quote") or it.get("broksum")),
+                    "total": len(v_tickers),
+                },
+                "items": items,
+            }
+
+        return self._fetch_with_cache_and_fallback(
+            endpoint="compare",
+            ticker=None,
             params=params,
             fetcher=_fetch,
             force_refresh=force_refresh,

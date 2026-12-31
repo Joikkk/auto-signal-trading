@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { executeDirectIdxFallback } from "@/lib/idx-direct-providers";
 import {
   ALLOWED_BANDAR_PRESETS,
   ALLOWED_BOARDS,
@@ -40,24 +41,31 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       const investor = validateChoice(sp.get("investor"), ALLOWED_INVESTORS, "investor", "all");
       const board = validateChoice(sp.get("board"), ALLOWED_BOARDS, "board", "all");
 
+      const queryParams = {
+        ticker,
+        period,
+        date,
+        from,
+        to,
+        top,
+        investor,
+        board,
+        source,
+        refresh: refresh ? "1" : undefined,
+      };
       const result = await executeIdxGatewayRequest({
         endpoint: "bandar",
         ticker,
-        queryParams: {
-          ticker,
-          period,
-          date,
-          from,
-          to,
-          top,
-          investor,
-          board,
-          source,
-          refresh: refresh ? "1" : undefined,
-        },
+        queryParams,
         forceRefresh: refresh,
         clientKey: getClientKey(req.headers),
         requestHeaders: req.headers,
+        directFallback: () =>
+          executeDirectIdxFallback({
+            endpoint: "bandar",
+            ticker,
+            queryParams,
+          }),
       });
 
       return NextResponse.json(result.body, {

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { executeDirectIdxFallback } from "@/lib/idx-direct-providers";
 import {
   ALLOWED_PROVIDERS,
   ALLOWED_SCREEN_PRESETS,
@@ -32,23 +33,29 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const returns = sp.get("returns") === "1" || sp.get("returns") === "true";
     const refresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
 
+    const queryParams = {
+      preset,
+      filter,
+      sort,
+      asc: asc ? "1" : undefined,
+      limit: String(limit),
+      fundamentals: fundamentals ? "1" : undefined,
+      returns: returns ? "1" : undefined,
+      provider,
+      refresh: refresh ? "1" : undefined,
+    };
     const result = await executeIdxGatewayRequest({
       endpoint: "screener",
-      queryParams: {
-        preset,
-        filter,
-        sort,
-        asc: asc ? "1" : undefined,
-        limit: String(limit),
-        fundamentals: fundamentals ? "1" : undefined,
-        returns: returns ? "1" : undefined,
-        provider,
-        refresh: refresh ? "1" : undefined,
-      },
+      queryParams,
       forceRefresh: refresh,
       clientKey: getClientKey(req.headers),
       requestHeaders: req.headers,
       timeoutMs: 35_000,
+      directFallback: () =>
+        executeDirectIdxFallback({
+          endpoint: "screener",
+          queryParams,
+        }),
     });
 
     return NextResponse.json(result.body, {

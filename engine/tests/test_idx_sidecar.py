@@ -407,6 +407,31 @@ def test_internal_http_sidecar_server_auth_and_endpoints(tmp_path: Path) -> None
         with pytest.raises(urllib.error.HTTPError) as e_tf:
             urllib.request.urlopen(req_bad_tf, timeout=3)
         assert e_tf.value.code == 400
+
+        # Multi-stock compare endpoint
+        req_cmp = urllib.request.Request(
+            f"{base}/internal/idx/compare?tickers=BBCA,BBRI",
+            headers={"X-Internal-Token": "test-secret-xyz"},
+        )
+        with urllib.request.urlopen(req_cmp, timeout=3) as resp:
+            body_cmp = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200
+            assert body_cmp["endpoint"] == "compare"
+            assert [it["ticker"] for it in body_cmp["items"]] == ["BBCA", "BBRI"]
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_seed_from_fixtures_populates_snapshot_store(tmp_path: Path) -> None:
+    from engine.idx_sidecar.seed import seed_from_fixtures
+
+    store = IdxSnapshotStore(tmp_path / "seed.sqlite", enable_supabase=False)
+    count = seed_from_fixtures(store, mirror_supabase=False)
+    assert count == 2
+    bbca = store.get("idx:broksum:BBCA:fixture")
+    yp = store.get("idx:broksum:BROKER:YP:fixture")
+    assert bbca is not None and bbca.payload["ticker"] == "BBCA"
+    assert yp is not None and yp.payload["mode"] == "broker"
+    assert yp.payload["broker"]["code"] == "YP"
+

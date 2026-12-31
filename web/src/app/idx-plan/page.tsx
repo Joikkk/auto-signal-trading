@@ -2,10 +2,16 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { CalendarClock, LineChart, Lock } from "lucide-react";
+import { Building2, CalendarClock, GitCompareArrows, LineChart, Lock, Search } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
 import { TakeTradeModal } from "@/components/trades/TakeTradeModal";
 import { fetchRunningAssetIds } from "@/lib/active-trades";
+import {
+  buildIdxChartHref,
+  parseIdxPlanFromSearch,
+  saveIdxReturnHref,
+  serializeIdxPlanHref,
+} from "@/lib/idx-nav-state";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 import type { SignalRow } from "@/lib/types";
 
@@ -34,9 +40,41 @@ export default function IdxNextDayPlanPage() {
   const [setupFilter, setSetupFilter] = useState<"all" | "swing" | "breakout">("all");
   const [syariahOnly, setSyariahOnly] = useState(false);
   const [liquidOnly, setLiquidOnly] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [hydrated, setHydrated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [tradeModalSignal, setTradeModalSignal] = useState<SignalRow | null>(null);
   const [activeTradeAssetIds, setActiveTradeAssetIds] = useState<Set<string>>(new Set());
+
+  // Restore IDX Plan filters from URL on mount
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const parsed = parseIdxPlanFromSearch(window.location.search);
+      setSetupFilter(parsed.setup);
+      setSyariahOnly(parsed.syariah);
+      setLiquidOnly(parsed.liquid);
+      setSearchQuery(parsed.q);
+    }
+    setHydrated(true);
+  }, []);
+
+  const currentPlanHref = useMemo(
+    () =>
+      serializeIdxPlanHref({
+        setup: setupFilter,
+        syariah: syariahOnly,
+        liquid: liquidOnly,
+        q: searchQuery,
+      }),
+    [setupFilter, syariahOnly, liquidOnly, searchQuery]
+  );
+
+  // Persist IDX Plan filters to URL & sessionStorage for Back-navigation from charts
+  useEffect(() => {
+    if (!hydrated || typeof window === "undefined") return;
+    window.history.replaceState(window.history.state, "", currentPlanHref);
+    saveIdxReturnHref(currentPlanHref);
+  }, [hydrated, currentPlanHref]);
 
   useEffect(() => {
     const supabase = getSupabaseBrowserClient();
@@ -71,12 +109,17 @@ export default function IdxNextDayPlanPage() {
   }, []);
 
   const planRows = useMemo(() => {
+    const needle = searchQuery.trim().toUpperCase();
     const bestByAsset = new Map<string, SignalRow>();
     for (const s of signals) {
       if (s.assets?.is_fca) continue;
       if (setupFilter !== "all" && s.strategy_type !== setupFilter) continue;
       if (syariahOnly && !s.assets?.is_syariah) continue;
       if (liquidOnly && !s.assets?.is_liquid) continue;
+      if (needle) {
+        const hay = `${s.assets?.base_code ?? ""} ${s.assets?.symbol ?? ""} ${s.assets?.display_name ?? ""}`.toUpperCase();
+        if (!hay.includes(needle)) continue;
+      }
       const existing = bestByAsset.get(s.asset_id);
       if (!existing || Number(s.confidence_score) > Number(existing.confidence_score)) {
         bestByAsset.set(s.asset_id, s);
@@ -85,7 +128,7 @@ export default function IdxNextDayPlanPage() {
     return Array.from(bestByAsset.values())
       .sort((a, b) => Number(b.confidence_score) - Number(a.confidence_score))
       .slice(0, 50);
-  }, [signals, setupFilter, syariahOnly, liquidOnly]);
+  }, [signals, setupFilter, syariahOnly, liquidOnly, searchQuery]);
 
   const nextDateLabel = useMemo(() => getNextTradingDateLabel(holidays), [holidays]);
 
@@ -106,12 +149,39 @@ export default function IdxNextDayPlanPage() {
               Hingga Top 50 saham IDX terbaik (Swing &amp; Breakout, 1 saham = 1 baris, bebas FCA). Daftar ini juga dikirim otomatis ke email setiap hari bursa pukul 18:00 WIB.
             </p>
           </div>
-          <span className="w-fit shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 font-mono text-sky-300">
-            {planRows.length} / 50 saham siap pantau
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/idx/broksum"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+            >
+              <Building2 className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              Broksum
+            </Link>
+            <Link
+              href="/idx/compare"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+            >
+              <GitCompareArrows className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              Compare
+            </Link>
+            <span className="w-fit shrink-0 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 font-mono text-sky-300">
+              {planRows.length} / 50 saham siap pantau
+            </span>
+          </div>
         </section>
 
         <section className="space-y-2.5 rounded-xl border border-slate-800 bg-[#121826] p-3 md:flex md:flex-wrap md:items-center md:gap-3 md:space-y-0 md:p-3.5">
+          <div className="relative min-w-[180px] flex-1 md:max-w-[220px]">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari emiten (BBCA, DSSA)..."
+              className="h-9 w-full rounded-lg border border-slate-700 bg-slate-900 pl-8 pr-2.5 font-mono text-xs text-slate-100 placeholder:font-sans placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+            />
+          </div>
+
           <div
             className="grid grid-cols-3 gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 md:inline-flex"
             role="tablist"
@@ -257,9 +327,11 @@ export default function IdxNextDayPlanPage() {
 
                     <div className="grid grid-cols-2 gap-2">
                       <Link
-                        href={`/chart/${encodeURIComponent(
-                          (s.assets?.base_code ?? s.assets?.symbol ?? "").replace(/\.JK$/i, "")
-                        )}?market=idx`}
+                        href={buildIdxChartHref(
+                          s.assets?.base_code ?? s.assets?.symbol ?? "",
+                          currentPlanHref
+                        )}
+                        onClick={() => saveIdxReturnHref(currentPlanHref)}
                         className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs font-medium text-slate-200 active:bg-slate-800"
                       >
                         <LineChart className="h-4 w-4 text-sky-400" aria-hidden="true" /> Chart
@@ -367,9 +439,11 @@ export default function IdxNextDayPlanPage() {
                         <td className="px-3 py-3 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             <Link
-                              href={`/chart/${encodeURIComponent(
-                                (s.assets?.base_code ?? s.assets?.symbol ?? "").replace(/\.JK$/i, "")
-                              )}?market=idx`}
+                              href={buildIdxChartHref(
+                                s.assets?.base_code ?? s.assets?.symbol ?? "",
+                                currentPlanHref
+                              )}
+                              onClick={() => saveIdxReturnHref(currentPlanHref)}
                               className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-slate-500"
                             >
                               <LineChart className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" /> Chart

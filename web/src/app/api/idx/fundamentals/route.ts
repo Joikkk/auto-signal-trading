@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { executeDirectIdxFallback } from "@/lib/idx-direct-providers";
 import {
   ALLOWED_PROVIDERS,
   IdxGatewayValidationError,
@@ -19,23 +20,32 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const technical = sp.get("technical") === "0" || sp.get("technical") === "false" ? "0" : "1";
     const actions = sp.get("actions") === "0" || sp.get("actions") === "false" ? "0" : "1";
     const news = sp.get("news") === "0" || sp.get("news") === "false" ? "0" : "1";
+    const broksum = sp.get("broksum") === "1" || sp.get("broksum") === "true" ? "1" : "0";
     const refresh = sp.get("refresh") === "1" || sp.get("refresh") === "true";
 
+    const queryParams = {
+      ticker,
+      provider,
+      technical,
+      actions,
+      news,
+      broksum,
+      refresh: refresh ? "1" : undefined,
+    };
     const result = await executeIdxGatewayRequest({
       endpoint: "fundamentals",
       ticker,
-      queryParams: {
-        ticker,
-        provider,
-        technical,
-        actions,
-        news,
-        refresh: refresh ? "1" : undefined,
-      },
+      queryParams,
       forceRefresh: refresh,
       clientKey: getClientKey(req.headers),
       requestHeaders: req.headers,
       timeoutMs: 30_000,
+      directFallback: () =>
+        executeDirectIdxFallback({
+          endpoint: "fundamentals",
+          ticker,
+          queryParams,
+        }),
     });
 
     return NextResponse.json(result.body, {

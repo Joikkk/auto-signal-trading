@@ -32,6 +32,7 @@ ENDPOINT_TTLS: dict[str, tuple[int, int]] = {
     "screener": (900, 3600),      # 15m batch during session; 1h off-hours
     "fundamentals": (21600, 43200),  # 6h session / 12h off-hours
     "ownership": (43200, 86400),  # 12h session / 24h off-hours (KSEI monthly)
+    "compare": (180, 1800),       # 3m during session / 30m off-hours
 }
 
 

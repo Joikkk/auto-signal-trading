@@ -6,6 +6,7 @@ import type { KLineData } from "klinecharts";
 import { TopBar } from "@/components/TopBar";
 import { VelaChartWorkspace } from "@/components/chart/VelaChartWorkspace";
 import type { ObZoneOverlay } from "@/components/chart/tradeMarkers";
+import { getIdxReturnLabel, readIdxReturnHref } from "@/lib/idx-nav-state";
 import { buildRadarReturnHref } from "@/lib/ob-radar-filters";
 import { buildRadarChartState, detectFallbackLtfOb } from "@/lib/ob-radar-chart";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
@@ -29,9 +30,11 @@ function AssetChartContent() {
   const symbol = market === "idx" ? normalizedIdxTicker : rawSymbol;
   const requestedTf = search.get("tf") || undefined;
   const requestedGroup = inferGroupFromTfParam(search.get("tf"), search.get("obTf"));
+  const returnToParam = search.get("returnTo");
 
-  // Minimal non-call fallback OB info from URL query (when opened directly from a radar link)
+  // Minimal non-call fallback OB info from URL query (Crypto radar only)
   const urlObFallback = useMemo<ObZoneOverlay | null>(() => {
+    if (market === "idx") return null;
     const low = Number(search.get("obLow"));
     const high = Number(search.get("obHigh"));
     if (!Number.isFinite(low) || !Number.isFinite(high) || low <= 0 || high <= 0) return null;
@@ -46,17 +49,21 @@ function AssetChartContent() {
       startTsMs: Number.isFinite(rawTs) && rawTs > 0 ? rawTs : null,
       borderStyle: "solid",
     };
-  }, [search]);
+  }, [search, market]);
 
   const [loadedCandles, setLoadedCandles] = useState<KLineData[]>([]);
   const [asset, setAsset] = useState<AssetRow | null>(null);
   const [radarRows, setRadarRows] = useState<ObRadarRow[]>([]);
   const [selectedGroup, setSelectedGroup] = useState<ObRadarTfGroup | null>(requestedGroup);
-  const [returnHref, setReturnHref] = useState<string>(market === "idx" ? "/idx-plan" : "/");
+  const [returnHref, setReturnHref] = useState<string>(
+    market === "idx" ? readIdxReturnHref(returnToParam, null, "/?market=idx") : "/"
+  );
 
   useEffect(() => {
-    setReturnHref(market === "idx" ? "/idx-plan" : buildRadarReturnHref());
-  }, [market]);
+    setReturnHref(
+      market === "idx" ? readIdxReturnHref(returnToParam) : buildRadarReturnHref()
+    );
+  }, [market, returnToParam]);
 
   const handleCandlesLoaded = useCallback((candles: KLineData[]) => {
     setLoadedCandles(candles);
@@ -171,16 +178,17 @@ function AssetChartContent() {
       symbol={symbol}
       displayName={asset?.display_name}
       returnHref={returnHref}
-      defaultTimeframe={requestedTf ?? activeRadarRow?.htf}
-      availableGroups={availableGroups}
+      returnLabel={market === "idx" ? getIdxReturnLabel(returnHref) : undefined}
+      defaultTimeframe={requestedTf ?? (market === "crypto" ? activeRadarRow?.htf : undefined)}
+      availableGroups={market === "crypto" ? availableGroups : []}
       activeGroup={activeGroup}
       onSelectGroup={setSelectedGroup}
-      htfBoxes={htfBoxes}
-      contextBoxes={contextBoxes}
-      ltfBoxes={ltfBoxes}
-      ltfBox={ltfBoxes[0] ?? null}
-      chochMarkers={radarState?.chochMarkers ?? []}
-      checklist={radarState?.checklist ?? null}
+      htfBoxes={market === "crypto" ? htfBoxes : []}
+      contextBoxes={market === "crypto" ? contextBoxes : []}
+      ltfBoxes={market === "crypto" ? ltfBoxes : []}
+      ltfBox={market === "crypto" ? ltfBoxes[0] ?? null : null}
+      chochMarkers={market === "crypto" ? radarState?.chochMarkers ?? [] : []}
+      checklist={market === "crypto" ? radarState?.checklist ?? null : null}
       onCandlesLoaded={handleCandlesLoaded}
     />
   );
