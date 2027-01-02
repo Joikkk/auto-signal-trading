@@ -29,7 +29,7 @@ interface HealthRow {
 const MOBILE_TABS = [
   { href: "/", label: "Board", Icon: LayoutGrid },
   { href: "/idx-plan", label: "IDX Plan", Icon: CalendarClock },
-  { href: "/trades", label: "Trades", Icon: Briefcase },
+  { href: "/trades", label: "Jurnal", Icon: Briefcase },
   { href: "/performance", label: "Performa", Icon: LineChart },
   { href: "/settings", label: "Settings", Icon: Settings },
 ] as const;
@@ -237,10 +237,10 @@ export function TopBar({
                 href="/trades"
                 className={navClass("/trades")}
                 aria-current={pathname === "/trades" ? "page" : undefined}
-                title="Active Trades"
+                title="Trade Journal"
               >
                 <Briefcase className="h-4 w-4" aria-hidden="true" />
-                <span>Trades</span>
+                <span>Jurnal</span>
               </Link>
               <Link
                 href="/performance"
